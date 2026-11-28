@@ -43,8 +43,10 @@ html.mode-large-text {
   font-size: 18.5px;
 }
 
-html.mode-large-text .btn {
-  min-height: 48px;
+html.mode-large-text .btn,
+html.mode-large-text .btn-sm,
+html.mode-large-text .spot-actions .btn {
+  min-height: 50px;
 }
 
 html.mode-large-text .card,
@@ -87,6 +89,12 @@ textarea {
 button,
 a.btn {
   touch-action: manipulation;
+}
+
+button:focus-visible,
+a.btn:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
 }
 
 a {
@@ -135,12 +143,12 @@ a {
 }
 
 .a11y-btn {
-  min-height: 36px;
-  padding: 0 10px;
+  min-height: 44px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
-  font-size: 0.78rem;
+  font-size: 0.82rem;
   font-weight: 700;
   cursor: pointer;
 }
@@ -275,10 +283,10 @@ a {
 }
 
 .btn-sm {
-  min-height: 36px;
-  padding: 0 11px;
-  font-size: 0.82rem;
-  border-radius: 10px;
+  min-height: 44px;
+  padding: 6px 12px;
+  font-size: 0.86rem;
+  border-radius: 11px;
 }
 
 .btn-primary {
@@ -359,8 +367,12 @@ a {
 .now-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
   margin-top: 12px;
+}
+
+.now-actions .btn {
+  min-height: 46px;
 }
 
 /* Day Tabs */
@@ -536,11 +548,62 @@ a {
   font-size: 0.83rem;
 }
 
+.spot-caution-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+
+.caution-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.caution-badge.is-peak {
+  background: #fff4dc;
+  color: #8a3c00;
+  border: 1.5px solid #e5a040;
+}
+
+.caution-badge.is-holiday {
+  background: #fff1f2;
+  color: #9f1239;
+  border: 1.5px solid #fda4af;
+}
+
+html.mode-high-contrast .caution-badge {
+  border: 2px solid #000000;
+  color: #000000;
+}
+
+html.mode-high-contrast .caution-badge.is-peak {
+  background: #ffefc2;
+}
+
+html.mode-high-contrast .caution-badge.is-holiday {
+  background: #ffdce0;
+}
+
 .spot-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 12px;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.spot-actions .btn {
+  min-height: 46px;
+  padding: 8px 12px;
+  font-size: 0.88rem;
+  width: 100%;
 }
 
 .spot-drawer {
@@ -1076,6 +1139,90 @@ a {
 .preset-card.is-active {
   background: var(--accent-soft);
   border: 2px solid var(--accent);
+}
+
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.time-shift-bar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.time-shift-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.time-shifted-old {
+  text-decoration: line-through;
+  color: var(--text-muted);
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+.schedule-alert-banner {
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  font-size: 0.85rem;
+  border: 1px solid #fcd34d;
+  background: var(--amber-soft);
+  color: #78350f;
+}
+
+.schedule-alert-banner.is-danger {
+  border-color: #fca5a5;
+  background: var(--danger-soft);
+  color: #7f1d1d;
+}
+
+.schedule-alert-banner ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.spot-conflict-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.spot-conflict-box.warn {
+  background: var(--amber-soft);
+  color: #78350f;
+  border: 1px solid #fcd34d;
+}
+
+.spot-conflict-box.danger {
+  background: var(--danger-soft);
+  color: #7f1d1d;
+  border: 1px solid #fca5a5;
+}
+
+.checklist-summary-card {
+  background: linear-gradient(135deg, #f5fbf8 0%, #ffffff 75%);
+  border: 1px solid #b7e1cd;
+}
+
+html.mode-high-contrast .time-shift-bar,
+html.mode-high-contrast .schedule-alert-banner,
+html.mode-high-contrast .spot-conflict-box,
+html.mode-high-contrast .checklist-summary-card {
+  border-width: 2px;
+  border-color: #000000;
 }
 
 @media (min-width: 640px) {

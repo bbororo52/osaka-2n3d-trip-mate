@@ -62,6 +62,7 @@ export function createInitialState(tripData) {
     onboardingDone: false,
     activeDayId: firstDayId,
     activeTab: 'schedule',
+    dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
     completedSpotIds: [],
     skippedSpotIds: [],
     planBSelections: {},
@@ -88,6 +89,46 @@ export function createInitialState(tripData) {
   };
 }
 
+export function parseTimeToMinutes(timeStr) {
+  if (typeof timeStr !== 'string') return null;
+  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const mins = Number(match[2]);
+  if (!Number.isInteger(hours) || !Number.isInteger(mins) || hours < 0 || mins < 0 || mins > 59) {
+    return null;
+  }
+  return hours * 60 + mins;
+}
+
+export function formatMinutesToTime(totalMinutes) {
+  if (!Number.isFinite(totalMinutes)) return '';
+  const rounded = Math.round(totalMinutes);
+  if (rounded < 0) return '00:00';
+  if (rounded >= 1440) {
+    const nextMin = rounded % 1440;
+    const hh = String(Math.floor(nextMin / 60)).padStart(2, '0');
+    const mm = String(nextMin % 60).padStart(2, '0');
+    return `익일 ${hh}:${mm}`;
+  }
+  const hh = String(Math.floor(rounded / 60)).padStart(2, '0');
+  const mm = String(rounded % 60).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function formatOffsetLabel(offsetMin) {
+  const num = Number(offsetMin || 0);
+  if (!Number.isFinite(num) || num === 0) return '정시';
+  const rounded = Math.round(num);
+  return rounded > 0 ? `+${rounded}분` : `${rounded}분`;
+}
+
+function clampOffsetMinutes(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(-180, Math.min(240, Math.round(num)));
+}
+
 export function buildGoogleMapsUrl(query) {
   const trimmed = typeof query === 'string' ? query.trim() : '';
   if (!trimmed) {
@@ -110,7 +151,7 @@ export function maskSensitiveValue(rawValue, fallbackHint = '') {
   return `${value.slice(0, 2)}${'*'.repeat(value.length - 4)}${value.slice(-2)}`;
 }
 
-export function resolveSpotView(spot, state) {
+export function resolveSpotView(spot, state, dayId = null) {
   const selectedPlanBId = state?.planBSelections?.[spot.id] || null;
   const planBs = Array.isArray(spot.planBs) ? spot.planBs : [];
   const activePlanB = selectedPlanBId ? planBs.find((item) => item.id === selectedPlanBId) || null : null;
@@ -122,6 +163,14 @@ export function resolveSpotView(spot, state) {
   const activeEstimatedJpy = activePlanB ? Number(activePlanB.estimatedJpy || 0) : Number(spot.estimatedJpy || 0);
   const activeTip = activePlanB ? activePlanB.tip : spot.tip;
   const activeMapQuery = activePlanB ? activePlanB.mapQuery : spot.mapQuery;
+  const activeCloseTime = (activePlanB && activePlanB.closeTime) || spot.closeTime || null;
+  const activeDeadlineTime = spot.deadlineTime || null;
+  const activeDeadlineType = spot.deadlineType || null;
+  const peakNote = activePlanB ? activePlanB.peakNote || '' : spot.peakNote || '';
+  const holidayNote = activePlanB ? activePlanB.holidayNote || '' : spot.holidayNote || '';
+  const cautionBadges = [];
+  if (peakNote) cautionBadges.push({ type: 'peak', icon: '⏳', label: peakNote });
+  if (holidayNote) cautionBadges.push({ type: 'holiday', icon: '🗓️', label: holidayNote });
 
   const completed = Boolean(state?.completedSpotIds?.includes(spot.id));
   const skipped = Boolean(state?.skippedSpotIds?.includes(spot.id));
@@ -129,9 +178,75 @@ export function resolveSpotView(spot, state) {
   const actualJpy = Number.isFinite(rawExpense) && rawExpense > 0 ? Math.round(rawExpense) : null;
   const note = typeof state?.spotNotes?.[spot.id] === 'string' ? state.spotNotes[spot.id] : '';
 
+  const rawOffset = dayId ? clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0) : 0;
+  const baseMin = parseTimeToMinutes(spot.time);
+  const effectiveOffset = !completed && !skipped ? rawOffset : 0;
+  const effectiveMin = baseMin !== null ? baseMin + effectiveOffset : null;
+  const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time;
+  const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== spot.time;
+
+  const warnings = [];
+  if (!completed && !skipped && effectiveMin !== null) {
+    if (activeDeadlineType === 'airport' && activeDeadlineTime) {
+      const deadlineMin = parseTimeToMinutes(activeDeadlineTime);
+      if (deadlineMin !== null && effectiveMin > deadlineMin) {
+        warnings.push({
+          spotId: spot.id,
+          spotName: activeName,
+          type: 'airport-exceeded',
+          severity: 'danger',
+          label: '공항 출발 데드라인 초과',
+          detail: `${effectiveTime} 예상 (데드라인 ${activeDeadlineTime})`,
+        });
+      }
+    }
+    if (activeCloseTime) {
+      const closeMin = parseTimeToMinutes(activeCloseTime);
+      if (closeMin !== null) {
+        if (effectiveMin >= closeMin) {
+          warnings.push({
+            spotId: spot.id,
+            spotName: activeName,
+            type: 'close-exceeded',
+            severity: 'danger',
+            label: '영업 마감 초과',
+            detail: `${effectiveTime} 도착 예상 (마감 ${activeCloseTime})`,
+          });
+        } else if (closeMin - effectiveMin <= 30) {
+          warnings.push({
+            spotId: spot.id,
+            spotName: activeName,
+            type: 'close-soon',
+            severity: 'warn',
+            label: '마감 임박 (30분 이내)',
+            detail: `${effectiveTime} 도착 예상 (마감 ${activeCloseTime})`,
+          });
+        }
+      }
+    }
+  }
+
+  const conflictLevel = warnings.some((w) => w.severity === 'danger')
+    ? 'danger'
+    : warnings.length > 0
+      ? 'warn'
+      : 'none';
+
   return {
     id: spot.id,
     time: spot.time,
+    originalTime: spot.time,
+    effectiveTime,
+    isShifted,
+    timeOffsetMin: isShifted ? effectiveOffset : 0,
+    closeTime: activeCloseTime,
+    deadlineTime: activeDeadlineTime,
+    deadlineType: activeDeadlineType,
+    peakNote,
+    holidayNote,
+    cautionBadges,
+    warnings,
+    conflictLevel,
     category: spot.category,
     costCategory: spot.costCategory || 'other',
     transitFromPrev: spot.transitFromPrev,
@@ -171,7 +286,7 @@ export function getNowSpot(tripData, state) {
           dayDateLabel: day.dateLabel,
           dayTitle: day.title,
           spot,
-          resolved: resolveSpotView(spot, state),
+          resolved: resolveSpotView(spot, state, day.id),
         };
       }
     }
@@ -179,9 +294,71 @@ export function getNowSpot(tripData, state) {
   return null;
 }
 
+export function evaluateDaySchedule(day, state) {
+  const dayId = day?.id || 'day1';
+  const offsetMin = clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0);
+  const spots = (day?.spots || []).map((spot) => resolveSpotView(spot, state, dayId));
+  const warnings = [];
+  let shiftedCount = 0;
+
+  for (const r of spots) {
+    if (!r.completed && !r.skipped) {
+      shiftedCount += 1;
+    }
+    for (const w of r.warnings) {
+      warnings.push(w);
+    }
+  }
+
+  return {
+    dayId,
+    offsetMin,
+    offsetLabel: formatOffsetLabel(offsetMin),
+    shiftedCount,
+    spots,
+    warnings,
+    hasAirportConflict: warnings.some((w) => w.type === 'airport-exceeded'),
+    hasCloseConflict: warnings.some((w) => w.type === 'close-exceeded' || w.type === 'close-soon'),
+    dangerCount: warnings.filter((w) => w.severity === 'danger').length,
+    warnCount: warnings.filter((w) => w.severity === 'warn').length,
+  };
+}
+
 export function setActiveDay(state, dayId) {
   if (!dayId || state.activeDayId === dayId) return state;
   return { ...state, activeDayId: dayId };
+}
+
+export function shiftDayTimeOffset(state, dayId, deltaMin) {
+  if (!dayId || !Number.isFinite(Number(deltaMin))) return state;
+  const currentOffsets = state?.dayTimeOffsets || {};
+  const prev = Number(currentOffsets[dayId] || 0);
+  const next = clampOffsetMinutes(prev + Number(deltaMin));
+  return {
+    ...state,
+    dayTimeOffsets: {
+      day1: 0,
+      day2: 0,
+      day3: 0,
+      ...currentOffsets,
+      [dayId]: next,
+    },
+  };
+}
+
+export function resetDayTimeOffset(state, dayId) {
+  if (!dayId) return state;
+  const currentOffsets = state?.dayTimeOffsets || {};
+  return {
+    ...state,
+    dayTimeOffsets: {
+      day1: 0,
+      day2: 0,
+      day3: 0,
+      ...currentOffsets,
+      [dayId]: 0,
+    },
+  };
 }
 
 export function setActiveTab(state, tabId) {
@@ -450,6 +627,39 @@ export function toggleChecklistItem(state, itemId) {
   };
 }
 
+export function computeChecklistProgress(tripData, state) {
+  const checkedSet = new Set(Array.isArray(state?.checkedItems) ? state.checkedItems : []);
+  const preItems = Array.isArray(tripData?.checklist?.preTrip) ? tripData.checklist.preTrip : [];
+  const inItems = Array.isArray(tripData?.checklist?.inTrip) ? tripData.checklist.inTrip : [];
+
+  const summarizeGroup = (items) => {
+    const validIds = items.map((item) => item?.id).filter((id) => typeof id === 'string' && id);
+    const total = validIds.length;
+    const completed = validIds.filter((id) => checkedSet.has(id)).length;
+    const remaining = Math.max(0, total - completed);
+    const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+    return { total, completed, remaining, percent };
+  };
+
+  const preTrip = summarizeGroup(preItems);
+  const inTrip = summarizeGroup(inItems);
+  const total = preTrip.total + inTrip.total;
+  const completed = preTrip.completed + inTrip.completed;
+  const remaining = Math.max(0, total - completed);
+  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  return {
+    total,
+    completed,
+    remaining,
+    percent,
+    groups: {
+      preTrip,
+      inTrip,
+    },
+  };
+}
+
 export function computeSummary(tripData, state) {
   const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
   const totalBudgetJpy = Number(state?.settings?.totalBudgetJpy) >= 0 ? Number(state.settings.totalBudgetJpy) : 0;
@@ -686,12 +896,25 @@ function normalizeState(raw, tripData) {
   const coursePreset = VALID_PRESETS.has(raw.coursePreset) ? raw.coursePreset : base.coursePreset;
   const onboardingDone = typeof raw.onboardingDone === 'boolean' ? raw.onboardingDone : true;
 
+  const dayTimeOffsets = { day1: 0, day2: 0, day3: 0 };
+  for (const day of tripData?.days || []) {
+    if (day?.id) dayTimeOffsets[day.id] = 0;
+  }
+  if (raw.dayTimeOffsets && typeof raw.dayTimeOffsets === 'object' && !Array.isArray(raw.dayTimeOffsets)) {
+    for (const [k, v] of Object.entries(raw.dayTimeOffsets)) {
+      if (typeof k === 'string' && validDayIds.has(k)) {
+        dayTimeOffsets[k] = clampOffsetMinutes(v);
+      }
+    }
+  }
+
   return {
     version: 1,
     coursePreset,
     onboardingDone,
     activeDayId: typeof raw.activeDayId === 'string' && validDayIds.has(raw.activeDayId) ? raw.activeDayId : base.activeDayId,
     activeTab: typeof raw.activeTab === 'string' && VALID_TABS.has(raw.activeTab) ? raw.activeTab : base.activeTab,
+    dayTimeOffsets,
     completedSpotIds: toStringArray(raw.completedSpotIds),
     skippedSpotIds: toStringArray(raw.skippedSpotIds),
     planBSelections,

@@ -5,13 +5,16 @@ import {
   applyRecommendedClinic,
   buildGoogleMapsUrl,
   completeOnboarding,
+  computeChecklistProgress,
   computeSummary,
   createStorageAdapter,
+  evaluateDaySchedule,
   exportStateJson,
   getNowSpot,
   importStateJson,
   maskSensitiveValue,
   removeExtraExpense,
+  resetDayTimeOffset,
   resetTripState,
   resolveSpotView,
   selectPlanB,
@@ -20,6 +23,7 @@ import {
   setCoursePreset,
   setSpotExpense,
   setSpotNote,
+  shiftDayTimeOffset,
   toggleChecklistItem,
   toggleHighContrast,
   toggleLargeText,
@@ -158,16 +162,29 @@ function renderNowBanner(nowInfo, travelerCount) {
 
   const { dayId, dayShortLabel, dayDateLabel, resolved } = nowInfo;
   const hasPlanB = resolved.planBs.length > 0 || resolved.isPlanBApplied;
+  const timeText = resolved.isShifted
+    ? `${resolved.originalTime} → ${resolved.effectiveTime}`
+    : resolved.effectiveTime;
 
   return `
     <section class="now-card" aria-label="지금 갈 다음 스팟">
       <div class="now-top">
         <span class="now-pill">지금 순서 · ${escapeHtml(dayShortLabel)} (${escapeHtml(dayDateLabel)})</span>
-        <span class="badge">${escapeHtml(resolved.time)} · ${escapeHtml(resolved.category)}</span>
+        <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)} · ${escapeHtml(resolved.category)}</span>
       </div>
       <h2 class="now-name">${escapeHtml(resolved.name)}</h2>
       <p class="small muted">🚇 ${escapeHtml(resolved.transitFromPrev)}</p>
+      ${
+        resolved.cautionBadges && resolved.cautionBadges.length > 0
+          ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${resolved.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
+          : ''
+      }
       <p class="small" style="margin:6px 0 0;">🍽️ ${escapeHtml(resolved.signature)} · ${travelerCount}인 예상 ${formatJpy(resolved.estimatedJpy)} (1인 ${formatJpy(resolved.perPersonEstimatedJpy)})</p>
+      ${
+        resolved.warnings.length > 0
+          ? `<div class="spot-conflict-box ${resolved.conflictLevel}">⚠️ ${escapeHtml(resolved.warnings.map((w) => `${w.label} (${w.detail})`).join(' · '))}</div>`
+          : ''
+      }
       <div class="now-actions">
         <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 방문 완료</button>
         <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵 열기</a>
@@ -189,6 +206,7 @@ function renderScheduleTab(summary) {
   const daySummaryMap = new Map(summary.days.map((d) => [d.dayId, d]));
   const count = summary.travelerCount;
   const activePreset = COURSE_PRESETS.find((p) => p.id === activeData.activePresetId) || COURSE_PRESETS[0];
+  const dayEval = evaluateDaySchedule(currentDay, state);
 
   const dayTabsHtml = activeData.days
     .map((day) => {
@@ -217,11 +235,43 @@ function renderScheduleTab(summary) {
       `
       : '';
 
-  const timelineHtml = currentDay.spots
-    .map((spot) => {
-      const r = resolveSpotView(spot, state);
-      const isNow = nowInfo && nowInfo.spot.id === spot.id;
-      const isDrawerOpen = openSpotDrawers.has(spot.id);
+  const timeShiftBarHtml = `
+    <section class="time-shift-bar" aria-label="남은 일정 시각 일괄 조정">
+      <div>
+        <strong class="small">⏱️ 남은 일정 일괄 조정 (적용 대상 ${dayEval.shiftedCount}곳)</strong>
+        <div class="small muted">완료·건너뛴 스팟은 원래 시각을 유지합니다.</div>
+      </div>
+      <div class="time-shift-controls">
+        <button type="button" class="btn btn-sm btn-ghost" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="-30">-30분</button>
+        <span class="badge ${dayEval.offsetMin !== 0 ? 'badge-accent' : ''}">${escapeHtml(dayEval.offsetLabel)}</span>
+        <button type="button" class="btn btn-sm btn-soft" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="30">+30분</button>
+        ${
+          dayEval.offsetMin !== 0
+            ? `<button type="button" class="btn btn-sm btn-ghost" data-action="reset-day-time" data-day-id="${escapeHtml(currentDay.id)}">정시 초기화</button>`
+            : ''
+        }
+      </div>
+    </section>
+  `;
+
+  const conflictBannerHtml =
+    dayEval.warnings.length > 0
+      ? `
+        <section class="schedule-alert-banner ${dayEval.dangerCount > 0 ? 'is-danger' : ''}" role="alert">
+          <strong>⚠️ 일정 시간 충돌 경고 (${dayEval.warnings.length}건)</strong>
+          <ul>
+            ${dayEval.warnings
+              .map((w) => `<li><strong>${escapeHtml(w.spotName)}</strong> — ${escapeHtml(w.label)} (${escapeHtml(w.detail)})</li>`)
+              .join('')}
+          </ul>
+        </section>
+      `
+      : '';
+
+  const timelineHtml = dayEval.spots
+    .map((r) => {
+      const isNow = nowInfo && nowInfo.spot.id === r.id;
+      const isDrawerOpen = openSpotDrawers.has(r.id);
       const isClinic = r.costCategory === 'clinic';
       const cardClass = [
         'spot-card',
@@ -234,6 +284,17 @@ function renderScheduleTab(summary) {
         .join(' ');
 
       const hasPlanB = r.planBs.length > 0 || r.isPlanBApplied;
+      const timeHtml = r.isShifted
+        ? `<span class="time-shifted-old">${escapeHtml(r.originalTime)}</span><span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`
+        : `<span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`;
+
+      const conflictBadgesHtml = r.warnings
+        .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
+        .join('');
+
+      const limitHintParts = [];
+      if (r.closeTime) limitHintParts.push(`마감 ${r.closeTime}`);
+      if (r.deadlineTime) limitHintParts.push(`데드라인 ${r.deadlineTime}`);
 
       return `
         <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
@@ -241,17 +302,24 @@ function renderScheduleTab(summary) {
           <div class="spot-head">
             <div>
               <div class="spot-meta">
-                <span class="spot-time">${escapeHtml(r.time)}</span>
+                ${timeHtml}
                 <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
                 ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
                 ${r.completed ? '<span class="badge badge-matcha">완료</span>' : ''}
                 ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
                 ${r.isPlanBApplied ? '<span class="badge badge-accent">Plan B 적용 중</span>' : ''}
+                ${conflictBadgesHtml}
               </div>
               <h3 class="spot-name">${escapeHtml(r.name)}</h3>
-              <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}</p>
+              <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}${limitHintParts.length ? ` · ${escapeHtml(limitHintParts.join(' / '))}` : ''}</p>
             </div>
           </div>
+
+          ${
+            r.cautionBadges && r.cautionBadges.length > 0
+              ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${r.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
+              : ''
+          }
 
           <p class="spot-signature">${isClinic ? '🏥' : '🍽️'} ${escapeHtml(r.signature)}</p>
 
@@ -266,19 +334,25 @@ function renderScheduleTab(summary) {
 
           <div class="spot-tip">💡 ${escapeHtml(r.tip)}</div>
 
+          ${
+            r.warnings.length > 0
+              ? `<div class="spot-conflict-box ${r.conflictLevel}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
+              : ''
+          }
+
           ${r.note ? `<div class="spot-note-preview">📝 ${escapeHtml(r.note)}</div>` : ''}
 
           <div class="spot-actions">
-            <button type="button" class="btn btn-sm ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
+            <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
               ${r.completed ? '✓ 완료됨' : '✓ 완료'}
             </button>
             ${
               hasPlanB
-                ? `<button type="button" class="btn btn-sm btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">🔄 Plan B (${r.planBs.length})</button>`
-                : `<button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">${r.skipped ? '복구' : '건너뛰기'}</button>`
+                ? `<button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">🔄 Plan B (${r.planBs.length})</button>`
+                : `<button type="button" class="btn btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">${r.skipped ? '복구' : '건너뛰기'}</button>`
             }
-            <a class="btn btn-sm btn-primary" href="${escapeHtml(r.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵</a>
-            <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
+            <a class="btn btn-primary" href="${escapeHtml(r.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵</a>
+            <button type="button" class="btn btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
               ${isDrawerOpen ? '접기' : '💴 지출·메모'}
             </button>
           </div>
@@ -347,6 +421,8 @@ function renderScheduleTab(summary) {
       </div>
       <p>📍 ${escapeHtml(currentDay.areaSummary)} — ${escapeHtml(currentDay.theme)}</p>
     </section>
+    ${timeShiftBarHtml}
+    ${conflictBannerHtml}
     <section class="timeline" aria-label="시간대별 동선">${timelineHtml}</section>
   `;
 }
@@ -854,15 +930,20 @@ function renderFlightTab() {
   `;
 }
 
-function renderChecklistGroup(title, items) {
+function renderChecklistGroup(title, items, groupProgress) {
   const checkedSet = new Set(state.checkedItems);
-  const doneCount = items.filter((item) => checkedSet.has(item.id)).length;
+  const doneCount = groupProgress ? groupProgress.completed : items.filter((item) => checkedSet.has(item.id)).length;
+  const totalCount = groupProgress ? groupProgress.total : items.length;
+  const percent = groupProgress ? groupProgress.percent : (totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0);
 
   return `
     <section class="card">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <h2 class="section-title" style="margin:0;">${escapeHtml(title)}</h2>
-        <span class="badge badge-matcha">${doneCount}/${items.length} 완료</span>
+        <span class="badge badge-matcha">${doneCount}/${totalCount} (${percent}%)</span>
+      </div>
+      <div class="progress-track" style="margin-bottom:10px;">
+        <div class="progress-fill matcha" style="width:${percent}%;"></div>
       </div>
       <div class="list-stack">
         ${items
@@ -900,6 +981,7 @@ function renderChecklistTab() {
   const essentialsHtml = (qg.essentials || []).map((e) => `<li>${escapeHtml(e)}</li>`).join('');
   const largeOn = Boolean(state.settings?.largeText);
   const contrastOn = Boolean(state.settings?.highContrast);
+  const clProgress = computeChecklistProgress(TRIP_DATA, state);
   const presetCardsHtml = COURSE_PRESETS.map((preset) => {
     const isActive = state.coursePreset === preset.id;
     return `
@@ -919,6 +1001,23 @@ function renderChecklistTab() {
   }).join('');
 
   return `
+    <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">🧳 출국·귀국 준비물 전체 완료율</h2>
+          <p class="small muted" style="margin:2px 0 0;">출국 전 ${clProgress.groups.preTrip.completed}/${clProgress.groups.preTrip.total} (${clProgress.groups.preTrip.percent}%) · 현지/귀국 ${clProgress.groups.inTrip.completed}/${clProgress.groups.inTrip.total} (${clProgress.groups.inTrip.percent}%)</p>
+        </div>
+        <span class="badge badge-matcha" style="font-size:0.9rem;">${clProgress.completed}/${clProgress.total} (${clProgress.percent}%)</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill matcha" style="width:${clProgress.percent}%;"></div>
+      </div>
+      <p class="small muted" style="margin:8px 0 0;">${clProgress.remaining === 0 ? '모든 출국·귀국 필수 준비물을 완료했습니다!' : `남은 준비물 ${clProgress.remaining}개 (여권·eSIM·돼지코·위탁 15kg 확인)`}</p>
+    </section>
+
+    ${renderChecklistGroup('출발 전 필수 체크리스트 (여권 · eSIM · 돼지코 · 병원)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
+    ${renderChecklistGroup('현지 · 냉장 보관 · 귀국 체크리스트 (위탁 15kg · 면세)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
+
     <section class="card">
       <h2 class="section-title">2박 3일 코스 프리셋 전환</h2>
       <p class="small muted" style="margin-top:0;">코스를 바꿔도 예약번호·숙소·병원·지출 기록은 그대로 유지됩니다.</p>
@@ -936,9 +1035,6 @@ function renderChecklistTab() {
         </button>
       </div>
     </section>
-
-    ${renderChecklistGroup('출발 전 필수 체크리스트 (3인 · 병원 · 반입규정)', TRIP_DATA.checklist.preTrip)}
-    ${renderChecklistGroup('현지 · 냉장 보관 · 귀국 체크리스트', TRIP_DATA.checklist.inTrip)}
 
     <section class="card">
       <h2 class="section-title">오사카 현지 핵심 정보 (심플 요약)</h2>
@@ -1125,6 +1221,22 @@ document.addEventListener('click', (event) => {
 
   if (action === 'select-day') {
     commitState(setActiveDay(state, actionEl.dataset.dayId));
+    return;
+  }
+
+  if (action === 'shift-day-time') {
+    const { dayId, delta } = actionEl.dataset;
+    const deltaMin = Number(delta || 0);
+    const next = shiftDayTimeOffset(state, dayId, deltaMin);
+    const currentOffset = next.dayTimeOffsets?.[dayId] || 0;
+    const label = currentOffset === 0 ? '정시' : currentOffset > 0 ? `+${currentOffset}분` : `${currentOffset}분`;
+    commitState(next, `남은 일정 시각을 ${label} 기준으로 조정했습니다.`);
+    return;
+  }
+
+  if (action === 'reset-day-time') {
+    const { dayId } = actionEl.dataset;
+    commitState(resetDayTimeOffset(state, dayId), '해당 일자 시각을 정시로 초기화했습니다.');
     return;
   }
 
