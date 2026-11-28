@@ -1,7 +1,8 @@
 export const STORAGE_KEY = 'osaka-trip-mate-v1';
 
 const VALID_TABS = new Set(['schedule', 'budget', 'flight', 'checklist']);
-export const VALID_PRESETS = new Set(['food-full', 'sightseeing-food', 'shopping-cafe']);
+export const DEFAULT_COURSE_PRESET = 'sightseeing-food';
+export const VALID_PRESETS = new Set(['sightseeing-food']);
 
 const CATEGORY_META = [
   { key: 'food', label: '식비 · 먹방' },
@@ -30,9 +31,9 @@ function clampTravelerCount(val, fallback = 3) {
 
 function cloneDefaultAccommodation(tripData) {
   return {
-    name: '',
+    name: tripData?.defaultAccommodation?.name || '',
     area: tripData?.defaultAccommodation?.area || '',
-    address: '',
+    address: tripData?.defaultAccommodation?.address || '',
     checkIn: tripData?.defaultAccommodation?.checkIn || '',
     checkOut: tripData?.defaultAccommodation?.checkOut || '',
     memo: tripData?.defaultAccommodation?.memo || '',
@@ -41,10 +42,10 @@ function cloneDefaultAccommodation(tripData) {
 
 function cloneDefaultClinicBooking(tripData) {
   return {
-    name: '',
+    name: tripData?.defaultClinicBooking?.name || '',
     area: tripData?.defaultClinicBooking?.area || '',
     visitTime: tripData?.defaultClinicBooking?.visitTime || '',
-    address: '',
+    address: tripData?.defaultClinicBooking?.address || '',
     estimatedJpy: Number(tripData?.defaultClinicBooking?.estimatedJpy || 0),
     memo: tripData?.defaultClinicBooking?.memo || '',
   };
@@ -58,14 +59,16 @@ export function createInitialState(tripData) {
 
   return {
     version: 1,
-    coursePreset: 'food-full',
-    onboardingDone: false,
+    coursePreset: DEFAULT_COURSE_PRESET,
+    onboardingDone: true,
     activeDayId: firstDayId,
     activeTab: 'schedule',
     dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
     completedSpotIds: [],
     skippedSpotIds: [],
     planBSelections: {},
+    customSpotOverrides: {},
+    transitSelections: {},
     spotExpenses: {},
     extraExpenses: [],
     spotNotes: {},
@@ -74,8 +77,6 @@ export function createInitialState(tripData) {
       exchangeRate: defaultRate,
       totalBudgetJpy: defaultBudget,
       travelerCount: defaultTravelers,
-      largeText: false,
-      highContrast: false,
     },
     accommodation: cloneDefaultAccommodation(tripData),
     clinicBooking: cloneDefaultClinicBooking(tripData),
@@ -151,26 +152,378 @@ export function maskSensitiveValue(rawValue, fallbackHint = '') {
   return `${value.slice(0, 2)}${'*'.repeat(value.length - 4)}${value.slice(-2)}`;
 }
 
-export function resolveSpotView(spot, state, dayId = null) {
+const DEFAULT_FOOD_CATEGORIES = [
+  { id: 'all', label: '전체', icon: '🍽️' },
+  { id: 'okonomi', label: '오코노미·철판', icon: '🥞' },
+  { id: 'ramen', label: '라멘·우동', icon: '🍜' },
+  { id: 'meat', label: '야키니쿠·규카츠', icon: '🥩' },
+  { id: 'sushi', label: '스시·해산물', icon: '🍣' },
+  { id: 'izakaya', label: '이자카야·꼬치', icon: '🍢' },
+  { id: 'cafe', label: '카페·간식', icon: '☕' },
+];
+
+function normalizePlaceName(name) {
+  if (typeof name !== 'string') return '';
+  return name
+    .replace(/\([^)]*\)/g, '')
+    .replace(/[\s·\-_/]+/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+const ZONE_TRANSIT_DEFAULT = { minutes: 15, text: '대중교통 약 15분' };
+
+function estimateZoneTransit(fromZone, toZone) {
+  if (!fromZone || !toZone) return ZONE_TRANSIT_DEFAULT;
+  if (fromZone === toZone) {
+    return { minutes: 5, text: '같은 권역 도보 약 5분' };
+  }
+  const pair = [fromZone, toZone].sort().join('::');
+  if (pair === 'dotonbori-namba::shinsaibashi-horie') {
+    return { minutes: 10, text: '도보 약 6~8분' };
+  }
+  if (pair === 'kuromon-namba::shinsaibashi-horie') {
+    return { minutes: 10, text: '택시 약 5분 또는 도보 12분' };
+  }
+  if (pair === 'dotonbori-namba::kuromon-namba') {
+    return { minutes: 10, text: '도보 약 7분' };
+  }
+  if (
+    pair === 'castle::dotonbori-namba' ||
+    pair === 'castle::kuromon-namba' ||
+    pair === 'castle::shinsaibashi-horie'
+  ) {
+    return { minutes: 20, text: '지하철 약 18~20분' };
+  }
+  if (
+    pair === 'dotonbori-namba::umeda' ||
+    pair === 'kuromon-namba::umeda' ||
+    pair === 'shinsaibashi-horie::umeda'
+  ) {
+    return { minutes: 15, text: '미도스지선 약 12~15분' };
+  }
+  if (
+    pair === 'castle::shinsekai' ||
+    pair === 'dotonbori-namba::shinsekai' ||
+    pair === 'kuromon-namba::shinsekai' ||
+    pair === 'shinsaibashi-horie::shinsekai'
+  ) {
+    return { minutes: 15, text: '지하철 약 12~15분' };
+  }
+  if (pair === 'castle::umeda' || pair === 'shinsekai::umeda') {
+    return { minutes: 20, text: '지하철 약 18분' };
+  }
+  if (fromZone === 'airport' || toZone === 'airport') {
+    return { minutes: 15, text: '공항철도 이동 후 연결' };
+  }
+  return ZONE_TRANSIT_DEFAULT;
+}
+
+function roundMinutesTo5(mins) {
+  return Math.round(mins / 5) * 5;
+}
+
+function scaleTransitOption(opt, travelerCount = 3) {
+  const count = clampTravelerCount(travelerCount, 3);
+  const costType = opt.costType || (Number(opt.costJpy || 0) === 0 ? 'free' : 'flat');
+  let totalCost = 0;
+  if (costType === 'per-person') {
+    const unit = Number(opt.perPersonJpy) > 0 ? Number(opt.perPersonJpy) : Math.round(Number(opt.costJpy || 0) / 3);
+    totalCost = unit * count;
+  } else if (costType === 'free') {
+    totalCost = 0;
+  } else {
+    totalCost = Math.round(Number(opt.costJpy || 0));
+  }
+  const perPerson = count > 0 ? Math.round(totalCost / count) : totalCost;
+  return {
+    ...opt,
+    durationMin: Math.max(1, Number(opt.durationMin) || 5),
+    costType,
+    costJpy: totalCost,
+    perPersonJpy: perPerson,
+  };
+}
+
+function buildZoneFallbackTransitOptions(spotId, prevZone, activeZone, travelerCount = 3) {
+  const transit = estimateZoneTransit(prevZone, activeZone);
+  const sameZone = Boolean(prevZone && activeZone && prevZone === activeZone);
+  const safeId = typeof spotId === 'string' && spotId ? spotId : 'spot';
+  if (sameZone) {
+    return [
+      scaleTransitOption(
+        {
+          id: `tr-${safeId}-zone-walk`,
+          mode: 'walk',
+          icon: '🚶',
+          label: '도보 이동',
+          durationMin: transit.minutes,
+          costJpy: 0,
+          perPersonJpy: 0,
+          costType: 'free',
+          detail: transit.text,
+          timetableNote: `변경된 일정 동선 기준 도보 약 ${transit.minutes}분`,
+        },
+        travelerCount,
+      ),
+      scaleTransitOption(
+        {
+          id: `tr-${safeId}-zone-taxi`,
+          mode: 'taxi',
+          icon: '🚕',
+          label: '택시 1대',
+          durationMin: Math.max(3, Math.round(transit.minutes / 2)),
+          costJpy: 700,
+          perPersonJpy: 233,
+          costType: 'flat',
+          detail: '택시 기본요금 거리',
+          timetableNote: '상시 승차 가능',
+        },
+        travelerCount,
+      ),
+    ];
+  }
+  const subDur = Math.max(10, transit.minutes);
+  const taxiDur = Math.max(6, Math.round(subDur * 0.7));
+  return [
+    scaleTransitOption(
+      {
+        id: `tr-${safeId}-zone-subway`,
+        mode: 'subway',
+        icon: '🚇',
+        label: '지하철 이동',
+        durationMin: subDur,
+        costJpy: 720,
+        perPersonJpy: 240,
+        costType: 'per-person',
+        detail: transit.text,
+        timetableNote: `변경 권역 기준 배차 4~7분 간격 (약 ${subDur}분)`,
+      },
+      travelerCount,
+    ),
+    scaleTransitOption(
+      {
+        id: `tr-${safeId}-zone-taxi`,
+        mode: 'taxi',
+        icon: '🚕',
+        label: '택시 1대',
+        durationMin: taxiDur,
+        costJpy: subDur >= 20 ? 2200 : 1800,
+        perPersonJpy: subDur >= 20 ? 733 : 600,
+        costType: 'flat',
+        detail: '환승 없이 바로 이동',
+        timetableNote: '상시 승차 가능',
+      },
+      travelerCount,
+    ),
+  ];
+}
+
+export function getSpotTransitOptions(spot, prevZone = null, activeZone = null, travelerCount = 3) {
+  if (!spot || typeof spot !== 'object') return [];
+  const count = clampTravelerCount(travelerCount, 3);
+  const effectiveZone = activeZone || spot.zone || '';
+  const zoneChanged = Boolean(activeZone && spot.zone && activeZone !== spot.zone);
+  if (!zoneChanged && Array.isArray(spot.transitOptions) && spot.transitOptions.length > 0) {
+    return spot.transitOptions.map((opt) => scaleTransitOption(opt, count));
+  }
+  return buildZoneFallbackTransitOptions(spot.id, prevZone, effectiveZone, count);
+}
+
+function formatTransitSummary(opt) {
+  if (!opt) return '';
+  const fareText = opt.costJpy > 0 ? `¥${opt.costJpy.toLocaleString('ko-KR')}` : '무료';
+  return `${opt.icon || '🚶'} ${opt.label} 약 ${opt.durationMin}분 · ${fareText} (${opt.detail})`;
+}
+
+function buildSpotDetails(spot, content, travelerCount = 3) {
+  if (!content.isPlanBApplied && !content.isCustomEdited && spot?.details) {
+    const d = spot.details;
+    return {
+      address: d.address || spot.area || '',
+      hours: d.hours || (spot.closeTime ? `마감 ${spot.closeTime}` : '일정 참고'),
+      priceBreakdown: d.priceBreakdown || `${travelerCount}인 예상 ¥${Number(spot.estimatedJpy || 0).toLocaleString('ko-KR')}`,
+      highlights: Array.isArray(d.highlights) ? d.highlights : [],
+      notice: d.notice || spot.tip || '',
+    };
+  }
+  const activePrice = Number(content.activeEstimatedJpy || 0);
+  const perPerson = Math.round(activePrice / clampTravelerCount(travelerCount, 3));
+  const highlights = [];
+  if (content.activeSignature) highlights.push(content.activeSignature);
+  if (content.activePlanB?.walkHint) highlights.push(content.activePlanB.walkHint);
+  if (content.peakNote) highlights.push(`피크 주의: ${content.peakNote}`);
+  if (content.holidayNote) highlights.push(`휴무/유의: ${content.holidayNote}`);
+  return {
+    address: content.activeArea || spot?.area || '',
+    hours: content.activeCloseTime
+      ? `마감 ${content.activeCloseTime} (소요 약 ${content.activeDurationMin}분)`
+      : `소요 약 ${content.activeDurationMin}분`,
+    priceBreakdown: `${travelerCount}인 예상 ¥${activePrice.toLocaleString('ko-KR')} (1인 약 ¥${perPerson.toLocaleString('ko-KR')})`,
+    highlights,
+    notice: content.activeTip || spot?.tip || '',
+  };
+}
+
+export function getNearbyFoodOptions(spot, tripData = null, categoryId = 'all') {
+  if (!spot || typeof spot !== 'object') return [];
+  const planBs = Array.isArray(spot.planBs) ? spot.planBs : [];
+  const zonePool =
+    spot.zone && tripData?.nearbyFoodPool && Array.isArray(tripData.nearbyFoodPool[spot.zone])
+      ? tripData.nearbyFoodPool[spot.zone]
+      : [];
+  const spotNearby = Array.isArray(spot.nearbyOptions) ? spot.nearbyOptions : [];
+
+  const merged = [];
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const baseKey = normalizePlaceName(spot.name);
+  if (baseKey) seenNames.add(baseKey);
+
+  for (const item of [...planBs, ...zonePool, ...spotNearby]) {
+    if (!item || typeof item !== 'object' || !item.id) continue;
+    const itemName = typeof item.name === 'string' ? item.name.trim() : '';
+    const nameKey = normalizePlaceName(itemName);
+    if (seenIds.has(item.id)) continue;
+    if (nameKey && seenNames.has(nameKey)) continue;
+    seenIds.add(item.id);
+    if (nameKey) seenNames.add(nameKey);
+    merged.push({
+      ...item,
+      zone: item.zone || spot.zone || '',
+      durationMin: Number(item.durationMin) > 0 ? Number(item.durationMin) : Number(spot.durationMin) || 45,
+      foodCategory: item.foodCategory || spot.foodCategory || 'other',
+    });
+  }
+
+  if (!categoryId || categoryId === 'all') {
+    return merged;
+  }
+  return merged.filter((opt) => opt.foodCategory === categoryId);
+}
+
+export function getNearbyFoodCategories(spot, tripData = null) {
+  const categories =
+    Array.isArray(tripData?.foodCategories) && tripData.foodCategories.length > 0
+      ? tripData.foodCategories
+      : DEFAULT_FOOD_CATEGORIES;
+  const allOptions = getNearbyFoodOptions(spot, tripData, 'all');
+
+  return categories.map((cat) => ({
+    id: cat.id,
+    label: cat.label,
+    icon: cat.icon || '🍽️',
+    count: cat.id === 'all' ? allOptions.length : allOptions.filter((opt) => opt.foodCategory === cat.id).length,
+  }));
+}
+
+function extractSpotContent(spot, state, tripData = null) {
+  const customOverride = state?.customSpotOverrides?.[spot.id] || null;
   const selectedPlanBId = state?.planBSelections?.[spot.id] || null;
   const planBs = Array.isArray(spot.planBs) ? spot.planBs : [];
-  const activePlanB = selectedPlanBId ? planBs.find((item) => item.id === selectedPlanBId) || null : null;
-  const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
+  const nearbyOptions = getNearbyFoodOptions(spot, tripData, 'all');
+  const activePlanB =
+    !customOverride && selectedPlanBId
+      ? planBs.find((item) => item.id === selectedPlanBId) ||
+        nearbyOptions.find((item) => item.id === selectedPlanBId) ||
+        null
+      : null;
 
-  const activeName = activePlanB ? activePlanB.name : spot.name;
-  const activeArea = activePlanB ? activePlanB.area : spot.area;
-  const activeSignature = activePlanB ? activePlanB.signature : spot.signature;
-  const activeEstimatedJpy = activePlanB ? Number(activePlanB.estimatedJpy || 0) : Number(spot.estimatedJpy || 0);
-  const activeTip = activePlanB ? activePlanB.tip : spot.tip;
-  const activeMapQuery = activePlanB ? activePlanB.mapQuery : spot.mapQuery;
-  const activeCloseTime = (activePlanB && activePlanB.closeTime) || spot.closeTime || null;
+  const baseDuration = Number(spot.durationMin) > 0 ? Number(spot.durationMin) : 45;
+  const baseZone = spot.zone || '';
+
+  const activeName = customOverride ? customOverride.name : activePlanB ? activePlanB.name : spot.name;
+  const activeArea = customOverride
+    ? customOverride.area || spot.area
+    : activePlanB
+      ? activePlanB.area
+      : spot.area;
+  const activeSignature = customOverride
+    ? customOverride.signature || `직접 변경 일정 (${customOverride.durationMin || baseDuration}분)`
+    : activePlanB
+      ? activePlanB.signature
+      : spot.signature;
+  const activeEstimatedJpy = customOverride
+    ? Number(customOverride.estimatedJpy ?? spot.estimatedJpy ?? 0)
+    : activePlanB
+      ? Number(activePlanB.estimatedJpy || 0)
+      : Number(spot.estimatedJpy || 0);
+  const activeTip = customOverride
+    ? customOverride.tip || '사용자 직접 수정 일정입니다.'
+    : activePlanB
+      ? activePlanB.tip
+      : spot.tip;
+  const activeMapQuery = customOverride
+    ? customOverride.mapQuery || (customOverride.name === spot.name ? spot.mapQuery : customOverride.name)
+    : activePlanB
+      ? activePlanB.mapQuery
+      : spot.mapQuery;
+  const activeCloseTime = customOverride ? null : (activePlanB && activePlanB.closeTime) || spot.closeTime || null;
+  const activeDurationMin = customOverride
+    ? Number(customOverride.durationMin) > 0
+      ? Number(customOverride.durationMin)
+      : baseDuration
+    : activePlanB && Number(activePlanB.durationMin) > 0
+      ? Number(activePlanB.durationMin)
+      : baseDuration;
+  const activeZone = customOverride
+    ? customOverride.zone || baseZone
+    : activePlanB
+      ? activePlanB.zone || baseZone
+      : baseZone;
+  const peakNote = customOverride ? '' : activePlanB ? activePlanB.peakNote || '' : spot.peakNote || '';
+  const holidayNote = customOverride ? '' : activePlanB ? activePlanB.holidayNote || '' : spot.holidayNote || '';
+
+  return {
+    customOverride,
+    planBs,
+    nearbyOptions,
+    activePlanB,
+    activeName,
+    activeArea,
+    activeSignature,
+    activeEstimatedJpy,
+    activeTip,
+    activeMapQuery,
+    activeCloseTime,
+    activeDurationMin,
+    activeZone,
+    peakNote,
+    holidayNote,
+    isCustomEdited: Boolean(customOverride),
+    isPlanBApplied: Boolean(activePlanB),
+    changedSchedule:
+      Boolean(customOverride) ||
+      Boolean(activePlanB && (activeDurationMin !== baseDuration || activeZone !== baseZone)),
+  };
+}
+
+export function resolveSpotView(spot, state, dayId = null, tripData = null, scheduleOverride = null) {
+  const c = extractSpotContent(spot, state, tripData);
+  const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
+  const prevZone = scheduleOverride?.prevZone ?? null;
+  const transitOptions = getSpotTransitOptions(spot, prevZone, c.activeZone, travelerCount);
+  const selectedTransitId = state?.transitSelections?.[spot.id] || null;
+  const defaultTransit = transitOptions[0] || null;
+  const activeTransit =
+    (selectedTransitId && transitOptions.find((opt) => opt.id === selectedTransitId)) || defaultTransit;
+  const isCustomTransit = Boolean(activeTransit && defaultTransit && activeTransit.id !== defaultTransit.id);
+  const transitDurationDelta = isCustomTransit ? activeTransit.durationMin - defaultTransit.durationMin : 0;
+  const transitCostIncludedInSpot = Boolean(spot.transitCostIncludedInSpot);
+  const resolvedEstimatedJpy =
+    transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited ? activeTransit.costJpy : c.activeEstimatedJpy;
+  const extraTransitCostJpy = transitCostIncludedInSpot ? 0 : activeTransit ? activeTransit.costJpy : 0;
+  const effectiveDurationMin =
+    transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited
+      ? Math.max(15, c.activeDurationMin + transitDurationDelta)
+      : c.activeDurationMin;
+  const details = buildSpotDetails(spot, c, travelerCount);
+
   const activeDeadlineTime = spot.deadlineTime || null;
   const activeDeadlineType = spot.deadlineType || null;
-  const peakNote = activePlanB ? activePlanB.peakNote || '' : spot.peakNote || '';
-  const holidayNote = activePlanB ? activePlanB.holidayNote || '' : spot.holidayNote || '';
   const cautionBadges = [];
-  if (peakNote) cautionBadges.push({ type: 'peak', icon: '⏳', label: peakNote });
-  if (holidayNote) cautionBadges.push({ type: 'holiday', icon: '🗓️', label: holidayNote });
+  if (c.peakNote) cautionBadges.push({ type: 'peak', icon: '⏳', label: c.peakNote });
+  if (c.holidayNote) cautionBadges.push({ type: 'holiday', icon: '🗓️', label: c.holidayNote });
 
   const completed = Boolean(state?.completedSpotIds?.includes(spot.id));
   const skipped = Boolean(state?.skippedSpotIds?.includes(spot.id));
@@ -180,10 +533,15 @@ export function resolveSpotView(spot, state, dayId = null) {
 
   const rawOffset = dayId ? clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0) : 0;
   const baseMin = parseTimeToMinutes(spot.time);
+  const autoMin =
+    scheduleOverride && Number.isFinite(scheduleOverride.autoMin) ? scheduleOverride.autoMin : baseMin;
+  const autoTime = autoMin !== null ? formatMinutesToTime(autoMin) : spot.time;
+  const isAutoAdjusted = !completed && !skipped && autoMin !== null && baseMin !== null && autoMin !== baseMin;
+
   const effectiveOffset = !completed && !skipped ? rawOffset : 0;
-  const effectiveMin = baseMin !== null ? baseMin + effectiveOffset : null;
+  const effectiveMin = autoMin !== null ? autoMin + effectiveOffset : null;
   const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time;
-  const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== spot.time;
+  const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== autoTime;
 
   const warnings = [];
   if (!completed && !skipped && effectiveMin !== null) {
@@ -192,7 +550,7 @@ export function resolveSpotView(spot, state, dayId = null) {
       if (deadlineMin !== null && effectiveMin > deadlineMin) {
         warnings.push({
           spotId: spot.id,
-          spotName: activeName,
+          spotName: c.activeName,
           type: 'airport-exceeded',
           severity: 'danger',
           label: '공항 출발 데드라인 초과',
@@ -200,29 +558,35 @@ export function resolveSpotView(spot, state, dayId = null) {
         });
       }
     }
-    if (activeCloseTime) {
-      const closeMin = parseTimeToMinutes(activeCloseTime);
+    if (c.activeCloseTime) {
+      const closeMin = parseTimeToMinutes(c.activeCloseTime);
       if (closeMin !== null) {
         if (effectiveMin >= closeMin) {
           warnings.push({
             spotId: spot.id,
-            spotName: activeName,
+            spotName: c.activeName,
             type: 'close-exceeded',
             severity: 'danger',
             label: '영업 마감 초과',
-            detail: `${effectiveTime} 도착 예상 (마감 ${activeCloseTime})`,
+            detail: `${effectiveTime} 도착 예상 (마감 ${c.activeCloseTime})`,
           });
         } else if (closeMin - effectiveMin <= 30) {
           warnings.push({
             spotId: spot.id,
-            spotName: activeName,
+            spotName: c.activeName,
             type: 'close-soon',
             severity: 'warn',
             label: '마감 임박 (30분 이내)',
-            detail: `${effectiveTime} 도착 예상 (마감 ${activeCloseTime})`,
+            detail: `${effectiveTime} 도착 예상 (마감 ${c.activeCloseTime})`,
           });
         }
       }
+    }
+  }
+
+  if (scheduleOverride && Array.isArray(scheduleOverride.extraWarnings)) {
+    for (const ew of scheduleOverride.extraWarnings) {
+      warnings.push(ew);
     }
   }
 
@@ -236,35 +600,57 @@ export function resolveSpotView(spot, state, dayId = null) {
     id: spot.id,
     time: spot.time,
     originalTime: spot.time,
+    autoMin,
+    autoTime,
+    isAutoAdjusted,
+    effectiveMin,
     effectiveTime,
     isShifted,
     timeOffsetMin: isShifted ? effectiveOffset : 0,
-    closeTime: activeCloseTime,
+    durationMin: effectiveDurationMin,
+    zone: c.activeZone,
+    isFixedTime: Boolean(spot.isFixedTime),
+    closeTime: c.activeCloseTime,
     deadlineTime: activeDeadlineTime,
     deadlineType: activeDeadlineType,
-    peakNote,
-    holidayNote,
+    peakNote: c.peakNote,
+    holidayNote: c.holidayNote,
     cautionBadges,
     warnings,
     conflictLevel,
     category: spot.category,
     costCategory: spot.costCategory || 'other',
-    transitFromPrev: spot.transitFromPrev,
-    name: activeName,
-    area: activeArea,
-    signature: activeSignature,
-    estimatedJpy: activeEstimatedJpy,
-    perPersonEstimatedJpy: Math.round(activeEstimatedJpy / travelerCount),
-    tip: activeTip,
-    mapQuery: activeMapQuery,
-    mapUrl: buildGoogleMapsUrl(activeMapQuery),
-    isPlanBApplied: Boolean(activePlanB),
-    activePlanBId: activePlanB ? activePlanB.id : null,
-    activePlanB,
-    walkHint: activePlanB ? activePlanB.walkHint : '',
+    transitFromPrev:
+      scheduleOverride && typeof scheduleOverride.transitFromPrev === 'string'
+        ? scheduleOverride.transitFromPrev
+        : spot.transitFromPrev,
+    details,
+    transitOptions,
+    activeTransit,
+    activeTransitId: activeTransit ? activeTransit.id : null,
+    isCustomTransit,
+    transitCostJpy: extraTransitCostJpy,
+    perPersonTransitCostJpy: Math.round(extraTransitCostJpy / travelerCount),
+    transitCostIncludedInSpot,
+    name: c.activeName,
+    area: c.activeArea,
+    signature: c.activeSignature,
+    estimatedJpy: resolvedEstimatedJpy,
+    perPersonEstimatedJpy: Math.round(resolvedEstimatedJpy / travelerCount),
+    tip: c.activeTip,
+    mapQuery: c.activeMapQuery,
+    mapUrl: buildGoogleMapsUrl(c.activeMapQuery),
+    isFoodSpot: Boolean(spot.isFoodSpot),
+    foodCategory: (c.activePlanB && c.activePlanB.foodCategory) || spot.foodCategory || '',
+    nearbyCount: c.nearbyOptions.length,
+    isPlanBApplied: c.isPlanBApplied,
+    isCustomEdited: c.isCustomEdited,
+    activePlanBId: c.activePlanB ? c.activePlanB.id : null,
+    activePlanB: c.activePlanB,
+    walkHint: c.activePlanB ? c.activePlanB.walkHint || '' : '',
     originalName: spot.name,
     originalEstimatedJpy: Number(spot.estimatedJpy || 0),
-    planBs,
+    planBs: c.planBs,
     completed,
     skipped,
     actualJpy,
@@ -273,35 +659,163 @@ export function resolveSpotView(spot, state, dayId = null) {
   };
 }
 
-export function getNowSpot(tripData, state) {
-  const days = Array.isArray(tripData?.days) ? tripData.days : [];
-  for (const day of days) {
-    for (const spot of day.spots || []) {
-      const isCompleted = state?.completedSpotIds?.includes(spot.id);
-      const isSkipped = state?.skippedSpotIds?.includes(spot.id);
-      if (!isCompleted && !isSkipped) {
-        return {
-          dayId: day.id,
-          dayShortLabel: day.shortLabel,
-          dayDateLabel: day.dateLabel,
-          dayTitle: day.title,
-          spot,
-          resolved: resolveSpotView(spot, state, day.id),
-        };
-      }
-    }
-  }
-  return null;
-}
-
-export function evaluateDaySchedule(day, state) {
+export function evaluateDaySchedule(day, state, tripData = null) {
   const dayId = day?.id || 'day1';
   const offsetMin = clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0);
-  const spots = (day?.spots || []).map((spot) => resolveSpotView(spot, state, dayId));
+  const rawSpots = Array.isArray(day?.spots) ? day.spots : [];
+  const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
+
+  const resolvedSpots = [];
+  let prevActive = null;
+  let segmentDirty = false;
+
+  for (const spot of rawSpots) {
+    const c = extractSpotContent(spot, state, tripData);
+    const completed = Boolean(state?.completedSpotIds?.includes(spot.id));
+    const skipped = Boolean(state?.skippedSpotIds?.includes(spot.id));
+    const isFixedTime = Boolean(spot.isFixedTime);
+    const baseMin = parseTimeToMinutes(spot.time);
+
+    if (skipped) {
+      segmentDirty = true;
+      resolvedSpots.push(
+        resolveSpotView(spot, state, dayId, tripData, {
+          autoMin: baseMin,
+          prevZone: prevActive?.zone || null,
+        }),
+      );
+      continue;
+    }
+
+    const prevZone = prevActive?.zone || null;
+    const transitOptions = getSpotTransitOptions(spot, prevZone, c.activeZone, travelerCount);
+    const selectedTransitId = state?.transitSelections?.[spot.id] || null;
+    const defaultTransit = transitOptions[0] || null;
+    const activeTransit =
+      (selectedTransitId && transitOptions.find((opt) => opt.id === selectedTransitId)) || defaultTransit;
+    const isCustomTransit = Boolean(activeTransit && defaultTransit && activeTransit.id !== defaultTransit.id);
+    const transitDeltaMin = isCustomTransit ? activeTransit.durationMin - defaultTransit.durationMin : 0;
+
+    if (completed) {
+      const view = resolveSpotView(spot, state, dayId, tripData, {
+        autoMin: baseMin,
+        prevZone,
+      });
+      resolvedSpots.push(view);
+      prevActive = {
+        id: spot.id,
+        name: c.activeName,
+        autoMin: baseMin,
+        durationMin: view.durationMin,
+        zone: c.activeZone,
+        isFixedTime,
+        resolvedIndex: resolvedSpots.length - 1,
+      };
+      segmentDirty = false;
+      continue;
+    }
+
+    if (isFixedTime) {
+      let nextTransit = spot.transitFromPrev;
+      const zoneChanged = c.activeZone !== (spot.zone || '');
+      if (
+        (segmentDirty || zoneChanged || (isCustomTransit && !spot.transitCostIncludedInSpot)) &&
+        prevActive &&
+        prevActive.autoMin !== null &&
+        baseMin !== null
+      ) {
+        const useSelectedIncoming = isCustomTransit && !spot.transitCostIncludedInSpot && activeTransit;
+        const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
+        const legMinutes = useSelectedIncoming ? activeTransit.durationMin : transit.minutes;
+        const projectedArrival = prevActive.autoMin + prevActive.durationMin + legMinutes;
+        if (projectedArrival > baseMin) {
+          const prevResolved = resolvedSpots[prevActive.resolvedIndex];
+          if (prevResolved) {
+            prevResolved.warnings.push({
+              spotId: prevActive.id,
+              spotName: prevActive.name,
+              type: 'fixed-anchor-conflict',
+              severity: 'danger',
+              label: '고정 일정 시간 충돌',
+              detail: `${c.activeName} (${spot.time}) 전 도착 예상 ${formatMinutesToTime(projectedArrival)}`,
+            });
+            prevResolved.conflictLevel = 'danger';
+          }
+        }
+        nextTransit = useSelectedIncoming
+          ? formatTransitSummary(activeTransit)
+          : `${prevActive.name} → ${transit.text} (자동 재연결)`;
+      } else if (spot.transitCostIncludedInSpot && isCustomTransit && activeTransit) {
+        nextTransit = formatTransitSummary(activeTransit);
+      }
+
+      const view = resolveSpotView(spot, state, dayId, tripData, {
+        autoMin: baseMin,
+        transitFromPrev: nextTransit,
+        prevZone,
+      });
+      resolvedSpots.push(view);
+      prevActive = {
+        id: spot.id,
+        name: c.activeName,
+        autoMin: baseMin,
+        durationMin: view.durationMin,
+        zone: c.activeZone,
+        isFixedTime: true,
+        resolvedIndex: resolvedSpots.length - 1,
+      };
+      segmentDirty = c.changedSchedule || (Boolean(spot.transitCostIncludedInSpot) && transitDeltaMin !== 0);
+      continue;
+    }
+
+    let autoMin = baseMin;
+    let nextTransit = spot.transitFromPrev;
+
+    if (segmentDirty && baseMin !== null) {
+      if (prevActive && prevActive.autoMin !== null) {
+        const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
+        const legMinutes = isCustomTransit && activeTransit ? activeTransit.durationMin : transit.minutes;
+        const projected = prevActive.autoMin + prevActive.durationMin + legMinutes;
+        autoMin = roundMinutesTo5(projected);
+        nextTransit =
+          isCustomTransit && activeTransit
+            ? formatTransitSummary(activeTransit)
+            : `${prevActive.name} → ${transit.text} (자동 재연결)`;
+      } else if (isCustomTransit && activeTransit) {
+        autoMin = roundMinutesTo5(baseMin + transitDeltaMin);
+        nextTransit = formatTransitSummary(activeTransit);
+      } else {
+        nextTransit = '오늘 첫 일정 · 숙소에서 출발';
+      }
+    } else if (isCustomTransit && activeTransit && baseMin !== null) {
+      autoMin = roundMinutesTo5(baseMin + transitDeltaMin);
+      nextTransit = formatTransitSummary(activeTransit);
+    }
+
+    const view = resolveSpotView(spot, state, dayId, tripData, {
+      autoMin,
+      transitFromPrev: nextTransit,
+      prevZone,
+    });
+    resolvedSpots.push(view);
+
+    if (c.changedSchedule || transitDeltaMin !== 0) {
+      segmentDirty = true;
+    }
+    prevActive = {
+      id: spot.id,
+      name: c.activeName,
+      autoMin,
+      durationMin: view.durationMin,
+      zone: c.activeZone,
+      isFixedTime: false,
+      resolvedIndex: resolvedSpots.length - 1,
+    };
+  }
+
   const warnings = [];
   let shiftedCount = 0;
-
-  for (const r of spots) {
+  for (const r of resolvedSpots) {
     if (!r.completed && !r.skipped) {
       shiftedCount += 1;
     }
@@ -315,13 +829,87 @@ export function evaluateDaySchedule(day, state) {
     offsetMin,
     offsetLabel: formatOffsetLabel(offsetMin),
     shiftedCount,
-    spots,
+    spots: resolvedSpots,
     warnings,
     hasAirportConflict: warnings.some((w) => w.type === 'airport-exceeded'),
     hasCloseConflict: warnings.some((w) => w.type === 'close-exceeded' || w.type === 'close-soon'),
+    hasAnchorConflict: warnings.some((w) => w.type === 'fixed-anchor-conflict'),
     dangerCount: warnings.filter((w) => w.severity === 'danger').length,
     warnCount: warnings.filter((w) => w.severity === 'warn').length,
   };
+}
+
+export function formatTimeDeltaBadge(deltaMin) {
+  if (!Number.isFinite(deltaMin)) return '';
+  const rounded = Math.round(deltaMin);
+  if (rounded === 0) return '';
+  if (rounded < 0) {
+    return `-${Math.abs(rounded)}분 당겨짐`;
+  }
+  return `+${rounded}분 밀림`;
+}
+
+export function computeScheduleTimeDiffs(prevEval, nextEval) {
+  const prevSpots = Array.isArray(prevEval?.spots) ? prevEval.spots : [];
+  const nextSpots = Array.isArray(nextEval?.spots) ? nextEval.spots : [];
+  if (!prevSpots.length || !nextSpots.length) return {};
+
+  const prevById = new Map();
+  for (const spot of prevSpots) {
+    if (spot && spot.id) {
+      prevById.set(spot.id, spot);
+    }
+  }
+
+  const getEffectiveMin = (spot) => {
+    if (Number.isFinite(spot?.effectiveMin)) return spot.effectiveMin;
+    return parseTimeToMinutes(spot?.effectiveTime ?? spot?.time);
+  };
+
+  const diffs = {};
+  for (const nextSpot of nextSpots) {
+    if (!nextSpot || !nextSpot.id) continue;
+    if (nextSpot.completed || nextSpot.skipped) continue;
+    const prevSpot = prevById.get(nextSpot.id);
+    if (!prevSpot || prevSpot.completed || prevSpot.skipped) continue;
+
+    const prevMin = getEffectiveMin(prevSpot);
+    const nextMin = getEffectiveMin(nextSpot);
+    if (!Number.isFinite(prevMin) || !Number.isFinite(nextMin)) continue;
+
+    const deltaMin = Math.round(nextMin - prevMin);
+    if (deltaMin === 0) continue;
+
+    diffs[nextSpot.id] = {
+      deltaMin,
+      direction: deltaMin < 0 ? 'pulled' : 'pushed',
+      label: formatTimeDeltaBadge(deltaMin),
+    };
+  }
+
+  return diffs;
+}
+
+export function getNowSpot(tripData, state) {
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  for (const day of days) {
+    const evaluated = evaluateDaySchedule(day, state, tripData);
+    for (let idx = 0; idx < (day.spots || []).length; idx += 1) {
+      const spot = day.spots[idx];
+      const resolved = evaluated.spots[idx];
+      if (resolved && !resolved.completed && !resolved.skipped) {
+        return {
+          dayId: day.id,
+          dayShortLabel: day.shortLabel,
+          dayDateLabel: day.dateLabel,
+          dayTitle: day.title,
+          spot,
+          resolved,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 export function setActiveDay(state, dayId) {
@@ -366,42 +954,20 @@ export function setActiveTab(state, tabId) {
   return { ...state, activeTab: tabId };
 }
 
-export function setCoursePreset(state, presetId) {
-  const validPreset = VALID_PRESETS.has(presetId) ? presetId : 'food-full';
+export function setCoursePreset(state) {
   return {
     ...state,
-    coursePreset: validPreset,
+    coursePreset: DEFAULT_COURSE_PRESET,
     onboardingDone: true,
     activeDayId: 'day1',
   };
 }
 
-export function completeOnboarding(state, presetId) {
-  const validPreset = VALID_PRESETS.has(presetId) ? presetId : state.coursePreset || 'food-full';
+export function completeOnboarding(state) {
   return {
     ...state,
-    coursePreset: validPreset,
+    coursePreset: DEFAULT_COURSE_PRESET,
     onboardingDone: true,
-  };
-}
-
-export function toggleLargeText(state) {
-  return {
-    ...state,
-    settings: {
-      ...state.settings,
-      largeText: !state.settings?.largeText,
-    },
-  };
-}
-
-export function toggleHighContrast(state) {
-  return {
-    ...state,
-    settings: {
-      ...state.settings,
-      highContrast: !state.settings?.highContrast,
-    },
   };
 }
 
@@ -447,9 +1013,90 @@ export function selectPlanB(state, spotId, planBId) {
   } else {
     next[spotId] = String(planBId);
   }
+  const nextCustom = { ...(state.customSpotOverrides || {}) };
+  delete nextCustom[spotId];
+  const nextTransit = { ...(state.transitSelections || {}) };
+  delete nextTransit[spotId];
   return {
     ...state,
     planBSelections: next,
+    customSpotOverrides: nextCustom,
+    transitSelections: nextTransit,
+  };
+}
+
+export function selectSpotTransit(state, spotId, transitId) {
+  if (!spotId) return state;
+  const next = { ...(state.transitSelections || {}) };
+  if (!transitId) {
+    delete next[spotId];
+  } else {
+    next[spotId] = String(transitId);
+  }
+  return {
+    ...state,
+    transitSelections: next,
+  };
+}
+
+export function resolveCustomSpotMapQuery({ prevName = '', prevMapQuery = '', nextName = '', rawMapQuery = '' } = {}) {
+  const cleanPrevName = typeof prevName === 'string' ? prevName.trim() : '';
+  const cleanPrevQuery = typeof prevMapQuery === 'string' ? prevMapQuery.trim() : '';
+  const cleanNextName = typeof nextName === 'string' ? nextName.trim() : '';
+  const cleanRawQuery = typeof rawMapQuery === 'string' ? rawMapQuery.trim() : '';
+  if (!cleanRawQuery) return '';
+  if (cleanNextName && cleanNextName !== cleanPrevName && cleanRawQuery === cleanPrevQuery) {
+    return '';
+  }
+  return cleanRawQuery;
+}
+
+export function setCustomSpot(state, spotId, { name, durationMin, estimatedJpy, area, mapQuery, tip } = {}) {
+  if (!spotId) return state;
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (!cleanName) return state;
+
+  const parsedDuration = Number(durationMin);
+  const clampedDuration =
+    Number.isFinite(parsedDuration) && parsedDuration > 0
+      ? Math.max(15, Math.min(360, Math.round(parsedDuration)))
+      : null;
+
+  const parsedEstimated = Number(estimatedJpy);
+  const cleanEstimated =
+    estimatedJpy !== undefined && estimatedJpy !== '' && Number.isFinite(parsedEstimated) && parsedEstimated >= 0
+      ? Math.round(parsedEstimated)
+      : null;
+
+  const override = {
+    name: cleanName,
+    ...(clampedDuration !== null ? { durationMin: clampedDuration } : {}),
+    ...(cleanEstimated !== null ? { estimatedJpy: cleanEstimated } : {}),
+    ...(typeof area === 'string' && area.trim() ? { area: area.trim() } : {}),
+    ...(typeof mapQuery === 'string' && mapQuery.trim() ? { mapQuery: mapQuery.trim() } : {}),
+    ...(typeof tip === 'string' && tip.trim() ? { tip: tip.trim() } : {}),
+  };
+
+  const nextPlanB = { ...(state.planBSelections || {}) };
+  delete nextPlanB[spotId];
+
+  return {
+    ...state,
+    planBSelections: nextPlanB,
+    customSpotOverrides: {
+      ...(state.customSpotOverrides || {}),
+      [spotId]: override,
+    },
+  };
+}
+
+export function clearCustomSpot(state, spotId) {
+  if (!spotId || !state?.customSpotOverrides?.[spotId]) return state;
+  const nextCustom = { ...state.customSpotOverrides };
+  delete nextCustom[spotId];
+  return {
+    ...state,
+    customSpotOverrides: nextCustom,
   };
 }
 
@@ -520,7 +1167,7 @@ export function setSpotNote(state, spotId, note) {
   };
 }
 
-export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, largeText, highContrast } = {}) {
+export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount } = {}) {
   const nextRate = Number(exchangeRate);
   const nextBudget = Number(totalBudgetJpy);
   const nextCount = travelerCount !== undefined ? clampTravelerCount(travelerCount, state.settings.travelerCount || 3) : (state.settings.travelerCount || 3);
@@ -531,8 +1178,6 @@ export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCo
       exchangeRate: Number.isFinite(nextRate) && nextRate > 0 ? Math.round(nextRate * 100) / 100 : state.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(nextBudget) && nextBudget >= 0 ? Math.round(nextBudget) : state.settings.totalBudgetJpy,
       travelerCount: nextCount,
-      largeText: typeof largeText === 'boolean' ? largeText : Boolean(state.settings?.largeText),
-      highContrast: typeof highContrast === 'boolean' ? highContrast : Boolean(state.settings?.highContrast),
     },
   };
 }
@@ -669,6 +1314,7 @@ export function computeSummary(tripData, state) {
   let completedCount = 0;
   let skippedCount = 0;
   let estimatedTotalJpy = 0;
+  let remainingEstimatedJpy = 0;
   let spotSpentJpy = 0;
   let extraSpentJpy = 0;
 
@@ -706,15 +1352,18 @@ export function computeSummary(tripData, state) {
     }
   }
 
-  const days = (tripData?.days || []).map((day) => {
+  const rawDays = (tripData?.days || []).map((day) => {
     const spots = day.spots || [];
     let dayCompleted = 0;
     let daySkipped = 0;
+    let dayRemainingSpotsCount = 0;
     let dayEstimatedJpy = 0;
+    let dayRemainingEstimatedJpy = 0;
     let daySpotActualJpy = 0;
+    let prevZone = null;
 
     for (const spot of spots) {
-      const resolved = resolveSpotView(spot, state);
+      const resolved = resolveSpotView(spot, state, day.id, tripData, { prevZone });
       const catKey = mapExpenseCategoryToKey(resolved.costCategory);
       totalSpots += 1;
       if (resolved.completed) {
@@ -725,9 +1374,21 @@ export function computeSummary(tripData, state) {
         daySkipped += 1;
       }
       if (!resolved.skipped) {
-        estimatedTotalJpy += resolved.estimatedJpy;
-        dayEstimatedJpy += resolved.estimatedJpy;
+        const spotAndTransitEst = resolved.estimatedJpy + resolved.transitCostJpy;
+        estimatedTotalJpy += spotAndTransitEst;
+        dayEstimatedJpy += spotAndTransitEst;
         categoryTotals[catKey].estimatedJpy += resolved.estimatedJpy;
+        if (resolved.transitCostJpy > 0) {
+          categoryTotals.transit.estimatedJpy += resolved.transitCostJpy;
+        }
+        if (!resolved.completed) {
+          dayRemainingSpotsCount += 1;
+          if (resolved.actualJpy === null) {
+            remainingEstimatedJpy += spotAndTransitEst;
+            dayRemainingEstimatedJpy += spotAndTransitEst;
+          }
+        }
+        prevZone = resolved.zone || prevZone;
       }
       if (resolved.actualJpy !== null) {
         spotSpentJpy += resolved.actualJpy;
@@ -746,8 +1407,12 @@ export function computeSummary(tripData, state) {
       totalSpots: spots.length,
       completedCount: dayCompleted,
       skippedCount: daySkipped,
+      remainingSpotsCount: dayRemainingSpotsCount,
+      isDayRemaining: dayRemainingSpotsCount > 0,
       estimatedJpy: dayEstimatedJpy,
       perPersonEstimatedJpy: Math.round(dayEstimatedJpy / travelerCount),
+      remainingEstimatedJpy: dayRemainingEstimatedJpy,
+      perPersonRemainingEstimatedJpy: Math.round(dayRemainingEstimatedJpy / travelerCount),
       actualJpy: dayActualJpy,
       perPersonActualJpy: Math.round(dayActualJpy / travelerCount),
       actualKrw: Math.round(dayActualJpy * rate),
@@ -759,6 +1424,24 @@ export function computeSummary(tripData, state) {
   const totalBudgetKrw = Math.round(totalBudgetJpy * rate);
   const remainingBudgetJpy = totalBudgetJpy - totalSpentJpy;
   const remainingBudgetKrw = Math.round(remainingBudgetJpy * rate);
+  const projectedBalanceJpy = remainingBudgetJpy - remainingEstimatedJpy;
+  const projectedBalanceKrw = Math.round(projectedBalanceJpy * rate);
+  const isProjectedShortfall = projectedBalanceJpy < 0;
+  const remainingDaysCount = rawDays.filter((d) => d.remainingSpotsCount > 0).length;
+  const spendableRemainingJpy = Math.max(0, remainingBudgetJpy);
+  const dailyRecommendedJpy = remainingDaysCount > 0 ? Math.round(spendableRemainingJpy / remainingDaysCount) : 0;
+  const dailyRecommendedKrw = Math.round(dailyRecommendedJpy * rate);
+  const perPersonDailyRecommendedJpy =
+    remainingDaysCount > 0 ? Math.round(dailyRecommendedJpy / travelerCount) : 0;
+  const perPersonDailyRecommendedKrw = Math.round(perPersonDailyRecommendedJpy * rate);
+
+  const days = rawDays.map((d) => ({
+    ...d,
+    recommendedDailyJpy: d.isDayRemaining ? dailyRecommendedJpy : 0,
+    recommendedDailyKrw: d.isDayRemaining ? dailyRecommendedKrw : 0,
+    perPersonRecommendedDailyJpy: d.isDayRemaining ? perPersonDailyRecommendedJpy : 0,
+    perPersonRecommendedDailyKrw: d.isDayRemaining ? perPersonDailyRecommendedKrw : 0,
+  }));
   const progressPercent = totalSpots > 0 ? Math.round((completedCount / totalSpots) * 100) : 0;
   const budgetUsagePercent = totalBudgetJpy > 0 ? Math.min(999, Math.round((totalSpentJpy / totalBudgetJpy) * 100)) : 0;
 
@@ -812,6 +1495,8 @@ export function computeSummary(tripData, state) {
     progressPercent,
     estimatedTotalJpy,
     estimatedTotalKrw: Math.round(estimatedTotalJpy * rate),
+    remainingEstimatedJpy,
+    remainingEstimatedKrw: Math.round(remainingEstimatedJpy * rate),
     spotSpentJpy,
     extraSpentJpy,
     totalSpentJpy,
@@ -820,6 +1505,14 @@ export function computeSummary(tripData, state) {
     totalBudgetKrw,
     remainingBudgetJpy,
     remainingBudgetKrw,
+    projectedBalanceJpy,
+    projectedBalanceKrw,
+    isProjectedShortfall,
+    remainingDaysCount,
+    dailyRecommendedJpy,
+    dailyRecommendedKrw,
+    perPersonDailyRecommendedJpy,
+    perPersonDailyRecommendedKrw,
     isOverBudget: totalSpentJpy > totalBudgetJpy,
     budgetUsagePercent,
     perPerson: {
@@ -827,6 +1520,10 @@ export function computeSummary(tripData, state) {
       budgetKrw: Math.round(perPersonBudgetJpy * rate),
       estimatedJpy: perPersonEstimatedJpy,
       estimatedKrw: Math.round(perPersonEstimatedJpy * rate),
+      remainingEstimatedJpy: Math.round(remainingEstimatedJpy / travelerCount),
+      projectedBalanceJpy: Math.round(projectedBalanceJpy / travelerCount),
+      dailyRecommendedJpy: perPersonDailyRecommendedJpy,
+      dailyRecommendedKrw: perPersonDailyRecommendedKrw,
       spentJpy: perPersonSpentJpy,
       spentKrw: Math.round(perPersonSpentJpy * rate),
       remainingJpy: perPersonRemainingJpy,
@@ -893,8 +1590,35 @@ function normalizeState(raw, tripData) {
   const settingsBudget = Number(raw.settings?.totalBudgetJpy);
   const settingsTravelers = clampTravelerCount(raw.settings?.travelerCount, base.settings.travelerCount);
   const clinicEstimated = Number(raw.clinicBooking?.estimatedJpy);
-  const coursePreset = VALID_PRESETS.has(raw.coursePreset) ? raw.coursePreset : base.coursePreset;
-  const onboardingDone = typeof raw.onboardingDone === 'boolean' ? raw.onboardingDone : true;
+  const coursePreset = DEFAULT_COURSE_PRESET;
+  const onboardingDone = true;
+
+  const customSpotOverrides = {};
+  if (raw.customSpotOverrides && typeof raw.customSpotOverrides === 'object' && !Array.isArray(raw.customSpotOverrides)) {
+    for (const [k, v] of Object.entries(raw.customSpotOverrides)) {
+      if (typeof k === 'string' && v && typeof v === 'object' && typeof v.name === 'string' && v.name.trim()) {
+        const dur = Number(v.durationMin);
+        const est = Number(v.estimatedJpy);
+        customSpotOverrides[k] = {
+          name: v.name.trim(),
+          ...(Number.isFinite(dur) && dur > 0 ? { durationMin: Math.max(15, Math.min(360, Math.round(dur))) } : {}),
+          ...(Number.isFinite(est) && est >= 0 ? { estimatedJpy: Math.round(est) } : {}),
+          ...(typeof v.area === 'string' && v.area.trim() ? { area: v.area.trim() } : {}),
+          ...(typeof v.mapQuery === 'string' && v.mapQuery.trim() ? { mapQuery: v.mapQuery.trim() } : {}),
+          ...(typeof v.tip === 'string' && v.tip.trim() ? { tip: v.tip.trim() } : {}),
+        };
+      }
+    }
+  }
+
+  const transitSelections = {};
+  if (raw.transitSelections && typeof raw.transitSelections === 'object' && !Array.isArray(raw.transitSelections)) {
+    for (const [k, v] of Object.entries(raw.transitSelections)) {
+      if (typeof k === 'string' && typeof v === 'string' && v.trim()) {
+        transitSelections[k] = v.trim();
+      }
+    }
+  }
 
   const dayTimeOffsets = { day1: 0, day2: 0, day3: 0 };
   for (const day of tripData?.days || []) {
@@ -908,6 +1632,14 @@ function normalizeState(raw, tripData) {
     }
   }
 
+  const rawAccName = typeof raw.accommodation?.name === 'string' ? raw.accommodation.name.trim() : '';
+  const rawAccAddress = typeof raw.accommodation?.address === 'string' ? raw.accommodation.address.trim() : '';
+  const hasCustomAcc = Boolean(rawAccName);
+
+  const rawClinicName = typeof raw.clinicBooking?.name === 'string' ? raw.clinicBooking.name.trim() : '';
+  const rawClinicAddress = typeof raw.clinicBooking?.address === 'string' ? raw.clinicBooking.address.trim() : '';
+  const hasCustomClinic = Boolean(rawClinicName);
+
   return {
     version: 1,
     coursePreset,
@@ -918,6 +1650,8 @@ function normalizeState(raw, tripData) {
     completedSpotIds: toStringArray(raw.completedSpotIds),
     skippedSpotIds: toStringArray(raw.skippedSpotIds),
     planBSelections,
+    customSpotOverrides,
+    transitSelections,
     spotExpenses,
     extraExpenses,
     spotNotes,
@@ -926,24 +1660,44 @@ function normalizeState(raw, tripData) {
       exchangeRate: Number.isFinite(settingsRate) && settingsRate > 0 ? Math.round(settingsRate * 100) / 100 : base.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(settingsBudget) && settingsBudget >= 0 ? Math.round(settingsBudget) : base.settings.totalBudgetJpy,
       travelerCount: settingsTravelers,
-      largeText: Boolean(raw.settings?.largeText),
-      highContrast: Boolean(raw.settings?.highContrast),
     },
     accommodation: {
-      name: typeof raw.accommodation?.name === 'string' ? raw.accommodation.name.trim() : base.accommodation.name,
-      area: typeof raw.accommodation?.area === 'string' ? raw.accommodation.area.trim() : base.accommodation.area,
-      address: typeof raw.accommodation?.address === 'string' ? raw.accommodation.address.trim() : base.accommodation.address,
-      checkIn: typeof raw.accommodation?.checkIn === 'string' ? raw.accommodation.checkIn.trim() : base.accommodation.checkIn,
-      checkOut: typeof raw.accommodation?.checkOut === 'string' ? raw.accommodation.checkOut.trim() : base.accommodation.checkOut,
-      memo: typeof raw.accommodation?.memo === 'string' ? raw.accommodation.memo.trim() : base.accommodation.memo,
+      name: hasCustomAcc ? rawAccName : base.accommodation.name,
+      area:
+        hasCustomAcc && typeof raw.accommodation?.area === 'string' && raw.accommodation.area.trim()
+          ? raw.accommodation.area.trim()
+          : base.accommodation.area,
+      address: rawAccAddress || base.accommodation.address,
+      checkIn:
+        typeof raw.accommodation?.checkIn === 'string' && raw.accommodation.checkIn.trim()
+          ? raw.accommodation.checkIn.trim()
+          : base.accommodation.checkIn,
+      checkOut:
+        typeof raw.accommodation?.checkOut === 'string' && raw.accommodation.checkOut.trim()
+          ? raw.accommodation.checkOut.trim()
+          : base.accommodation.checkOut,
+      memo: hasCustomAcc
+        ? (typeof raw.accommodation?.memo === 'string' ? raw.accommodation.memo.trim() : base.accommodation.memo)
+        : base.accommodation.memo,
     },
     clinicBooking: {
-      name: typeof raw.clinicBooking?.name === 'string' ? raw.clinicBooking.name.trim() : base.clinicBooking.name,
-      area: typeof raw.clinicBooking?.area === 'string' ? raw.clinicBooking.area.trim() : base.clinicBooking.area,
-      visitTime: typeof raw.clinicBooking?.visitTime === 'string' ? raw.clinicBooking.visitTime.trim() : base.clinicBooking.visitTime,
-      address: typeof raw.clinicBooking?.address === 'string' ? raw.clinicBooking.address.trim() : base.clinicBooking.address,
-      estimatedJpy: Number.isFinite(clinicEstimated) && clinicEstimated >= 0 ? Math.round(clinicEstimated) : base.clinicBooking.estimatedJpy,
-      memo: typeof raw.clinicBooking?.memo === 'string' ? raw.clinicBooking.memo.trim() : base.clinicBooking.memo,
+      name: hasCustomClinic ? rawClinicName : base.clinicBooking.name,
+      area:
+        hasCustomClinic && typeof raw.clinicBooking?.area === 'string' && raw.clinicBooking.area.trim()
+          ? raw.clinicBooking.area.trim()
+          : base.clinicBooking.area,
+      visitTime:
+        hasCustomClinic && typeof raw.clinicBooking?.visitTime === 'string' && raw.clinicBooking.visitTime.trim()
+          ? raw.clinicBooking.visitTime.trim()
+          : base.clinicBooking.visitTime,
+      address: rawClinicAddress || base.clinicBooking.address,
+      estimatedJpy:
+        hasCustomClinic && Number.isFinite(clinicEstimated) && clinicEstimated >= 0
+          ? Math.round(clinicEstimated)
+          : base.clinicBooking.estimatedJpy,
+      memo: hasCustomClinic
+        ? (typeof raw.clinicBooking?.memo === 'string' ? raw.clinicBooking.memo.trim() : base.clinicBooking.memo)
+        : base.clinicBooking.memo,
     },
     bookingSecrets: {
       passengerName: typeof raw.bookingSecrets?.passengerName === 'string' ? raw.bookingSecrets.passengerName.trim() : '',

@@ -2,8 +2,7 @@
 <html lang="ko">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#D94E28" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>오사카 2박 3일 · 남자 3명 먹방·클리닉 동선 (12.8~12.10)</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
@@ -16,32 +15,49 @@
             <h1 class="header-title">오사카 2박 3일 먹방·클리닉 동선</h1>
           </div>
           <div class="header-right">
-            <div class="header-a11y" id="header-a11y"></div>
+            <button type="button" class="btn btn-sm btn-soft share-link-btn" data-action="copy-page-link">🔗 링크 복사</button>
             <div class="header-chips" id="header-chips" aria-live="polite"></div>
           </div>
         </div>
       </header>
 
-      <main id="app-main" class="app-main"></main>
-
-      <nav class="bottom-nav" aria-label="주요 메뉴">
-        <button type="button" class="nav-btn" data-tab="schedule">
+      <nav class="top-nav" aria-label="주요 메뉴">
+        <a href="#schedule" class="nav-btn" data-tab="schedule">
           <span class="nav-icon" aria-hidden="true">🍜</span>
           <span class="nav-label">일정</span>
-        </button>
-        <button type="button" class="nav-btn" data-tab="budget">
+        </a>
+        <a href="#budget" class="nav-btn" data-tab="budget">
           <span class="nav-icon" aria-hidden="true">💴</span>
           <span class="nav-label">예산·정산</span>
-        </button>
-        <button type="button" class="nav-btn" data-tab="flight">
+        </a>
+        <a href="#flight" class="nav-btn" data-tab="flight">
           <span class="nav-icon" aria-hidden="true">🏥</span>
           <span class="nav-label">항공·숙소·병원</span>
-        </button>
-        <button type="button" class="nav-btn" data-tab="checklist">
+        </a>
+        <a href="#checklist" class="nav-btn" data-tab="checklist">
           <span class="nav-icon" aria-hidden="true">🧳</span>
           <span class="nav-label">체크·설정</span>
-        </button>
+        </a>
       </nav>
+
+      <main id="app-main" class="app-main"></main>
+      <script>
+        if (window.location.protocol === 'file:') {
+          var appMain = document.getElementById('app-main');
+          if (appMain && !appMain.innerHTML.trim()) {
+            appMain.innerHTML =
+              '<section class="card">' +
+              '<h2 class="section-title">PC에서 파일(file://)로 직접 열면 중간 화면이 비어 보입니다</h2>' +
+              '<p class="small muted">이 웹페이지는 브라우저 보안 정책(CORS)상 로컬 파일(<code>file://</code>)로 직접 열면 모듈 스크립트(<code>src/app.js</code>)가 차단됩니다. 아래 주소 중 하나로 열어 주세요.</p>' +
+              '<div class="input-row" style="margin-top:12px;">' +
+              '<a class="btn btn-primary" href="https://bbororo52.github.io/osaka-2n3d-trip-mate/" target="_blank" rel="noopener noreferrer">🌐 라이브 웹페이지 열기</a>' +
+              '<a class="btn btn-soft" href="http://127.0.0.1:8088/">💻 로컬 서버 (127.0.0.1:8088) 열기</a>' +
+              '</div>' +
+              '<p class="small muted" style="margin-top:10px;">로컬 서버 실행: <code>python -m http.server 8088 --bind 127.0.0.1</code></p>' +
+              '</section>';
+          }
+        }
+      </script>
     </div>
 
     <div
@@ -56,33 +72,12 @@
         <div class="sheet-handle" aria-hidden="true"></div>
         <div class="sheet-header">
           <div>
-            <p class="sheet-eyebrow">웨이팅 · 휴무 즉시 대응</p>
-            <h2 id="planb-sheet-title" class="sheet-title">인근 Plan B 선택</h2>
+            <p id="planb-sheet-eyebrow" class="sheet-eyebrow">일정 변경 · 직접 수정 · 빼기</p>
+            <h2 id="planb-sheet-title" class="sheet-title">다른 코스로 바꾸거나 빼기</h2>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" data-action="close-sheet">닫기</button>
         </div>
         <div id="planb-sheet-body" class="sheet-body"></div>
-      </div>
-    </div>
-
-    <div
-      id="onboarding-modal"
-      class="sheet hidden"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="onboarding-title"
-    >
-      <div class="sheet-backdrop"></div>
-      <div class="sheet-panel">
-        <div class="sheet-handle" aria-hidden="true"></div>
-        <div class="sheet-header">
-          <div>
-            <p class="sheet-eyebrow">12.8(화) ~ 12.10(목) · 성인 남자 3명</p>
-            <h2 id="onboarding-title" class="sheet-title">원하는 2박 3일 코스 스타일을 고르세요</h2>
-          </div>
-        </div>
-        <p class="small muted" style="margin:0;">나중에 체크·설정 탭에서 언제든 바꿀 수 있으며, 항공·숙소·병원·지출 기록은 그대로 유지됩니다.</p>
-        <div id="onboarding-body" class="sheet-body"></div>
       </div>
     </div>
 

@@ -1,32 +1,34 @@
-import { COURSE_PRESETS, TRIP_DATA, getTripDataForPreset } from './data/tripData.js';
+import { FOOD_CATEGORIES, TRIP_DATA, getTripDataForPreset } from './data/tripData.js';
 import {
   addExtraExpense,
   applyRecommendedAccommodation,
   applyRecommendedClinic,
   buildGoogleMapsUrl,
-  completeOnboarding,
   computeChecklistProgress,
+  computeScheduleTimeDiffs,
   computeSummary,
   createStorageAdapter,
   evaluateDaySchedule,
   exportStateJson,
+  getNearbyFoodCategories,
+  getNearbyFoodOptions,
   getNowSpot,
   importStateJson,
   maskSensitiveValue,
   removeExtraExpense,
   resetDayTimeOffset,
   resetTripState,
+  resolveCustomSpotMapQuery,
   resolveSpotView,
   selectPlanB,
+  selectSpotTransit,
   setActiveDay,
   setActiveTab,
-  setCoursePreset,
+  setCustomSpot,
   setSpotExpense,
   setSpotNote,
   shiftDayTimeOffset,
   toggleChecklistItem,
-  toggleHighContrast,
-  toggleLargeText,
   toggleShowSensitive,
   toggleSpotComplete,
   toggleSpotSkip,
@@ -36,32 +38,50 @@ import {
   updateSettings,
 } from './core/tripStore.js';
 
+const VALID_HASH_TABS = new Set(['schedule', 'budget', 'flight', 'checklist']);
 const storage = createStorageAdapter(typeof window !== 'undefined' ? window.localStorage : null);
 
 let state = storage.load(TRIP_DATA);
 let planBSheetSpotId = null;
+let activeFoodCategory = 'all';
 const openSpotDrawers = new Set();
+const openSpotDetails = new Set();
+const tabScrollPositions = {};
 let showSecretEditForm = false;
 let toastTimer = null;
+let recentTimeShifts = {};
+let recentTimeShiftDayId = null;
+let recentTimeShiftTimer = null;
 
 const mainEl = document.getElementById('app-main');
-const headerA11yEl = document.getElementById('header-a11y');
 const headerChipsEl = document.getElementById('header-chips');
 const planBSheetEl = document.getElementById('planb-sheet');
 const planBSheetBodyEl = document.getElementById('planb-sheet-body');
+const planBSheetEyebrowEl = document.getElementById('planb-sheet-eyebrow');
 const planBSheetTitleEl = document.getElementById('planb-sheet-title');
-const onboardingModalEl = document.getElementById('onboarding-modal');
-const onboardingBodyEl = document.getElementById('onboarding-body');
 const toastEl = document.getElementById('toast');
+
+function getTabFromHash() {
+  if (typeof window === 'undefined') return null;
+  const raw = window.location.hash.replace(/^#/, '').trim();
+  return VALID_HASH_TABS.has(raw) ? raw : null;
+}
+
+function syncHashToTab(tabId) {
+  if (typeof window === 'undefined' || window.location.protocol === 'file:') return;
+  if (!VALID_HASH_TABS.has(tabId)) return;
+  const targetHash = `#${tabId}`;
+  if (window.location.hash !== targetHash) {
+    try {
+      window.history.replaceState(null, '', targetHash);
+    } catch {
+      // ignore history restriction
+    }
+  }
+}
 
 function getActiveTripData() {
   return getTripDataForPreset(state.coursePreset);
-}
-
-function applyAccessibilityClasses() {
-  if (typeof document === 'undefined') return;
-  document.documentElement.classList.toggle('mode-large-text', Boolean(state.settings?.largeText));
-  document.documentElement.classList.toggle('mode-high-contrast', Boolean(state.settings?.highContrast));
 }
 
 function escapeHtml(value) {
@@ -102,6 +122,62 @@ function commitState(nextState, toastMsg = '') {
   if (toastMsg) showToast(toastMsg);
 }
 
+function clearRecentTimeShifts({ rerender = false } = {}) {
+  if (recentTimeShiftTimer) {
+    clearTimeout(recentTimeShiftTimer);
+    recentTimeShiftTimer = null;
+  }
+  const hadShifts = Object.keys(recentTimeShifts).length > 0 || recentTimeShiftDayId !== null;
+  recentTimeShifts = {};
+  recentTimeShiftDayId = null;
+  if (rerender && hadShifts) {
+    render();
+  }
+}
+
+function findDayBySpotId(tripData, spotId) {
+  if (!tripData || !Array.isArray(tripData.days) || !spotId) return null;
+  return tripData.days.find((day) => Array.isArray(day.spots) && day.spots.some((s) => s.id === spotId)) || null;
+}
+
+function commitScheduleChangeWithDiff(spotId, nextState, toastMsg = '') {
+  const activeData = getActiveTripData();
+  const targetDay = findDayBySpotId(activeData, spotId);
+  const prevEval = targetDay ? evaluateDaySchedule(targetDay, state, activeData) : null;
+  const nextEval = targetDay ? evaluateDaySchedule(targetDay, nextState, activeData) : null;
+  const diffs = prevEval && nextEval ? computeScheduleTimeDiffs(prevEval, nextEval) : {};
+
+  clearRecentTimeShifts();
+  if (targetDay && Object.keys(diffs).length > 0) {
+    recentTimeShifts = diffs;
+    recentTimeShiftDayId = targetDay.id;
+    recentTimeShiftTimer = setTimeout(() => {
+      clearRecentTimeShifts({ rerender: true });
+    }, 5000);
+  }
+  commitState(nextState, toastMsg);
+}
+
+function switchTab(nextTab, { syncHash = true } = {}) {
+  if (!nextTab) return;
+  if (typeof window !== 'undefined' && state.activeTab) {
+    tabScrollPositions[state.activeTab] = window.scrollY || window.pageYOffset || 0;
+  }
+  if (syncHash) {
+    syncHashToTab(nextTab);
+  }
+  commitState(setActiveTab(state, nextTab));
+  if (typeof window !== 'undefined') {
+    const savedY = Number(tabScrollPositions[nextTab] || 0);
+    const restoreScroll = () => window.scrollTo({ top: savedY, behavior: 'auto' });
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(restoreScroll);
+    } else {
+      restoreScroll();
+    }
+  }
+}
+
 function findSpotById(spotId) {
   const activeData = getActiveTripData();
   for (const day of activeData.days) {
@@ -109,20 +185,6 @@ function findSpotById(spotId) {
     if (spot) return { day, spot };
   }
   return null;
-}
-
-function renderHeaderA11y() {
-  if (!headerA11yEl) return;
-  const largeOn = Boolean(state.settings?.largeText);
-  const contrastOn = Boolean(state.settings?.highContrast);
-  headerA11yEl.innerHTML = `
-    <button type="button" class="a11y-btn ${largeOn ? 'active' : ''}" data-action="toggle-large-text" aria-pressed="${largeOn}">
-      가+ 큰글씨
-    </button>
-    <button type="button" class="a11y-btn ${contrastOn ? 'active' : ''}" data-action="toggle-high-contrast" aria-pressed="${contrastOn}">
-      ◐ 고대비
-    </button>
-  `;
 }
 
 function renderHeaderChips(summary) {
@@ -161,10 +223,11 @@ function renderNowBanner(nowInfo, travelerCount) {
   }
 
   const { dayId, dayShortLabel, dayDateLabel, resolved } = nowInfo;
-  const hasPlanB = resolved.planBs.length > 0 || resolved.isPlanBApplied;
   const timeText = resolved.isShifted
-    ? `${resolved.originalTime} → ${resolved.effectiveTime}`
-    : resolved.effectiveTime;
+    ? `${resolved.autoTime} → ${resolved.effectiveTime}`
+    : resolved.isAutoAdjusted
+      ? `${resolved.originalTime} → ${resolved.autoTime}`
+      : resolved.effectiveTime;
 
   return `
     <section class="now-card" aria-label="지금 갈 다음 스팟">
@@ -188,11 +251,7 @@ function renderNowBanner(nowInfo, travelerCount) {
       <div class="now-actions">
         <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 방문 완료</button>
         <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵 열기</a>
-        ${
-          hasPlanB
-            ? `<button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(resolved.id)}">🔄 Plan B (${resolved.planBs.length})</button>`
-            : `<button type="button" class="btn btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">카드로 이동</button>`
-        }
+        <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(resolved.id)}">${resolved.isFoodSpot && resolved.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}</button>
         <button type="button" class="btn btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">상세 · 지출</button>
       </div>
     </section>
@@ -205,8 +264,7 @@ function renderScheduleTab(summary) {
   const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
   const daySummaryMap = new Map(summary.days.map((d) => [d.dayId, d]));
   const count = summary.travelerCount;
-  const activePreset = COURSE_PRESETS.find((p) => p.id === activeData.activePresetId) || COURSE_PRESETS[0];
-  const dayEval = evaluateDaySchedule(currentDay, state);
+  const dayEval = evaluateDaySchedule(currentDay, state, activeData);
 
   const dayTabsHtml = activeData.days
     .map((day) => {
@@ -272,46 +330,126 @@ function renderScheduleTab(summary) {
     .map((r) => {
       const isNow = nowInfo && nowInfo.spot.id === r.id;
       const isDrawerOpen = openSpotDrawers.has(r.id);
+      const isDetailsOpen = openSpotDetails.has(r.id);
       const isClinic = r.costCategory === 'clinic';
+      const timeShift = recentTimeShiftDayId === currentDay.id ? recentTimeShifts[r.id] || null : null;
       const cardClass = [
         'spot-card',
         isNow ? 'is-now' : '',
         isClinic ? 'is-clinic' : '',
         r.completed ? 'is-done' : '',
         r.skipped ? 'is-skipped' : '',
+        timeShift ? (timeShift.direction === 'pulled' ? 'is-time-pulled' : 'is-time-pushed') : '',
       ]
         .filter(Boolean)
         .join(' ');
 
-      const hasPlanB = r.planBs.length > 0 || r.isPlanBApplied;
       const timeHtml = r.isShifted
-        ? `<span class="time-shifted-old">${escapeHtml(r.originalTime)}</span><span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`
-        : `<span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`;
+        ? `<span class="time-shifted-old">${escapeHtml(r.autoTime)}</span><span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`
+        : r.isAutoAdjusted
+          ? `<span class="time-shifted-old">${escapeHtml(r.originalTime)}</span><span class="spot-time">${escapeHtml(r.autoTime)}</span>`
+          : `<span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`;
 
       const conflictBadgesHtml = r.warnings
         .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
         .join('');
 
-      const limitHintParts = [];
+      const limitHintParts = [`약 ${r.durationMin}분`];
       if (r.closeTime) limitHintParts.push(`마감 ${r.closeTime}`);
       if (r.deadlineTime) limitHintParts.push(`데드라인 ${r.deadlineTime}`);
 
+      const titleHintText =
+        r.isFoodSpot && r.nearbyCount > 0
+          ? `🍽️ 눌러서 근처 맛집 변경 (${r.nearbyCount}곳) · 직접 수정 · 빼기`
+          : '✏️ 눌러서 대안 교체 · 직접 수정 · 빼기';
+
+      const titleBlockHtml = `
+        <button type="button" class="spot-title-trigger" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
+          <h3 class="spot-name">${escapeHtml(r.name)}</h3>
+          <span class="spot-title-hint">${escapeHtml(titleHintText)}</span>
+        </button>
+      `;
+
+      const transitOptionsHtml =
+        !r.skipped && r.transitOptions && r.transitOptions.length > 0
+          ? `
+            <div class="transit-option-bar" role="group" aria-label="구간 이동 수단 선택">
+              ${r.transitOptions
+                .map((opt) => {
+                  const isActive = r.activeTransitId === opt.id;
+                  const fareText = opt.costJpy > 0 ? formatJpy(opt.costJpy) : '무료';
+                  return `
+                    <button
+                      type="button"
+                      class="transit-chip ${isActive ? 'is-active' : ''}"
+                      data-action="select-transit"
+                      data-spot-id="${escapeHtml(r.id)}"
+                      data-transit-id="${escapeHtml(opt.id)}"
+                      aria-pressed="${isActive}"
+                    >
+                      ${escapeHtml(opt.icon || '🚶')} ${escapeHtml(opt.label)} · ${Number(opt.durationMin)}분 · ${escapeHtml(fareText)}
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+            ${
+              r.activeTransit
+                ? `<div class="transit-timetable-note">🕒 ${escapeHtml(r.activeTransit.timetableNote || r.activeTransit.detail)}${
+                    r.activeTransit.costJpy > 0
+                      ? ` · ${count}인 ${formatJpy(r.activeTransit.costJpy)} (1인 ${formatJpy(r.activeTransit.perPersonJpy)})`
+                      : ''
+                  }</div>`
+                : ''
+            }
+          `
+          : '';
+
+      const detailsObj = r.details || {};
+      const detailPanelHtml = isDetailsOpen
+        ? `
+          <div class="spot-detail-panel">
+            ${detailsObj.address ? `<div class="spot-detail-row"><strong>📍 위치</strong><span>${escapeHtml(detailsObj.address)}</span></div>` : ''}
+            ${detailsObj.hours ? `<div class="spot-detail-row"><strong>🕒 시간</strong><span>${escapeHtml(detailsObj.hours)}</span></div>` : ''}
+            ${detailsObj.priceBreakdown ? `<div class="spot-detail-row"><strong>💴 요금</strong><span>${escapeHtml(detailsObj.priceBreakdown)}</span></div>` : ''}
+            ${
+              Array.isArray(detailsObj.highlights) && detailsObj.highlights.length > 0
+                ? `<ul class="spot-detail-list">${detailsObj.highlights.map((hl) => `<li>${escapeHtml(hl)}</li>`).join('')}</ul>`
+                : ''
+            }
+            ${detailsObj.notice ? `<div class="spot-detail-notice">📌 ${escapeHtml(detailsObj.notice)}</div>` : ''}
+          </div>
+        `
+        : '';
+
       return `
-        <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
+        <div class="transit-block">
+          <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
+          ${transitOptionsHtml}
+        </div>
         <article class="${cardClass}" id="spot-card-${escapeHtml(r.id)}">
           <div class="spot-head">
-            <div>
+            <div style="width:100%;">
               <div class="spot-meta">
                 ${timeHtml}
                 <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
+                ${r.isFixedTime ? '<span class="badge badge-clinic">고정 시각</span>' : ''}
                 ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
                 ${r.completed ? '<span class="badge badge-matcha">완료</span>' : ''}
                 ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
-                ${r.isPlanBApplied ? '<span class="badge badge-accent">Plan B 적용 중</span>' : ''}
+                ${
+                  timeShift
+                    ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
+                    : r.isAutoAdjusted
+                      ? '<span class="badge badge-accent">자동 재조정</span>'
+                      : ''
+                }
+                ${r.isCustomEdited ? '<span class="badge badge-accent">직접 수정</span>' : ''}
+                ${r.isPlanBApplied ? `<span class="badge badge-accent">${r.isFoodSpot ? '맛집 변경됨' : '대안 적용 중'}</span>` : ''}
                 ${conflictBadgesHtml}
               </div>
-              <h3 class="spot-name">${escapeHtml(r.name)}</h3>
-              <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}${limitHintParts.length ? ` · ${escapeHtml(limitHintParts.join(' / '))}` : ''}</p>
+              ${titleBlockHtml}
+              <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied || r.isCustomEdited ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}${limitHintParts.length ? ` · ${escapeHtml(limitHintParts.join(' / '))}` : ''}</p>
             </div>
           </div>
 
@@ -324,7 +462,9 @@ function renderScheduleTab(summary) {
           <p class="spot-signature">${isClinic ? '🏥' : '🍽️'} ${escapeHtml(r.signature)}</p>
 
           <div class="spot-price-row">
-            <span>${count}인 예상 ${formatJpy(r.estimatedJpy)} (1인 ${formatJpy(r.perPersonEstimatedJpy)} · ${formatKrw(toKrw(r.perPersonEstimatedJpy))})</span>
+            <span>${count}인 예상 ${formatJpy(r.estimatedJpy)} (1인 ${formatJpy(r.perPersonEstimatedJpy)} · ${formatKrw(toKrw(r.perPersonEstimatedJpy))})${
+              r.transitCostJpy > 0 ? ` + 이동 ${formatJpy(r.transitCostJpy)}` : ''
+            }</span>
             ${
               r.actualJpy !== null
                 ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (1인 ${formatJpy(r.perPersonActualJpy)})</span>`
@@ -342,15 +482,20 @@ function renderScheduleTab(summary) {
 
           ${r.note ? `<div class="spot-note-preview">📝 ${escapeHtml(r.note)}</div>` : ''}
 
+          <div class="spot-detail-toggle-row">
+            <button type="button" class="btn btn-sm btn-ghost spot-detail-toggle" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${isDetailsOpen}">
+              ${isDetailsOpen ? '▲ 장소 상세정보 접기' : 'ℹ️ 장소 상세정보 보기'}
+            </button>
+          </div>
+          ${detailPanelHtml}
+
           <div class="spot-actions">
             <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
               ${r.completed ? '✓ 완료됨' : '✓ 완료'}
             </button>
-            ${
-              hasPlanB
-                ? `<button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">🔄 Plan B (${r.planBs.length})</button>`
-                : `<button type="button" class="btn btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">${r.skipped ? '복구' : '건너뛰기'}</button>`
-            }
+            <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
+              ${r.isFoodSpot && r.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}
+            </button>
             <a class="btn btn-primary" href="${escapeHtml(r.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵</a>
             <button type="button" class="btn btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
               ${isDrawerOpen ? '접기' : '💴 지출·메모'}
@@ -390,17 +535,11 @@ function renderScheduleTab(summary) {
                     />
                     <button type="submit" class="btn btn-sm btn-ghost">메모 저장</button>
                   </form>
-                  ${
-                    hasPlanB
-                      ? `
-                        <div class="input-row">
-                          <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">
-                            ${r.skipped ? '이 일정 복구하기' : '이 일정 건너뛰기'}
-                          </button>
-                        </div>
-                      `
-                      : ''
-                  }
+                  <div class="input-row">
+                    <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">
+                      ${r.skipped ? '이 일정 복구하기' : '이 일정 빼기 (자동 재계산)'}
+                    </button>
+                  </div>
                 </div>
               `
               : ''
@@ -417,7 +556,7 @@ function renderScheduleTab(summary) {
     <section class="day-overview">
       <div class="input-row" style="justify-content:space-between;margin-bottom:4px;">
         <h2 style="margin:0;">${escapeHtml(currentDay.shortLabel)} (${escapeHtml(currentDay.dateLabel)}) · ${escapeHtml(currentDay.title)}</h2>
-        <span class="badge badge-accent">${escapeHtml(activePreset.name)}</span>
+        <span class="badge badge-accent">첫 방문 관광+먹방</span>
       </div>
       <p>📍 ${escapeHtml(currentDay.areaSummary)} — ${escapeHtml(currentDay.theme)}</p>
     </section>
@@ -524,7 +663,79 @@ function renderBudgetTab(summary) {
         .join('')
     : '<p class="small muted">사용자 이름과 사용한 금액(JPY)을 입력하면 개인별 합계와 더치페이 정산 차액이 자동 계산됩니다.</p>';
 
+  const dailyLimitRowsHtml = summary.days
+    .map((d) => {
+      if (!d.isDayRemaining) {
+        return `
+          <div class="daily-limit-row is-done">
+            <div>
+              <strong>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)})</strong>
+              <div class="small muted">모든 일정 완료 · 추가 지출 예정 없음</div>
+            </div>
+            <span class="badge badge-matcha">완료</span>
+          </div>
+        `;
+      }
+      return `
+        <div class="daily-limit-row">
+          <div>
+            <strong>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)}) · 남은 ${d.remainingSpotsCount}곳</strong>
+            <div class="small muted">남은 예상비 ${formatJpy(d.remainingEstimatedJpy)} (1인 ${formatJpy(d.perPersonRemainingEstimatedJpy)})</div>
+          </div>
+          <div style="text-align:right;">
+            <strong>하루 권장 ${formatJpy(d.recommendedDailyJpy)}</strong>
+            <div class="small muted">1인 ${formatJpy(d.perPersonRecommendedDailyJpy)} · ${formatKrw(d.perPersonRecommendedDailyKrw)}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
   return `
+    <section class="card budget-diagnosis-card" aria-label="남은 예산 진단 및 일차별 권장 한도">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <h2 class="section-title" style="margin:0;">📊 남은 일정 예상비 vs 잔액 진단</h2>
+        <span class="badge ${summary.isProjectedShortfall ? 'badge-danger' : 'badge-matcha'}">
+          ${summary.isProjectedShortfall ? '예산 부족 예상' : '예산 여유'}
+        </span>
+      </div>
+      <div class="summary-grid">
+        <div class="metric-box">
+          <div class="metric-label">남은 미완료 스팟 예상</div>
+          <div class="metric-value">${formatJpy(summary.remainingEstimatedJpy)}</div>
+          <div class="metric-sub">1인 ${formatJpy(summary.perPerson.remainingEstimatedJpy)} · ${formatKrw(summary.remainingEstimatedKrw)}</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">현재 남은 예산</div>
+          <div class="metric-value">${formatJpy(summary.remainingBudgetJpy)}</div>
+          <div class="metric-sub">1인 ${formatJpy(summary.perPerson.remainingJpy)} · ${formatKrw(summary.remainingBudgetKrw)}</div>
+        </div>
+      </div>
+      <div class="diagnosis-banner ${summary.isProjectedShortfall ? 'is-shortfall' : 'is-ok'}">
+        <div>
+          <strong>${summary.isProjectedShortfall ? `⚠️ 예상보다 ${formatJpy(Math.abs(summary.projectedBalanceJpy))} 부족` : `✅ 예상비 제외 ${formatJpy(summary.projectedBalanceJpy)} 여유`}</strong>
+          <div class="small">
+            ${
+              summary.isProjectedShortfall
+                ? `1인당 약 ${formatJpy(Math.abs(summary.perPerson.projectedBalanceJpy))} (${formatKrw(Math.abs(Math.round(summary.projectedBalanceKrw / count)))}) 초과 예상 · 식사/이동 조정 권장`
+                : `1인당 약 ${formatJpy(summary.perPerson.projectedBalanceJpy)} (${formatKrw(Math.round(summary.projectedBalanceKrw / count))}) 여유 · 간식/쇼핑 활용 가능`
+            }
+          </div>
+        </div>
+      </div>
+      <div class="diagnosis-daily-summary">
+        <div class="input-row" style="justify-content:space-between;">
+          <strong class="small">🗓️ 일차별 하루 권장 지출 한도 (${summary.remainingDaysCount > 0 ? `남은 ${summary.remainingDaysCount}일 기준` : '모든 일정 완료'})</strong>
+          ${
+            summary.remainingDaysCount > 0
+              ? `<span class="badge badge-accent">${count}인 ${formatJpy(summary.dailyRecommendedJpy)} / 1인 ${formatJpy(summary.perPersonDailyRecommendedJpy)}</span>`
+              : ''
+          }
+        </div>
+        <div class="daily-limit-grid">${dailyLimitRowsHtml}</div>
+      </div>
+    </section>
+
     <section class="card">
       <h2 class="section-title">${count}인 총액 & 1인당 정산 (100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원)</h2>
       <div class="summary-grid">
@@ -834,8 +1045,8 @@ function renderFlightTab() {
     <section class="card">
       <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
         <div>
-          <h2 class="section-title" style="margin-bottom:2px;">성인 남자 3명 추천 숙소 (객실 냉장고 구비)</h2>
-          <p class="small muted" style="margin:0;">원하는 숙소를 1탭 적용한 뒤 실제 예약한 호텔명·주소로 수정하세요.</p>
+          <h2 class="section-title" style="margin-bottom:2px;">성인 남자 3명 확정 숙소 (헨나 호텔 오사카 난바 · 2박)</h2>
+          <p class="small muted" style="margin:0;">기본 확정 숙소가 자동 입력되어 있습니다. 다른 후보 비교나 메모 수정 후 바로 구글맵을 열 수 있습니다.</p>
         </div>
         ${
           accMapUrl
@@ -880,8 +1091,8 @@ function renderFlightTab() {
     <section class="card">
       <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
         <div>
-          <h2 class="section-title" style="margin-bottom:2px;">마운자로 처방 클리닉 (Day 2 · 12/9 수 평일)</h2>
-          <p class="small muted" style="margin:0;">오전 진료 후 숙소 냉장고(2~8°C)에 바로 넣고 우메다로 이동하는 동선 기준입니다.</p>
+          <h2 class="section-title" style="margin-bottom:2px;">슬림클리닉 마운자로 예약 (12/9 수 13:00 · 3명 확정)</h2>
+          <p class="small muted" style="margin:0;">신사이바시점(AND미용외과 케이즈 빌딩 10층) 기준이며 우메다점 예약 시 아래에서 1탭 전환할 수 있습니다.</p>
         </div>
         ${
           clinicMapUrl
@@ -979,26 +1190,7 @@ function renderChecklistTab() {
     )
     .join('');
   const essentialsHtml = (qg.essentials || []).map((e) => `<li>${escapeHtml(e)}</li>`).join('');
-  const largeOn = Boolean(state.settings?.largeText);
-  const contrastOn = Boolean(state.settings?.highContrast);
   const clProgress = computeChecklistProgress(TRIP_DATA, state);
-  const presetCardsHtml = COURSE_PRESETS.map((preset) => {
-    const isActive = state.coursePreset === preset.id;
-    return `
-      <div class="preset-card ${isActive ? 'is-active' : ''}">
-        <div>
-          <div class="input-row" style="justify-content:space-between;margin-bottom:4px;">
-            <strong>${escapeHtml(preset.name)}</strong>
-            <span class="badge ${isActive ? 'badge-accent' : ''}">${isActive ? '현재 적용' : escapeHtml(preset.badge)}</span>
-          </div>
-          <p class="small muted" style="margin:0;">${escapeHtml(preset.summary)}</p>
-        </div>
-        <button type="button" class="btn btn-sm ${isActive ? 'btn-matcha' : 'btn-primary'}" data-action="select-preset" data-preset-id="${escapeHtml(preset.id)}">
-          ${isActive ? '✓ 적용 중' : '이 코스로 전환'}
-        </button>
-      </div>
-    `;
-  }).join('');
 
   return `
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
@@ -1017,24 +1209,6 @@ function renderChecklistTab() {
 
     ${renderChecklistGroup('출발 전 필수 체크리스트 (여권 · eSIM · 돼지코 · 병원)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
     ${renderChecklistGroup('현지 · 냉장 보관 · 귀국 체크리스트 (위탁 15kg · 면세)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
-
-    <section class="card">
-      <h2 class="section-title">2박 3일 코스 프리셋 전환</h2>
-      <p class="small muted" style="margin-top:0;">코스를 바꿔도 예약번호·숙소·병원·지출 기록은 그대로 유지됩니다.</p>
-      <div class="preset-grid">${presetCardsHtml}</div>
-    </section>
-
-    <section class="card">
-      <h2 class="section-title">야외 시인성 설정 (햇빛 아래 보기 편하게)</h2>
-      <div class="input-row">
-        <button type="button" class="btn ${largeOn ? 'btn-primary' : 'btn-ghost'}" data-action="toggle-large-text">
-          ${largeOn ? '✓ 큰 글씨 모드 켜짐' : '가+ 큰 글씨 모드 켜기'}
-        </button>
-        <button type="button" class="btn ${contrastOn ? 'btn-primary' : 'btn-ghost'}" data-action="toggle-high-contrast">
-          ${contrastOn ? '✓ 고대비 모드 켜짐' : '◐ 야외 고대비 모드 켜기'}
-        </button>
-      </div>
-    </section>
 
     <section class="card">
       <h2 class="section-title">오사카 현지 핵심 정보 (심플 요약)</h2>
@@ -1069,32 +1243,6 @@ function renderChecklistTab() {
   `;
 }
 
-function renderOnboardingModal() {
-  if (!onboardingModalEl || !onboardingBodyEl) return;
-  if (state.onboardingDone) {
-    onboardingModalEl.classList.add('hidden');
-    return;
-  }
-
-  onboardingBodyEl.innerHTML = COURSE_PRESETS.map((preset) => {
-    const isDefault = preset.id === (state.coursePreset || 'food-full');
-    return `
-      <div class="planb-card ${isDefault ? 'is-selected' : ''}">
-        <div class="input-row" style="justify-content:space-between;">
-          <strong>${escapeHtml(preset.name)}</strong>
-          <span class="badge badge-accent">${escapeHtml(preset.badge)}</span>
-        </div>
-        <div class="small muted">${escapeHtml(preset.summary)}</div>
-        <button type="button" class="btn btn-sm ${isDefault ? 'btn-primary' : 'btn-matcha'}" data-action="finish-onboarding" data-preset-id="${escapeHtml(preset.id)}">
-          이 코스로 시작하기
-        </button>
-      </div>
-    `;
-  }).join('');
-
-  onboardingModalEl.classList.remove('hidden');
-}
-
 function renderPlanBSheet() {
   if (!planBSheetSpotId) {
     planBSheetEl.classList.add('hidden');
@@ -1106,57 +1254,156 @@ function renderPlanBSheet() {
     return;
   }
 
-  const { spot } = found;
-  const resolved = resolveSpotView(spot, state);
+  const activeData = getActiveTripData();
+  const { day, spot } = found;
+  const dayEval = evaluateDaySchedule(day, state, activeData);
+  const resolved = dayEval.spots.find((item) => item.id === spot.id) || resolveSpotView(spot, state, day.id, activeData);
   const count = state.settings.travelerCount || 3;
-  planBSheetTitleEl.textContent = `${spot.name} — Plan B 교체`;
+  const isFoodSpot = Boolean(spot.isFoodSpot);
+  const categoryMetaMap = new Map(FOOD_CATEGORIES.map((c) => [c.id, c]));
+  const isModified = resolved.isPlanBApplied || resolved.isCustomEdited;
+
+  if (planBSheetEyebrowEl) {
+    planBSheetEyebrowEl.textContent = isFoodSpot
+      ? '근처 맛집 변경 · 직접 수정 · 빼기 (자동 재계산)'
+      : '대안 교체 · 직접 수정 · 빼기 (자동 재계산)';
+  }
+  planBSheetTitleEl.textContent = `${resolved.name}`;
 
   const originalCard = `
-    <div class="planb-card ${!resolved.isPlanBApplied ? 'is-selected' : ''}">
+    <div class="planb-card ${!isModified && !resolved.skipped ? 'is-selected' : ''}">
       <div class="input-row" style="justify-content:space-between;">
-        <strong>기본 추천 · ${escapeHtml(spot.name)}</strong>
+        <strong>기본 코스 · ${escapeHtml(spot.name)}</strong>
         <span class="badge">${count}인 ${formatJpy(spot.estimatedJpy)}</span>
       </div>
-      <div class="small muted">${escapeHtml(spot.area)} · ${escapeHtml(spot.signature)}</div>
+      <div class="small muted">${escapeHtml(spot.area)} · 약 ${Number(spot.durationMin || 45)}분 · ${escapeHtml(spot.signature)}</div>
       ${
-        resolved.isPlanBApplied
-          ? `<button type="button" class="btn btn-sm btn-ghost" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="">원래 장소로 복구</button>`
-          : '<span class="badge badge-accent">현재 선택됨</span>'
+        isModified
+          ? `<button type="button" class="btn btn-sm btn-ghost" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="">원래 추천 일정으로 복구</button>`
+          : '<span class="badge badge-accent">현재 기본 코스 적용 중</span>'
       }
     </div>
   `;
 
-  const optionCards = (spot.planBs || [])
-    .map((pb) => {
-      const isSelected = resolved.activePlanBId === pb.id;
-      return `
-        <div class="planb-card ${isSelected ? 'is-selected' : ''}">
-          <div class="input-row" style="justify-content:space-between;">
-            <strong>${escapeHtml(pb.name)}</strong>
-            <span class="badge badge-accent">${escapeHtml(pb.walkHint)} · ${formatJpy(pb.estimatedJpy)}</span>
-          </div>
-          <div class="small">🍽️ ${escapeHtml(pb.signature)}</div>
-          <div class="small muted">💡 ${escapeHtml(pb.tip)}</div>
-          <div class="input-row" style="margin-top:4px;">
-            <button type="button" class="btn btn-sm ${isSelected ? 'btn-matcha' : 'btn-primary'}" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="${escapeHtml(pb.id)}">
-              ${isSelected ? '✓ 현재 적용 중' : '이 대안으로 즉시 교체'}
-            </button>
-            <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(pb.mapQuery))}" target="_blank" rel="noopener noreferrer">📍 지도</a>
-          </div>
+  let categoryBarHtml = '';
+  if (isFoodSpot) {
+    const categories = getNearbyFoodCategories(spot, activeData).filter((c) => c.count > 0);
+    if (categories.length > 0) {
+      categoryBarHtml = `
+        <div class="food-cat-bar" role="tablist" aria-label="음식 카테고리 필터">
+          ${categories
+            .map((cat) => {
+              const isActive = activeFoodCategory === cat.id;
+              return `
+                <button
+                  type="button"
+                  class="food-cat-chip ${isActive ? 'is-active' : ''}"
+                  data-action="select-food-category"
+                  data-category-id="${escapeHtml(cat.id)}"
+                  aria-pressed="${isActive}"
+                >
+                  ${escapeHtml(cat.icon)} ${escapeHtml(cat.label)} (${cat.count})
+                </button>
+              `;
+            })
+            .join('')}
         </div>
       `;
-    })
-    .join('');
+    }
+  }
 
-  planBSheetBodyEl.innerHTML = originalCard + optionCards;
+  const candidateList = isFoodSpot
+    ? getNearbyFoodOptions(spot, activeData, activeFoodCategory)
+    : spot.planBs || [];
+
+  const optionCards = candidateList.length
+    ? candidateList
+        .map((pb) => {
+          const isSelected = resolved.activePlanBId === pb.id && !resolved.isCustomEdited;
+          const catMeta = pb.foodCategory ? categoryMetaMap.get(pb.foodCategory) : null;
+          const cautionTags = [];
+          if (pb.peakNote) cautionTags.push(`<span class="caution-badge is-peak">⏳ ${escapeHtml(pb.peakNote)}</span>`);
+          if (pb.holidayNote) cautionTags.push(`<span class="caution-badge is-holiday">🗓️ ${escapeHtml(pb.holidayNote)}</span>`);
+
+          return `
+            <div class="planb-card ${isSelected ? 'is-selected' : ''}">
+              <div class="input-row" style="justify-content:space-between;">
+                <strong>${escapeHtml(pb.name)}</strong>
+                <span class="badge badge-accent">${escapeHtml(pb.walkHint || pb.area || '근처')}${pb.estimatedJpy ? ` · ${count}인 ${formatJpy(pb.estimatedJpy)}` : ''}</span>
+              </div>
+              <div class="input-row" style="gap:6px;">
+                ${catMeta ? `<span class="badge">${escapeHtml(catMeta.icon)} ${escapeHtml(catMeta.label)}</span>` : ''}
+                ${pb.durationMin ? `<span class="badge">약 ${Number(pb.durationMin)}분</span>` : ''}
+                ${pb.closeTime ? `<span class="badge">마감 ${escapeHtml(pb.closeTime)}</span>` : ''}
+                ${pb.estimatedJpy ? `<span class="small muted">1인 ${formatJpy(Math.round(Number(pb.estimatedJpy) / count))}</span>` : ''}
+              </div>
+              <div class="small">🍽️ ${escapeHtml(pb.signature)}</div>
+              ${cautionTags.length ? `<div class="spot-caution-row">${cautionTags.join('')}</div>` : ''}
+              <div class="small muted">💡 ${escapeHtml(pb.tip)}</div>
+              <div class="input-row" style="margin-top:4px;">
+                <button type="button" class="btn btn-sm ${isSelected ? 'btn-matcha' : 'btn-primary'}" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="${escapeHtml(pb.id)}">
+                  ${isSelected ? '✓ 현재 적용 중' : isFoodSpot ? '이 맛집으로 변경' : '이 대안으로 교체'}
+                </button>
+                <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(pb.mapQuery))}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+              </div>
+            </div>
+          `;
+        })
+        .join('')
+    : isFoodSpot
+      ? '<p class="small muted">해당 카테고리의 근처 맛집이 없습니다. 상단 "전체"를 눌러 확인하세요.</p>'
+      : '<p class="small muted">이 일정은 고정 대안이 없으며 아래에서 직접 수정하거나 빼기를 선택할 수 있습니다.</p>';
+
+  const savedCustomMapQuery = state.customSpotOverrides?.[spot.id]?.mapQuery || '';
+  const customEditSectionHtml = `
+    <section class="sheet-section">
+      <h3 class="sheet-section-title">✏️ 다른 장소로 직접 수정</h3>
+      <form class="form-grid" data-form="custom-spot" data-spot-id="${escapeHtml(spot.id)}" data-prev-name="${escapeHtml(resolved.name)}" data-prev-map-query="${escapeHtml(resolved.mapQuery)}">
+        <label class="field-label">
+          변경할 장소·일정명
+          <input type="text" name="name" class="input" value="${escapeHtml(resolved.name)}" placeholder="예: 츠텐카쿠 전망대 또는 이치란" required />
+        </label>
+        <label class="field-label">
+          예상 소요시간 (분)
+          <input type="number" name="durationMin" class="input" min="15" max="360" step="5" value="${Number(resolved.durationMin || 45)}" required />
+        </label>
+        <label class="field-label">
+          ${count}인 예상 비용 (JPY)
+          <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="${Number(resolved.estimatedJpy || 0)}" required />
+        </label>
+        <label class="field-label">
+          구글맵 검색어 (선택)
+          <input type="text" name="mapQuery" class="input" value="${escapeHtml(savedCustomMapQuery)}" placeholder="비우면 변경한 장소명으로 자동 검색" />
+        </label>
+        <div style="display:flex;align-items:flex-end;">
+          <button type="submit" class="btn btn-primary" style="width:100%;">수정 적용 · 이후 자동 재계산</button>
+        </div>
+      </form>
+    </section>
+  `;
+
+  const skipSectionHtml = `
+    <section class="sheet-section">
+      <h3 class="sheet-section-title">⏭️ 일정 빼기 / 복구</h3>
+      ${
+        spot.isFixedTime
+          ? '<div class="sheet-danger-note">⚠️ 공항 출발·13:00 슬림클리닉 등 고정 시각 일정입니다. 실제 일정 변경 시에만 빼기를 선택하세요.</div>'
+          : '<p class="small muted" style="margin:0;">이 일정을 빼면 다음 일정 시각과 이동 안내, 예상 총액이 자동으로 앞당겨져 재계산됩니다.</p>'
+      }
+      <button type="button" class="btn ${resolved.skipped ? 'btn-matcha' : 'btn-danger'}" data-action="toggle-skip-from-sheet" data-spot-id="${escapeHtml(spot.id)}" style="width:100%;">
+        ${resolved.skipped ? '✓ 이 일정 다시 포함하기' : '✕ 이 일정 빼기 (이후 일정 자동 재계산)'}
+      </button>
+    </section>
+  `;
+
+  planBSheetBodyEl.innerHTML = categoryBarHtml + originalCard + optionCards + customEditSectionHtml + skipSectionHtml;
   planBSheetEl.classList.remove('hidden');
 }
 
 function render() {
-  applyAccessibilityClasses();
+  syncHashToTab(state.activeTab);
   const activeData = getActiveTripData();
   const summary = computeSummary(activeData, state);
-  renderHeaderA11y();
   renderHeaderChips(summary);
   renderNav();
 
@@ -1171,14 +1418,14 @@ function render() {
   }
 
   renderPlanBSheet();
-  renderOnboardingModal();
 }
 
 document.addEventListener('click', (event) => {
   const navBtn = event.target.closest('.nav-btn[data-tab]');
   if (navBtn) {
-    commitState(setActiveTab(state, navBtn.dataset.tab));
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    event.preventDefault();
+    const nextTab = navBtn.dataset.tab;
+    switchTab(nextTab);
     return;
   }
 
@@ -1187,39 +1434,31 @@ document.addEventListener('click', (event) => {
 
   const { action } = actionEl.dataset;
 
-  if (action === 'toggle-large-text') {
-    const next = toggleLargeText(state);
-    commitState(next, next.settings.largeText ? '큰 글씨 모드를 켰습니다.' : '기본 글씨 크기로 돌아왔습니다.');
-    return;
-  }
-
-  if (action === 'toggle-high-contrast') {
-    const next = toggleHighContrast(state);
-    commitState(next, next.settings.highContrast ? '야외 고대비 모드를 켰습니다.' : '기본 색상 모드로 돌아왔습니다.');
-    return;
-  }
-
-  if (action === 'select-preset') {
-    const { presetId } = actionEl.dataset;
-    const preset = COURSE_PRESETS.find((p) => p.id === presetId);
-    commitState(setCoursePreset(state, presetId), `${preset ? preset.name : '코스'}로 전환했습니다.`);
-    return;
-  }
-
-  if (action === 'finish-onboarding') {
-    const { presetId } = actionEl.dataset;
-    const preset = COURSE_PRESETS.find((p) => p.id === presetId);
-    commitState(completeOnboarding(state, presetId), `${preset ? preset.name : '코스'} 일정으로 시작합니다!`);
+  if (action === 'copy-page-link') {
+    const shareUrl =
+      window.location.protocol === 'file:'
+        ? `https://bbororo52.github.io/osaka-2n3d-trip-mate/#${state.activeTab}`
+        : window.location.href;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard
+        .writeText(shareUrl)
+        .then(() => showToast('현재 페이지 링크를 복사했습니다!'))
+        .catch(() => {
+          window.prompt('아래 링크를 복사해 공유하세요.', shareUrl);
+        });
+    } else {
+      window.prompt('아래 링크를 복사해 공유하세요.', shareUrl);
+    }
     return;
   }
 
   if (action === 'go-flight-tab') {
-    commitState(setActiveTab(state, 'flight'));
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    switchTab('flight');
     return;
   }
 
   if (action === 'select-day') {
+    clearRecentTimeShifts();
     commitState(setActiveDay(state, actionEl.dataset.dayId));
     return;
   }
@@ -1242,6 +1481,9 @@ document.addEventListener('click', (event) => {
 
   if (action === 'focus-day-spot') {
     const { dayId, spotId } = actionEl.dataset;
+    if (dayId !== recentTimeShiftDayId) {
+      clearRecentTimeShifts();
+    }
     openSpotDrawers.add(spotId);
     commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId));
     const target = document.getElementById(`spot-card-${spotId}`);
@@ -1261,7 +1503,7 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-skip') {
     const { spotId } = actionEl.dataset;
     const wasSkipped = state.skippedSpotIds.includes(spotId);
-    commitState(toggleSpotSkip(state, spotId), wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시했습니다.');
+    commitScheduleChangeWithDiff(spotId, toggleSpotSkip(state, spotId), wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시했습니다.');
     return;
   }
 
@@ -1276,8 +1518,36 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'toggle-details') {
+    const { spotId } = actionEl.dataset;
+    if (openSpotDetails.has(spotId)) {
+      openSpotDetails.delete(spotId);
+    } else {
+      openSpotDetails.add(spotId);
+    }
+    render();
+    return;
+  }
+
+  if (action === 'select-transit') {
+    const { spotId, transitId } = actionEl.dataset;
+    commitScheduleChangeWithDiff(
+      spotId,
+      selectSpotTransit(state, spotId, transitId || null),
+      '이동 수단을 변경해 금액과 시간표를 재계산했습니다.',
+    );
+    return;
+  }
+
   if (action === 'open-planb') {
+    activeFoodCategory = 'all';
     planBSheetSpotId = actionEl.dataset.spotId;
+    renderPlanBSheet();
+    return;
+  }
+
+  if (action === 'select-food-category') {
+    activeFoodCategory = actionEl.dataset.categoryId || 'all';
     renderPlanBSheet();
     return;
   }
@@ -1291,7 +1561,23 @@ document.addEventListener('click', (event) => {
   if (action === 'pick-planb') {
     const { spotId, planbId } = actionEl.dataset;
     planBSheetSpotId = null;
-    commitState(selectPlanB(state, spotId, planbId || null), planbId ? 'Plan B 대안으로 교체했습니다!' : '원래 추천 장소로 복구했습니다.');
+    commitScheduleChangeWithDiff(
+      spotId,
+      selectPlanB(state, spotId, planbId || null),
+      planbId ? '선택한 일정으로 교체하고 이후 동선을 자동 재계산했습니다!' : '원래 추천 일정으로 복구했습니다.',
+    );
+    return;
+  }
+
+  if (action === 'toggle-skip-from-sheet') {
+    const { spotId } = actionEl.dataset;
+    const wasSkipped = state.skippedSpotIds.includes(spotId);
+    planBSheetSpotId = null;
+    commitScheduleChangeWithDiff(
+      spotId,
+      toggleSpotSkip(state, spotId),
+      wasSkipped ? '일정을 복구하고 시각·동선을 재계산했습니다.' : '일정을 뺐습니다. 이후 시각·동선·예산이 자동 조정됩니다.',
+    );
     return;
   }
 
@@ -1378,7 +1664,12 @@ document.addEventListener('click', (event) => {
 
   if (action === 'reset-all') {
     if (window.confirm('완료 체크, 지출, Plan B, 숙소·병원·예약 입력값을 모두 초기화할까요?')) {
+      clearRecentTimeShifts();
       openSpotDrawers.clear();
+      openSpotDetails.clear();
+      for (const k of Object.keys(tabScrollPositions)) {
+        delete tabScrollPositions[k];
+      }
       showSecretEditForm = false;
       storage.clear();
       commitState(resetTripState(TRIP_DATA), '모든 여행 기록을 초기화했습니다.');
@@ -1404,6 +1695,29 @@ document.addEventListener('submit', (event) => {
   if (formType === 'spot-note') {
     const { spotId } = form.dataset;
     commitState(setSpotNote(state, spotId, String(formData.get('note') || '')), '현장 메모를 저장했습니다.');
+    return;
+  }
+
+  if (formType === 'custom-spot') {
+    const { spotId } = form.dataset;
+    const nextName = String(formData.get('name') || '');
+    const nextMapQuery = resolveCustomSpotMapQuery({
+      prevName: form.dataset.prevName || '',
+      prevMapQuery: form.dataset.prevMapQuery || '',
+      nextName,
+      rawMapQuery: String(formData.get('mapQuery') || ''),
+    });
+    planBSheetSpotId = null;
+    commitScheduleChangeWithDiff(
+      spotId,
+      setCustomSpot(state, spotId, {
+        name: nextName,
+        durationMin: Number(formData.get('durationMin')),
+        estimatedJpy: Number(formData.get('estimatedJpy')),
+        mapQuery: nextMapQuery,
+      }),
+      '일정을 수정했습니다. 이후 시각·경로·예산이 자동 재계산되었습니다.',
+    );
     return;
   }
 
@@ -1522,5 +1836,21 @@ document.addEventListener('keydown', (event) => {
     renderPlanBSheet();
   }
 });
+
+const initialHashTab = getTabFromHash();
+if (initialHashTab) {
+  state = setActiveTab(state, initialHashTab);
+} else {
+  syncHashToTab(state.activeTab);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('hashchange', () => {
+    const nextTab = getTabFromHash();
+    if (nextTab && nextTab !== state.activeTab) {
+      switchTab(nextTab, { syncHash: false });
+    }
+  });
+}
 
 render();
