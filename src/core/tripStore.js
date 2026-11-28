@@ -29,6 +29,25 @@ function clampTravelerCount(val, fallback = 3) {
   return Math.min(12, Math.round(num));
 }
 
+function sanitizeCompanionNames(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const cleaned = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 20);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+    if (cleaned.length >= 12) break;
+  }
+  return cleaned;
+}
+
 function cloneDefaultAccommodation(tripData) {
   return {
     name: tripData?.defaultAccommodation?.name || '',
@@ -56,14 +75,22 @@ export function createInitialState(tripData) {
   const defaultRate = Number(tripData?.meta?.defaultExchangeRate) > 0 ? Number(tripData.meta.defaultExchangeRate) : 9.2;
   const defaultBudget = Number(tripData?.meta?.defaultBudgetJpy) >= 0 ? Number(tripData.meta.defaultBudgetJpy) : 225000;
   const defaultTravelers = clampTravelerCount(tripData?.meta?.travelerCount, 3);
+  const customAddedSpots = { day1: [], day2: [], day3: [] };
+  for (const day of tripData?.days || []) {
+    if (day?.id) customAddedSpots[day.id] = [];
+  }
 
   return {
     version: 1,
     coursePreset: DEFAULT_COURSE_PRESET,
     onboardingDone: true,
+    quickGuideDismissed: false,
     activeDayId: firstDayId,
     activeTab: 'schedule',
+    manualNowSpotId: null,
+    daySpotOrders: {},
     dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
+    customAddedSpots,
     completedSpotIds: [],
     skippedSpotIds: [],
     planBSelections: {},
@@ -77,6 +104,7 @@ export function createInitialState(tripData) {
       exchangeRate: defaultRate,
       totalBudgetJpy: defaultBudget,
       travelerCount: defaultTravelers,
+      companionNames: [],
     },
     accommodation: cloneDefaultAccommodation(tripData),
     clinicBooking: cloneDefaultClinicBooking(tripData),
@@ -130,12 +158,88 @@ function clampOffsetMinutes(val) {
   return Math.max(-180, Math.min(240, Math.round(num)));
 }
 
-export function buildGoogleMapsUrl(query) {
+const DEFAULT_ZONE_COORDS = {
+  airport: { lat: 34.4320, lng: 135.2304 },
+  'shinsaibashi-horie': { lat: 34.6716, lng: 135.4986 },
+  'dotonbori-namba': { lat: 34.6687, lng: 135.5013 },
+  'kuromon-namba': { lat: 34.6655, lng: 135.5065 },
+  castle: { lat: 34.6873, lng: 135.5262 },
+  umeda: { lat: 34.7053, lng: 135.4897 },
+  shinsekai: { lat: 34.6525, lng: 135.5063 },
+};
+
+function isValidCoord(coord) {
+  if (!coord || typeof coord !== 'object') return false;
+  const lat = Number(coord.lat);
+  const lng = Number(coord.lng);
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180
+  );
+}
+
+export function buildGoogleMapsUrl(query, originCoords = null) {
   const trimmed = typeof query === 'string' ? query.trim() : '';
   if (!trimmed) {
     return 'https://www.google.com/maps';
   }
-  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(trimmed)}`;
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  let url = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(trimmed)}`;
+  if (isValidCoord(originCoords)) {
+    url += `&origin=${Number(originCoords.lat).toFixed(6)},${Number(originCoords.lng).toFixed(6)}`;
+  }
+  return url;
+}
+
+export function calculateDistanceMeters(coordA, coordB) {
+  if (!isValidCoord(coordA) || !isValidCoord(coordB)) return null;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const lat1 = Number(coordA.lat);
+  const lng1 = Number(coordA.lng);
+  const lat2 = Number(coordB.lat);
+  const lng2 = Number(coordB.lng);
+
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(6371000 * c);
+}
+
+export function formatDistanceLabel(meters) {
+  const num = Number(meters);
+  if (!Number.isFinite(num) || num < 0) return '';
+  const rounded = Math.round(num);
+  const walkMin = Math.max(1, Math.round(rounded / 80));
+  if (rounded < 1000) {
+    return `${rounded}m · 도보 약 ${walkMin}분`;
+  }
+  const km = (rounded / 1000).toFixed(1);
+  if (walkMin <= 30) {
+    return `${km}km · 도보 약 ${walkMin}분`;
+  }
+  const transitMin = Math.max(5, Math.round(rounded / 450));
+  return `${km}km · 이동 약 ${transitMin}분`;
+}
+
+export function getSpotCoords(spot, tripData = null) {
+  if (isValidCoord(spot?.coords)) {
+    return { lat: Number(spot.coords.lat), lng: Number(spot.coords.lng) };
+  }
+  const zone = typeof spot?.zone === 'string' ? spot.zone.trim() : '';
+  if (zone && isValidCoord(tripData?.zoneCoords?.[zone])) {
+    return { lat: Number(tripData.zoneCoords[zone].lat), lng: Number(tripData.zoneCoords[zone].lng) };
+  }
+  if (zone && isValidCoord(DEFAULT_ZONE_COORDS[zone])) {
+    return { lat: DEFAULT_ZONE_COORDS[zone].lat, lng: DEFAULT_ZONE_COORDS[zone].lng };
+  }
+  return null;
 }
 
 export function maskSensitiveValue(rawValue, fallbackHint = '') {
@@ -498,6 +602,90 @@ function extractSpotContent(spot, state, tripData = null) {
   };
 }
 
+const HOTEL_RETURN_BY_ZONE = {
+  'shinsaibashi-horie': {
+    walkMin: 4,
+    baseTaxiJpy: 700,
+    areaLabel: '신사이바시·아메리카무라',
+    lastTrainNote: '도보 4분 거리(막차 무관 · 헨나 호텔 바로 인접)',
+  },
+  'dotonbori-namba': {
+    walkMin: 6,
+    baseTaxiJpy: 800,
+    areaLabel: '도톤보리·난바',
+    lastTrainNote: '미도스지선 난바→신사이바시 막차 약 23:55 (도보 6분 귀가 가능)',
+  },
+  'kuromon-namba': {
+    walkMin: 12,
+    baseTaxiJpy: 1000,
+    areaLabel: '구로몬·난바',
+    lastTrainNote: '미도스지선 난바→신사이바시 막차 약 23:55 (도보 약 12분)',
+  },
+  shinsekai: {
+    walkMin: 28,
+    baseTaxiJpy: 1500,
+    areaLabel: '신세카이',
+    lastTrainNote: '미도스지선 도부쓰엔마에/에비스초 막차 23:45 전후 주의',
+  },
+  umeda: {
+    walkMin: 42,
+    baseTaxiJpy: 2200,
+    areaLabel: '우메다',
+    lastTrainNote: '미도스지선 우메다→신사이바시 막차 23:50 전후 주의',
+  },
+  castle: {
+    walkMin: 36,
+    baseTaxiJpy: 2000,
+    areaLabel: '오사카성',
+    lastTrainNote: '지하철 모리노미야/다니마치 막차 23:45 전후 주의',
+  },
+};
+
+export function getLateNightReturnGuide({
+  zone = '',
+  effectiveMin = null,
+  durationMin = 60,
+  travelerCount = 3,
+  isFoodSpot = false,
+  spotId = '',
+} = {}) {
+  const EVENING_SPOT_IDS = new Set(['d1-dinner', 'd1-snack', 'd2-dinner']);
+  const isEveningId = EVENING_SPOT_IDS.has(spotId);
+  const isEveningFood = Boolean(isFoodSpot) && Number.isFinite(effectiveMin) && effectiveMin >= 18 * 60;
+  if (!isEveningId && !isEveningFood) {
+    return null;
+  }
+
+  const count = clampTravelerCount(travelerCount, 3);
+  const info = HOTEL_RETURN_BY_ZONE[zone] || {
+    walkMin: 15,
+    baseTaxiJpy: 1200,
+    areaLabel: '시내 이동',
+    lastTrainNote: '지하철 막차(23:45~24:00 전후) 시간 유의',
+  };
+  const dur = Number.isFinite(Number(durationMin)) && Number(durationMin) > 0 ? Number(durationMin) : 60;
+  const endMin = Number.isFinite(effectiveMin) ? effectiveMin + dur : null;
+  const isLateNight = endMin !== null && endMin >= 23 * 60;
+  const taxiBaseJpy = info.baseTaxiJpy;
+  const taxiLateNightJpy = Math.round((taxiBaseJpy * 1.2) / 100) * 100;
+  const displayTaxiJpy = isLateNight ? taxiLateNightJpy : taxiBaseJpy;
+
+  return {
+    hotelName: '헨나 호텔 오사카 난바',
+    areaLabel: info.areaLabel,
+    walkMinutes: info.walkMin,
+    taxiBaseJpy,
+    taxiLateNightJpy,
+    displayTaxiJpy,
+    perPersonTaxiJpy: Math.round(displayTaxiJpy / count),
+    perPersonTaxiLateNightJpy: Math.round(taxiLateNightJpy / count),
+    isLateNight,
+    endTime: endMin !== null ? formatMinutesToTime(endMin) : '',
+    lastTrainNote: info.lastTrainNote,
+    summaryText: `헨나 호텔 도보 약 ${info.walkMin}분 · 23시 이후 심야할증(+20%) 택시 1대 약 ¥${taxiLateNightJpy.toLocaleString('ko-KR')} (1인 약 ¥${Math.round(taxiLateNightJpy / count).toLocaleString('ko-KR')})`,
+  };
+}
+
 export function resolveSpotView(spot, state, dayId = null, tripData = null, scheduleOverride = null) {
   const c = extractSpotContent(spot, state, tripData);
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
@@ -517,6 +705,14 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited
       ? Math.max(15, c.activeDurationMin + transitDurationDelta)
       : c.activeDurationMin;
+  const resolvedSignature =
+    transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited && activeTransit
+      ? `${activeTransit.label} ${travelerCount}인 (${
+          activeTransit.costType === 'flat'
+            ? `1대 ¥${activeTransit.costJpy.toLocaleString('ko-KR')}`
+            : `1인 ¥${activeTransit.perPersonJpy.toLocaleString('ko-KR')}`
+        } · 약 ${activeTransit.durationMin}분)`
+      : c.activeSignature;
   const details = buildSpotDetails(spot, c, travelerCount);
 
   const activeDeadlineTime = spot.deadlineTime || null;
@@ -535,12 +731,12 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const baseMin = parseTimeToMinutes(spot.time);
   const autoMin =
     scheduleOverride && Number.isFinite(scheduleOverride.autoMin) ? scheduleOverride.autoMin : baseMin;
-  const autoTime = autoMin !== null ? formatMinutesToTime(autoMin) : spot.time;
+  const autoTime = autoMin !== null ? formatMinutesToTime(autoMin) : spot.time || '';
   const isAutoAdjusted = !completed && !skipped && autoMin !== null && baseMin !== null && autoMin !== baseMin;
 
   const effectiveOffset = !completed && !skipped ? rawOffset : 0;
   const effectiveMin = autoMin !== null ? autoMin + effectiveOffset : null;
-  const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time;
+  const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time || '';
   const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== autoTime;
 
   const warnings = [];
@@ -596,10 +792,19 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
       ? 'warn'
       : 'none';
 
+  const returnGuide = getLateNightReturnGuide({
+    zone: c.activeZone,
+    effectiveMin,
+    durationMin: effectiveDurationMin,
+    travelerCount,
+    isFoodSpot: Boolean(spot.isFoodSpot),
+    spotId: spot.id,
+  });
+
   return {
     id: spot.id,
-    time: spot.time,
-    originalTime: spot.time,
+    time: spot.time || autoTime || '',
+    originalTime: spot.time || '',
     autoMin,
     autoTime,
     isAutoAdjusted,
@@ -609,6 +814,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     timeOffsetMin: isShifted ? effectiveOffset : 0,
     durationMin: effectiveDurationMin,
     zone: c.activeZone,
+    coords: getSpotCoords(spot, tripData),
     isFixedTime: Boolean(spot.isFixedTime),
     closeTime: c.activeCloseTime,
     deadlineTime: activeDeadlineTime,
@@ -634,13 +840,16 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     transitCostIncludedInSpot,
     name: c.activeName,
     area: c.activeArea,
-    signature: c.activeSignature,
+    signature: resolvedSignature,
+    returnGuide,
     estimatedJpy: resolvedEstimatedJpy,
     perPersonEstimatedJpy: Math.round(resolvedEstimatedJpy / travelerCount),
     tip: c.activeTip,
     mapQuery: c.activeMapQuery,
     mapUrl: buildGoogleMapsUrl(c.activeMapQuery),
     isFoodSpot: Boolean(spot.isFoodSpot),
+    isCustomAdded: Boolean(spot.isCustomAdded),
+    spotType: spot.spotType || '',
     foodCategory: (c.activePlanB && c.activePlanB.foodCategory) || spot.foodCategory || '',
     nearbyCount: c.nearbyOptions.length,
     isPlanBApplied: c.isPlanBApplied,
@@ -659,17 +868,67 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   };
 }
 
+export function getDayAllSpots(day, state) {
+  const baseSpots = Array.isArray(day?.spots) ? day.spots : [];
+  const dayId = day?.id;
+  const addedSpots = dayId && Array.isArray(state?.customAddedSpots?.[dayId]) ? state.customAddedSpots[dayId] : [];
+  if (addedSpots.length === 0) {
+    return baseSpots;
+  }
+  return [...baseSpots, ...addedSpots];
+}
+
+export function getOrderedDaySpots(day, state) {
+  const rawSpots = getDayAllSpots(day, state);
+  const dayId = day?.id;
+  const customOrder = dayId && Array.isArray(state?.daySpotOrders?.[dayId]) ? state.daySpotOrders[dayId] : null;
+  if (!customOrder || customOrder.length === 0) {
+    return rawSpots;
+  }
+
+  const byId = new Map();
+  for (const spot of rawSpots) {
+    if (spot && spot.id) {
+      byId.set(spot.id, spot);
+    }
+  }
+
+  const ordered = [];
+  const seen = new Set();
+  for (const spotId of customOrder) {
+    if (typeof spotId !== 'string' || !byId.has(spotId) || seen.has(spotId)) continue;
+    seen.add(spotId);
+    ordered.push(byId.get(spotId));
+  }
+  for (const spot of rawSpots) {
+    if (spot && spot.id && !seen.has(spot.id)) {
+      seen.add(spot.id);
+      ordered.push(spot);
+    }
+  }
+  return ordered;
+}
+
 export function evaluateDaySchedule(day, state, tripData = null) {
   const dayId = day?.id || 'day1';
   const offsetMin = clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0);
-  const rawSpots = Array.isArray(day?.spots) ? day.spots : [];
+  const defaultAllSpots = getDayAllSpots(day, state);
+  const orderedSpots = getOrderedDaySpots(day, state);
+  const firstBaseSpotMin = defaultAllSpots.length > 0 ? parseTimeToMinutes(defaultAllSpots[0].time) : null;
+  const isCustomOrder = Boolean(Array.isArray(state?.daySpotOrders?.[dayId]) && state.daySpotOrders[dayId].length > 0);
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
 
   const resolvedSpots = [];
   let prevActive = null;
   let segmentDirty = false;
 
-  for (const spot of rawSpots) {
+  for (let idx = 0; idx < orderedSpots.length; idx += 1) {
+    const spot = orderedSpots[idx];
+    const isOrderChangedHere = !defaultAllSpots[idx] || defaultAllSpots[idx].id !== spot.id;
+    if (isOrderChangedHere) {
+      segmentDirty = true;
+    }
+
     const c = extractSpotContent(spot, state, tripData);
     const completed = Boolean(state?.completedSpotIds?.includes(spot.id));
     const skipped = Boolean(state?.skippedSpotIds?.includes(spot.id));
@@ -697,15 +956,21 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     const transitDeltaMin = isCustomTransit ? activeTransit.durationMin - defaultTransit.durationMin : 0;
 
     if (completed) {
+      const completedAutoMin =
+        baseMin !== null
+          ? baseMin
+          : prevActive && prevActive.autoMin !== null
+            ? roundMinutesTo5(prevActive.autoMin + prevActive.durationMin + 15)
+            : 12 * 60;
       const view = resolveSpotView(spot, state, dayId, tripData, {
-        autoMin: baseMin,
+        autoMin: completedAutoMin,
         prevZone,
       });
       resolvedSpots.push(view);
       prevActive = {
         id: spot.id,
         name: c.activeName,
-        autoMin: baseMin,
+        autoMin: completedAutoMin,
         durationMin: view.durationMin,
         zone: c.activeZone,
         isFixedTime,
@@ -745,7 +1010,8 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         nextTransit = useSelectedIncoming
           ? formatTransitSummary(activeTransit)
           : `${prevActive.name} → ${transit.text} (자동 재연결)`;
-      } else if (spot.transitCostIncludedInSpot && isCustomTransit && activeTransit) {
+      }
+      if (spot.transitCostIncludedInSpot && isCustomTransit && activeTransit) {
         nextTransit = formatTransitSummary(activeTransit);
       }
 
@@ -764,14 +1030,36 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         isFixedTime: true,
         resolvedIndex: resolvedSpots.length - 1,
       };
-      segmentDirty = c.changedSchedule || (Boolean(spot.transitCostIncludedInSpot) && transitDeltaMin !== 0);
+      segmentDirty =
+        c.changedSchedule ||
+        (Boolean(spot.transitCostIncludedInSpot) && transitDeltaMin !== 0) ||
+        isOrderChangedHere;
       continue;
     }
 
     let autoMin = baseMin;
-    let nextTransit = spot.transitFromPrev;
+    let nextTransit = spot.transitFromPrev || (spot.isCustomAdded ? '직접 추가한 일정' : '');
 
-    if (segmentDirty && baseMin !== null) {
+    if (baseMin === null) {
+      if (prevActive && prevActive.autoMin !== null) {
+        const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
+        const legMinutes = isCustomTransit && activeTransit ? activeTransit.durationMin : transit.minutes;
+        const projected = prevActive.autoMin + prevActive.durationMin + legMinutes;
+        autoMin = roundMinutesTo5(projected);
+        nextTransit =
+          isCustomTransit && activeTransit
+            ? formatTransitSummary(activeTransit)
+            : `${prevActive.name} → ${transit.text} (자동 배치)`;
+      } else {
+        const fallbackMin = firstBaseSpotMin !== null ? firstBaseSpotMin : 12 * 60;
+        autoMin =
+          isCustomTransit && activeTransit ? roundMinutesTo5(fallbackMin + transitDeltaMin) : fallbackMin;
+        nextTransit =
+          isCustomTransit && activeTransit
+            ? formatTransitSummary(activeTransit)
+            : '직접 추가한 일정';
+      }
+    } else if (segmentDirty) {
       if (prevActive && prevActive.autoMin !== null) {
         const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
         const legMinutes = isCustomTransit && activeTransit ? activeTransit.durationMin : transit.minutes;
@@ -781,13 +1069,17 @@ export function evaluateDaySchedule(day, state, tripData = null) {
           isCustomTransit && activeTransit
             ? formatTransitSummary(activeTransit)
             : `${prevActive.name} → ${transit.text} (자동 재연결)`;
-      } else if (isCustomTransit && activeTransit) {
-        autoMin = roundMinutesTo5(baseMin + transitDeltaMin);
-        nextTransit = formatTransitSummary(activeTransit);
       } else {
-        nextTransit = '오늘 첫 일정 · 숙소에서 출발';
+        const anchorStartMin = firstBaseSpotMin !== null ? firstBaseSpotMin : baseMin;
+        if (isCustomTransit && activeTransit) {
+          autoMin = roundMinutesTo5(anchorStartMin + transitDeltaMin);
+          nextTransit = formatTransitSummary(activeTransit);
+        } else {
+          autoMin = anchorStartMin;
+          nextTransit = isOrderChangedHere ? '오늘 첫 일정 · 순서 변경됨' : '오늘 첫 일정 · 숙소에서 출발';
+        }
       }
-    } else if (isCustomTransit && activeTransit && baseMin !== null) {
+    } else if (isCustomTransit && activeTransit) {
       autoMin = roundMinutesTo5(baseMin + transitDeltaMin);
       nextTransit = formatTransitSummary(activeTransit);
     }
@@ -829,6 +1121,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     offsetMin,
     offsetLabel: formatOffsetLabel(offsetMin),
     shiftedCount,
+    isCustomOrder,
     spots: resolvedSpots,
     warnings,
     hasAirportConflict: warnings.some((w) => w.type === 'airport-exceeded'),
@@ -892,10 +1185,15 @@ export function computeScheduleTimeDiffs(prevEval, nextEval) {
 
 export function getNowSpot(tripData, state) {
   const days = Array.isArray(tripData?.days) ? tripData.days : [];
-  for (const day of days) {
-    const evaluated = evaluateDaySchedule(day, state, tripData);
-    for (let idx = 0; idx < (day.spots || []).length; idx += 1) {
-      const spot = day.spots[idx];
+  const manualSpotId = typeof state?.manualNowSpotId === 'string' && state.manualNowSpotId.trim() ? state.manualNowSpotId.trim() : null;
+
+  if (manualSpotId) {
+    for (const day of days) {
+      const ordered = getOrderedDaySpots(day, state);
+      const idx = ordered.findIndex((s) => s && s.id === manualSpotId);
+      if (idx === -1) continue;
+      const evaluated = evaluateDaySchedule(day, state, tripData);
+      const spot = ordered[idx];
       const resolved = evaluated.spots[idx];
       if (resolved && !resolved.completed && !resolved.skipped) {
         return {
@@ -905,6 +1203,28 @@ export function getNowSpot(tripData, state) {
           dayTitle: day.title,
           spot,
           resolved,
+          isManualNow: true,
+        };
+      }
+      break;
+    }
+  }
+
+  for (const day of days) {
+    const ordered = getOrderedDaySpots(day, state);
+    const evaluated = evaluateDaySchedule(day, state, tripData);
+    for (let idx = 0; idx < ordered.length; idx += 1) {
+      const spot = ordered[idx];
+      const resolved = evaluated.spots[idx];
+      if (resolved && !resolved.completed && !resolved.skipped) {
+        return {
+          dayId: day.id,
+          dayShortLabel: day.shortLabel,
+          dayDateLabel: day.dateLabel,
+          dayTitle: day.title,
+          spot,
+          resolved,
+          isManualNow: false,
         };
       }
     }
@@ -912,9 +1232,340 @@ export function getNowSpot(tripData, state) {
   return null;
 }
 
+export function getDayExecutionSummary(day, state, tripData = null) {
+  if (!day || typeof day !== 'object') {
+    return {
+      dayId: '',
+      totalSpots: 0,
+      activeTotal: 0,
+      completedCount: 0,
+      skippedCount: 0,
+      remainingCount: 0,
+      progressPercent: 0,
+      isDayComplete: false,
+      currentSpotOrder: null,
+      currentSpotId: null,
+      currentSpotName: '',
+    };
+  }
+  const evaluated = evaluateDaySchedule(day, state, tripData);
+  const spots = Array.isArray(evaluated?.spots) ? evaluated.spots : [];
+  const totalSpots = spots.length;
+  const skippedCount = spots.filter((s) => s.skipped).length;
+  const activeSpots = spots.filter((s) => !s.skipped);
+  const activeTotal = activeSpots.length;
+  const completedCount = activeSpots.filter((s) => s.completed).length;
+  const remainingCount = Math.max(0, activeTotal - completedCount);
+  const progressPercent =
+    activeTotal > 0 ? Math.round((completedCount / activeTotal) * 100) : totalSpots > 0 ? 100 : 0;
+  const isDayComplete = totalSpots > 0 && remainingCount === 0;
+
+  const manualSpotId =
+    typeof state?.manualNowSpotId === 'string' && state.manualNowSpotId.trim()
+      ? state.manualNowSpotId.trim()
+      : null;
+  const manualIdx = manualSpotId ? activeSpots.findIndex((s) => s.id === manualSpotId && !s.completed) : -1;
+  const nextIdx = manualIdx >= 0 ? manualIdx : activeSpots.findIndex((s) => !s.completed);
+  const currentSpot = nextIdx >= 0 ? activeSpots[nextIdx] : null;
+
+  return {
+    dayId: day.id || '',
+    totalSpots,
+    activeTotal,
+    completedCount,
+    skippedCount,
+    remainingCount,
+    progressPercent,
+    isDayComplete,
+    currentSpotOrder: nextIdx >= 0 ? nextIdx + 1 : null,
+    currentSpotId: currentSpot ? currentSpot.id : null,
+    currentSpotName: currentSpot ? currentSpot.name : '',
+  };
+}
+
+export function partitionDaySpotsByStatus(evaluatedSpots) {
+  const list = Array.isArray(evaluatedSpots) ? evaluatedSpots : [];
+  const pastSpots = [];
+  const activeSpots = [];
+  let completedCount = 0;
+  let skippedCount = 0;
+
+  for (const s of list) {
+    if (s && (s.completed || s.skipped)) {
+      pastSpots.push(s);
+      if (s.completed) completedCount += 1;
+      else if (s.skipped) skippedCount += 1;
+    } else if (s) {
+      activeSpots.push(s);
+    }
+  }
+
+  return {
+    pastSpots,
+    activeSpots,
+    pastCount: pastSpots.length,
+    completedCount,
+    skippedCount,
+    activeCount: activeSpots.length,
+  };
+}
+
+export function findNearestSpots(
+  tripData,
+  state,
+  userCoords,
+  { dayId = null, includeCompleted = false, limit = 3 } = {},
+) {
+  if (!isValidCoord(userCoords)) return [];
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const targetDays = dayId ? days.filter((d) => d && d.id === dayId) : days;
+  const maxItems = Math.max(1, Number(limit) || 3);
+  const candidates = [];
+
+  for (const day of targetDays) {
+    const evaluated = evaluateDaySchedule(day, state, tripData);
+    for (const resolved of evaluated.spots || []) {
+      if (!resolved || resolved.skipped) continue;
+      if (!includeCompleted && resolved.completed) continue;
+      const coords = resolved.coords || getSpotCoords(resolved, tripData);
+      const distanceMeters = calculateDistanceMeters(userCoords, coords);
+      if (distanceMeters === null) continue;
+      candidates.push({
+        dayId: day.id,
+        dayShortLabel: day.shortLabel || day.id,
+        spotId: resolved.id,
+        name: resolved.name,
+        effectiveTime: resolved.effectiveTime || '',
+        distanceMeters,
+        walkMinutes: Math.max(1, Math.round(distanceMeters / 80)),
+        distanceLabel: formatDistanceLabel(distanceMeters),
+        mapQuery: resolved.mapQuery,
+        mapUrl: buildGoogleMapsUrl(resolved.mapQuery, userCoords),
+      });
+    }
+  }
+
+  candidates.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  return candidates.slice(0, maxItems);
+}
+
+export function getSpotTargetTimestampMs(day, effectiveMin, defaultYear = 2026) {
+  if (!Number.isFinite(effectiveMin)) return null;
+  let isoDate = typeof day?.isoDate === 'string' ? day.isoDate.trim() : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+    const label = typeof day?.dateLabel === 'string' ? day.dateLabel : '';
+    const match = label.match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
+    if (!match) return null;
+    const mm = String(Number(match[1])).padStart(2, '0');
+    const dd = String(Number(match[2])).padStart(2, '0');
+    isoDate = `${defaultYear}-${mm}-${dd}`;
+  }
+  const midnightMs = Date.parse(`${isoDate}T00:00:00+09:00`);
+  if (!Number.isFinite(midnightMs)) return null;
+  return midnightMs + Math.round(effectiveMin) * 60000;
+}
+
+export function formatCountdownLabel(diffMs) {
+  if (!Number.isFinite(diffMs)) return '';
+  if (diffMs === 0) return '지금 시작 시각';
+
+  if (diffMs > 0) {
+    if (diffMs <= 60000) return '곧 시작 (1분 이내)';
+    const mins = Math.ceil(diffMs / 60000);
+    const days = Math.floor(mins / 1440);
+    const hours = Math.floor((mins % 1440) / 60);
+    const remMin = mins % 60;
+    if (days > 0) {
+      return hours > 0 ? `${days}일 ${hours}시간 남음` : `${days}일 남음`;
+    }
+    if (hours > 0) {
+      return remMin > 0 ? `${hours}시간 ${remMin}분 남음` : `${hours}시간 남음`;
+    }
+    return `${remMin}분 남음`;
+  }
+
+  const overdueMin = Math.max(1, Math.floor(Math.abs(diffMs) / 60000));
+  const days = Math.floor(overdueMin / 1440);
+  const hours = Math.floor((overdueMin % 1440) / 60);
+  const remMin = overdueMin % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days}일 ${hours}시간 지연 중` : `${days}일 지연 중`;
+  }
+  if (hours > 0) {
+    return remMin > 0 ? `${hours}시간 ${remMin}분 지연 중` : `${hours}시간 지연 중`;
+  }
+  return `${overdueMin}분 지연 중`;
+}
+
+export function getSpotTimingStatus(day, resolvedSpot, nowMs = Date.now()) {
+  const inactive = {
+    status: 'inactive',
+    isOverdue: false,
+    isUrgent: false,
+    diffMs: null,
+    diffMinutes: null,
+    targetMs: null,
+    badgeLabel: '',
+    countdownText: '',
+  };
+  if (!resolvedSpot || resolvedSpot.completed || resolvedSpot.skipped) {
+    return inactive;
+  }
+
+  const effMin = Number.isFinite(resolvedSpot.effectiveMin)
+    ? resolvedSpot.effectiveMin
+    : parseTimeToMinutes(resolvedSpot.effectiveTime ?? resolvedSpot.time);
+  const targetMs = getSpotTargetTimestampMs(day, effMin);
+  if (targetMs === null || !Number.isFinite(nowMs)) {
+    return inactive;
+  }
+
+  const diffMs = targetMs - nowMs;
+  if (diffMs < 0) {
+    const overdueMin = Math.max(1, Math.floor(Math.abs(diffMs) / 60000));
+    return {
+      status: 'overdue',
+      isOverdue: true,
+      isUrgent: false,
+      diffMs,
+      diffMinutes: -overdueMin,
+      targetMs,
+      badgeLabel: '지연 중',
+      countdownText: formatCountdownLabel(diffMs),
+    };
+  }
+
+  const remainMin = Math.ceil(diffMs / 60000);
+  const isUrgent = diffMs <= 30 * 60 * 1000;
+  return {
+    status: isUrgent ? 'soon' : 'upcoming',
+    isOverdue: false,
+    isUrgent,
+    diffMs,
+    diffMinutes: remainMin,
+    targetMs,
+    badgeLabel: '',
+    countdownText: formatCountdownLabel(diffMs),
+  };
+}
+
+export function getUpcomingKeyDeadlines(tripData, state, nowMs = Date.now(), excludeSpotId = null) {
+  const milestones = [
+    { spotId: 'd2-clinic', label: '🏥 슬림클리닉' },
+    { spotId: 'd3-airport-move', label: '✈️ 공항 출발' },
+  ];
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const evalByDay = new Map();
+  const result = [];
+
+  for (const milestone of milestones) {
+    if (milestone.spotId === excludeSpotId) continue;
+    for (const day of days) {
+      if (!day || !Array.isArray(day.spots)) continue;
+      if (!day.spots.some((s) => s.id === milestone.spotId)) continue;
+      let evaluated = evalByDay.get(day.id);
+      if (!evaluated) {
+        evaluated = evaluateDaySchedule(day, state, tripData);
+        evalByDay.set(day.id, evaluated);
+      }
+      const resolved = evaluated.spots.find((s) => s.id === milestone.spotId);
+      if (!resolved || resolved.completed || resolved.skipped) break;
+      result.push({
+        spotId: milestone.spotId,
+        dayId: day.id,
+        dayShortLabel: day.shortLabel,
+        dayDateLabel: day.dateLabel,
+        label: milestone.label,
+        timeLabel: resolved.effectiveTime,
+        timing: getSpotTimingStatus(day, resolved, nowMs),
+      });
+      break;
+    }
+  }
+
+  return result;
+}
+
+export function parseDayQueryParam(search, days = null) {
+  if (typeof search !== 'string' || !search.trim()) return null;
+  const cleanSearch = search.trim().startsWith('?') ? search.trim().slice(1) : search.trim();
+  if (!cleanSearch) return null;
+
+  let rawDay = '';
+  try {
+    const params = new URLSearchParams(cleanSearch);
+    rawDay = (params.get('day') || '').trim();
+  } catch {
+    return null;
+  }
+  if (!rawDay) return null;
+
+  const dayList =
+    Array.isArray(days) && days.length > 0 ? days : [{ id: 'day1' }, { id: 'day2' }, { id: 'day3' }];
+
+  if (/^\d+$/.test(rawDay)) {
+    const idx = Number(rawDay);
+    if (Number.isInteger(idx) && idx >= 1 && idx <= dayList.length) {
+      return dayList[idx - 1].id || null;
+    }
+    return null;
+  }
+
+  const lower = rawDay.toLowerCase();
+  const matched = dayList.find((d) => typeof d?.id === 'string' && d.id.toLowerCase() === lower);
+  return matched ? matched.id : null;
+}
+
+export function calculateTaxFreeShopping({ amountJpy = 0, taxRate = 10, exchangeRate = 9.2 } = {}) {
+  const rate = Number(taxRate) === 8 ? 8 : 10;
+  const fx = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const parsedAmount = Number(amountJpy);
+  const taxIncludedJpy = Number.isFinite(parsedAmount) && parsedAmount > 0 ? Math.round(parsedAmount) : 0;
+
+  const taxExcludedJpy = taxIncludedJpy > 0 ? Math.round((taxIncludedJpy * 100) / (100 + rate)) : 0;
+  const taxAmountJpy = Math.max(0, taxIncludedJpy - taxExcludedJpy);
+  const thresholdExcludedJpy = 5000;
+  const thresholdIncludedJpy = Math.round((thresholdExcludedJpy * (100 + rate)) / 100);
+  const isEligible = taxIncludedJpy >= thresholdIncludedJpy;
+  const shortfallJpy = isEligible ? 0 : Math.max(0, thresholdIncludedJpy - taxIncludedJpy);
+  const savedTaxJpy = isEligible ? taxAmountJpy : 0;
+  const payableJpy = isEligible ? taxExcludedJpy : taxIncludedJpy;
+
+  return {
+    taxRate: rate,
+    exchangeRate: fx,
+    taxIncludedJpy,
+    taxIncludedKrw: Math.round(taxIncludedJpy * fx),
+    taxExcludedJpy,
+    taxExcludedKrw: Math.round(taxExcludedJpy * fx),
+    taxAmountJpy,
+    taxAmountKrw: Math.round(taxAmountJpy * fx),
+    thresholdExcludedJpy,
+    thresholdIncludedJpy,
+    isEligible,
+    shortfallJpy,
+    shortfallKrw: Math.round(shortfallJpy * fx),
+    savedTaxJpy,
+    savedTaxKrw: Math.round(savedTaxJpy * fx),
+    payableJpy,
+    payableKrw: Math.round(payableJpy * fx),
+  };
+}
+
 export function setActiveDay(state, dayId) {
   if (!dayId || state.activeDayId === dayId) return state;
   return { ...state, activeDayId: dayId };
+}
+
+export function getAdjacentDayId(days, currentDayId, dir = 'next') {
+  const list = Array.isArray(days) ? days : [];
+  if (list.length === 0) return null;
+  const idx = list.findIndex((d) => d && d.id === currentDayId);
+  if (idx === -1) return null;
+  const step = dir === 'prev' || dir === -1 ? -1 : 1;
+  const nextIdx = idx + step;
+  if (nextIdx < 0 || nextIdx >= list.length) return null;
+  return list[nextIdx]?.id || null;
 }
 
 export function shiftDayTimeOffset(state, dayId, deltaMin) {
@@ -971,6 +1622,298 @@ export function completeOnboarding(state) {
   };
 }
 
+export function setManualNowSpot(state, spotId) {
+  const cleanId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!cleanId) return state;
+  return {
+    ...state,
+    manualNowSpotId: cleanId,
+    completedSpotIds: (state.completedSpotIds || []).filter((id) => id !== cleanId),
+    skippedSpotIds: (state.skippedSpotIds || []).filter((id) => id !== cleanId),
+  };
+}
+
+export function clearManualNowSpot(state) {
+  if (!state?.manualNowSpotId) return state;
+  return {
+    ...state,
+    manualNowSpotId: null,
+  };
+}
+
+export function reorderDaySpots(state, dayId, orderedSpotIds, daySpots = null) {
+  if (!dayId || !Array.isArray(orderedSpotIds)) return state;
+  const validIds = Array.isArray(daySpots) ? new Set(daySpots.map((s) => s?.id).filter(Boolean)) : null;
+
+  const normalized = [];
+  const seen = new Set();
+  for (const id of orderedSpotIds) {
+    if (typeof id !== 'string') continue;
+    const clean = id.trim();
+    if (!clean || seen.has(clean)) continue;
+    if (validIds && !validIds.has(clean)) continue;
+    seen.add(clean);
+    normalized.push(clean);
+  }
+
+  if (Array.isArray(daySpots)) {
+    for (const s of daySpots) {
+      if (s && s.id && !seen.has(s.id)) {
+        seen.add(s.id);
+        normalized.push(s.id);
+      }
+    }
+  }
+
+  const nextOrders = { ...(state.daySpotOrders || {}) };
+  const matchesBase =
+    Array.isArray(daySpots) &&
+    daySpots.length === normalized.length &&
+    daySpots.every((s, idx) => s && s.id === normalized[idx]);
+
+  if (matchesBase || normalized.length === 0) {
+    delete nextOrders[dayId];
+  } else {
+    nextOrders[dayId] = normalized;
+  }
+
+  return {
+    ...state,
+    daySpotOrders: nextOrders,
+  };
+}
+
+export function resetDaySpotOrder(state, dayId) {
+  if (!dayId || !state?.daySpotOrders?.[dayId]) return state;
+  const nextOrders = { ...state.daySpotOrders };
+  delete nextOrders[dayId];
+  return {
+    ...state,
+    daySpotOrders: nextOrders,
+  };
+}
+
+function buildCustomSpotTypeMeta(rawType) {
+  const value = typeof rawType === 'string' ? rawType.trim().toLowerCase() : '';
+  if (value === 'cafe' || value === '카페') {
+    return {
+      spotType: 'cafe',
+      category: '카페',
+      costCategory: 'food',
+      isFoodSpot: true,
+      foodCategory: 'cafe',
+      defaultSignature: '직접 추가한 카페 스팟',
+    };
+  }
+  if (value === 'shopping' || value === '쇼핑') {
+    return {
+      spotType: 'shopping',
+      category: '쇼핑',
+      costCategory: 'other',
+      isFoodSpot: false,
+      foodCategory: '',
+      defaultSignature: '직접 추가한 쇼핑 스팟',
+    };
+  }
+  return {
+    spotType: 'restaurant',
+    category: '먹방',
+    costCategory: 'food',
+    isFoodSpot: true,
+    foodCategory: 'other',
+    defaultSignature: '직접 추가한 식당 스팟',
+  };
+}
+
+function normalizeOptionalSpotTime(rawTime) {
+  const trimmed = typeof rawTime === 'string' ? rawTime.trim() : '';
+  if (!trimmed) return '';
+  const mins = parseTimeToMinutes(trimmed);
+  if (mins === null || mins < 0 || mins >= 1440) return '';
+  return formatMinutesToTime(mins);
+}
+
+function normalizeCustomSpot(rawSpot, dayId, fallbackIdx = 0) {
+  if (!rawSpot || typeof rawSpot !== 'object') return null;
+  const name = typeof rawSpot.name === 'string' ? rawSpot.name.trim() : '';
+  if (!name) return null;
+
+  const meta = buildCustomSpotTypeMeta(rawSpot.spotType || rawSpot.category);
+  const parsedDuration = Number(rawSpot.durationMin);
+  const durationMin =
+    Number.isFinite(parsedDuration) && parsedDuration > 0
+      ? Math.max(15, Math.min(360, Math.round(parsedDuration)))
+      : 45;
+  const parsedEstimated = Number(rawSpot.estimatedJpy);
+  const estimatedJpy =
+    Number.isFinite(parsedEstimated) && parsedEstimated >= 0 ? Math.round(parsedEstimated) : 0;
+  const time = normalizeOptionalSpotTime(rawSpot.time);
+  const mapQuery =
+    typeof rawSpot.mapQuery === 'string' && rawSpot.mapQuery.trim() ? rawSpot.mapQuery.trim() : name;
+  const id =
+    typeof rawSpot.id === 'string' && rawSpot.id.trim()
+      ? rawSpot.id.trim()
+      : `custom-${dayId || 'day1'}-restored-${fallbackIdx}`;
+
+  return {
+    id,
+    name,
+    spotType: meta.spotType,
+    category: meta.category,
+    costCategory: meta.costCategory,
+    isFoodSpot: meta.isFoodSpot,
+    foodCategory: meta.foodCategory,
+    time,
+    durationMin,
+    estimatedJpy,
+    mapQuery,
+    area: typeof rawSpot.area === 'string' && rawSpot.area.trim() ? rawSpot.area.trim() : '직접 추가',
+    zone: typeof rawSpot.zone === 'string' && rawSpot.zone.trim() ? rawSpot.zone.trim() : 'custom',
+    signature:
+      typeof rawSpot.signature === 'string' && rawSpot.signature.trim()
+        ? rawSpot.signature.trim()
+        : meta.defaultSignature,
+    tip:
+      typeof rawSpot.tip === 'string' && rawSpot.tip.trim()
+        ? rawSpot.tip.trim()
+        : '일차 하단에서 직접 추가한 스팟입니다.',
+    transitFromPrev: '',
+    planBs: [],
+    isCustomAdded: true,
+  };
+}
+
+export function addCustomAddedSpot(
+  state,
+  dayId,
+  { name, spotType = 'restaurant', time = '', durationMin = 45, estimatedJpy = 0, mapQuery = '' } = {},
+) {
+  const targetDayId = typeof dayId === 'string' ? dayId.trim() : '';
+  if (!targetDayId) return state;
+
+  const id = `custom-${targetDayId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const spot = normalizeCustomSpot(
+    { id, name, spotType, time, durationMin, estimatedJpy, mapQuery },
+    targetDayId,
+    0,
+  );
+  if (!spot) return state;
+
+  const prevCustom =
+    state?.customAddedSpots && typeof state.customAddedSpots === 'object' ? state.customAddedSpots : {};
+  const prevList = Array.isArray(prevCustom[targetDayId]) ? prevCustom[targetDayId] : [];
+  const nextCustom = {
+    day1: [],
+    day2: [],
+    day3: [],
+    ...prevCustom,
+    [targetDayId]: [...prevList, spot],
+  };
+
+  const nextOrders = { ...(state?.daySpotOrders || {}) };
+  if (Array.isArray(nextOrders[targetDayId]) && nextOrders[targetDayId].length > 0) {
+    nextOrders[targetDayId] = [...nextOrders[targetDayId], spot.id];
+  }
+
+  return {
+    ...state,
+    customAddedSpots: nextCustom,
+    daySpotOrders: nextOrders,
+  };
+}
+
+export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null) {
+  const targetDayId = typeof dayId === 'string' ? dayId.trim() : '';
+  const cleanId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!targetDayId || !cleanId) return state;
+
+  const prevCustom =
+    state?.customAddedSpots && typeof state.customAddedSpots === 'object' ? state.customAddedSpots : {};
+  const prevList = Array.isArray(prevCustom[targetDayId]) ? prevCustom[targetDayId] : [];
+  const nextList = prevList.filter((item) => item && item.id !== cleanId);
+
+  const nextOrders = { ...(state?.daySpotOrders || {}) };
+  if (Array.isArray(nextOrders[targetDayId])) {
+    const filteredOrder = nextOrders[targetDayId].filter((id) => id !== cleanId);
+    const matchesDefaultOrder =
+      Array.isArray(baseDaySpots) &&
+      (() => {
+        const defaultIds = [...baseDaySpots, ...nextList].map((s) => s?.id).filter(Boolean);
+        return (
+          defaultIds.length === filteredOrder.length &&
+          defaultIds.every((id, idx) => id === filteredOrder[idx])
+        );
+      })();
+    if (filteredOrder.length === 0 || matchesDefaultOrder) {
+      delete nextOrders[targetDayId];
+    } else {
+      nextOrders[targetDayId] = filteredOrder;
+    }
+  }
+
+  const nextSpotExpenses = { ...(state?.spotExpenses || {}) };
+  delete nextSpotExpenses[cleanId];
+  const nextSpotNotes = { ...(state?.spotNotes || {}) };
+  delete nextSpotNotes[cleanId];
+  const nextPlanB = { ...(state?.planBSelections || {}) };
+  delete nextPlanB[cleanId];
+  const nextCustomOverrides = { ...(state?.customSpotOverrides || {}) };
+  delete nextCustomOverrides[cleanId];
+  const nextTransitSelections = { ...(state?.transitSelections || {}) };
+  delete nextTransitSelections[cleanId];
+
+  return {
+    ...state,
+    customAddedSpots: {
+      day1: [],
+      day2: [],
+      day3: [],
+      ...prevCustom,
+      [targetDayId]: nextList,
+    },
+    daySpotOrders: nextOrders,
+    completedSpotIds: (state?.completedSpotIds || []).filter((id) => id !== cleanId),
+    skippedSpotIds: (state?.skippedSpotIds || []).filter((id) => id !== cleanId),
+    spotExpenses: nextSpotExpenses,
+    spotNotes: nextSpotNotes,
+    planBSelections: nextPlanB,
+    customSpotOverrides: nextCustomOverrides,
+    transitSelections: nextTransitSelections,
+    manualNowSpotId: state?.manualNowSpotId === cleanId ? null : state?.manualNowSpotId ?? null,
+  };
+}
+
+export function formatKakaoScheduleNotice(tripData, state) {
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const summary = computeSummary(tripData, state);
+  const lines = [`[오사카 2박 3일 일정 공지] (${summary.travelerCount}인 기준)`];
+
+  for (const day of days) {
+    const dayEval = evaluateDaySchedule(day, state, tripData);
+    const dayHeading = `📅 ${day.shortLabel || day.id}${day.dateLabel ? ` (${day.dateLabel})` : ''}${
+      dayEval.offsetMin !== 0 ? ` · ${dayEval.offsetLabel} 조정` : ''
+    }`;
+    lines.push('', dayHeading);
+
+    for (const spot of dayEval.spots) {
+      const timeLabel = spot.effectiveTime || '시간 미정';
+      if (spot.skipped) {
+        lines.push(`- [제외] ${timeLabel} ${spot.name}`);
+        continue;
+      }
+      const estJpy = Math.round(Number(spot.estimatedJpy || 0));
+      const costText = estJpy > 0 ? ` (예상 ¥${estJpy.toLocaleString('ko-KR')})` : '';
+      lines.push(`- ${timeLabel} ${spot.name}${costText}`);
+    }
+  }
+
+  lines.push(
+    '',
+    `💰 예상 합계: ¥${summary.estimatedTotalJpy.toLocaleString('ko-KR')} (${summary.travelerCount}인 · 1인 약 ¥${summary.perPerson.estimatedJpy.toLocaleString('ko-KR')})`,
+  );
+  return lines.join('\n');
+}
+
 export function toggleSpotComplete(state, spotId) {
   if (!spotId) return state;
   const already = state.completedSpotIds.includes(spotId);
@@ -980,11 +1923,13 @@ export function toggleSpotComplete(state, spotId) {
   const skippedSpotIds = already
     ? state.skippedSpotIds
     : state.skippedSpotIds.filter((id) => id !== spotId);
+  const manualNowSpotId = !already && state.manualNowSpotId === spotId ? null : state.manualNowSpotId ?? null;
 
   return {
     ...state,
     completedSpotIds,
     skippedSpotIds,
+    manualNowSpotId,
   };
 }
 
@@ -997,11 +1942,13 @@ export function toggleSpotSkip(state, spotId) {
   const completedSpotIds = already
     ? state.completedSpotIds
     : state.completedSpotIds.filter((id) => id !== spotId);
+  const manualNowSpotId = !already && state.manualNowSpotId === spotId ? null : state.manualNowSpotId ?? null;
 
   return {
     ...state,
     completedSpotIds,
     skippedSpotIds,
+    manualNowSpotId,
   };
 }
 
@@ -1100,6 +2047,40 @@ export function clearCustomSpot(state, spotId) {
   };
 }
 
+export function validateSpotExpenseInput(raw, { maxJpy = 1000000 } = {}) {
+  if (raw === null || raw === undefined) {
+    return { ok: true, isEmpty: true, valueJpy: null, error: '' };
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed) {
+    return { ok: true, isEmpty: true, valueJpy: null, error: '' };
+  }
+  const cleaned = trimmed.replaceAll(',', '');
+  if (!/^-?\d+(\.\d+)?$/.test(cleaned)) {
+    return { ok: false, isEmpty: false, valueJpy: null, error: '숫자(엔화 금액)만 입력해 주세요.' };
+  }
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) {
+    return { ok: false, isEmpty: false, valueJpy: null, error: '올바른 금액을 입력해 주세요.' };
+  }
+  if (num < 0) {
+    return { ok: false, isEmpty: false, valueJpy: null, error: '금액은 0엔 이상으로 입력해 주세요.' };
+  }
+  if (num > maxJpy) {
+    return {
+      ok: false,
+      isEmpty: false,
+      valueJpy: null,
+      error: `1회 스팟 지출은 ¥${Number(maxJpy).toLocaleString('ko-KR')} 이하로 입력해 주세요.`,
+    };
+  }
+  const rounded = Math.round(num);
+  if (rounded === 0) {
+    return { ok: true, isEmpty: true, valueJpy: 0, error: '' };
+  }
+  return { ok: true, isEmpty: false, valueJpy: rounded, error: '' };
+}
+
 export function setSpotExpense(state, spotId, amountJpy) {
   if (!spotId) return state;
   const parsed = Number(amountJpy);
@@ -1115,7 +2096,10 @@ export function setSpotExpense(state, spotId, amountJpy) {
   };
 }
 
-export function addExtraExpense(state, { dayId = 'day1', label, amountJpy, category = '기타', payer = '' }) {
+export function addExtraExpense(
+  state,
+  { dayId = 'day1', label, amountJpy, category = '기타', payer = '', isPersonal = false },
+) {
   const parsed = Number(amountJpy);
   if (!Number.isFinite(parsed) || parsed <= 0) return state;
   const cleanPayer = typeof payer === 'string' ? payer.trim() : '';
@@ -1139,8 +2123,74 @@ export function addExtraExpense(state, { dayId = 'day1', label, amountJpy, categ
         category: cleanCategory,
         payer: cleanPayer,
         amountJpy: Math.round(parsed),
+        isPersonal: Boolean(isPersonal),
       },
     ],
+  };
+}
+
+export function updateExtraExpense(state, expenseId, patch = {}) {
+  if (!expenseId || !patch || typeof patch !== 'object') return state;
+  const list = Array.isArray(state?.extraExpenses) ? state.extraExpenses : [];
+  const idx = list.findIndex((item) => item && item.id === expenseId);
+  if (idx === -1) return state;
+
+  const current = list[idx];
+  let nextAmount = current.amountJpy;
+  if (patch.amountJpy !== undefined) {
+    const parsed = Number(patch.amountJpy);
+    if (!Number.isFinite(parsed) || parsed <= 0) return state;
+    nextAmount = Math.round(parsed);
+  }
+
+  const nextDayId =
+    typeof patch.dayId === 'string' && patch.dayId.trim() ? patch.dayId.trim() : current.dayId || 'day1';
+  const nextCategory =
+    typeof patch.category === 'string' && patch.category.trim() ? patch.category.trim() : current.category || '기타';
+  const nextPayer = patch.payer !== undefined ? (typeof patch.payer === 'string' ? patch.payer.trim() : '') : current.payer || '';
+  const nextLabel =
+    patch.label !== undefined
+      ? typeof patch.label === 'string' && patch.label.trim()
+        ? patch.label.trim()
+        : nextPayer
+          ? `${nextPayer} 지출`
+          : '추가 지출'
+      : current.label;
+  const nextIsPersonal = patch.isPersonal !== undefined ? Boolean(patch.isPersonal) : Boolean(current.isPersonal);
+
+  const nextExpenses = list.slice();
+  nextExpenses[idx] = {
+    ...current,
+    dayId: nextDayId,
+    category: nextCategory,
+    payer: nextPayer,
+    label: nextLabel,
+    amountJpy: nextAmount,
+    isPersonal: nextIsPersonal,
+  };
+
+  return {
+    ...state,
+    extraExpenses: nextExpenses,
+  };
+}
+
+export function toggleExtraExpensePersonal(state, expenseId) {
+  if (!expenseId) return state;
+  const list = Array.isArray(state?.extraExpenses) ? state.extraExpenses : [];
+  const idx = list.findIndex((item) => item && item.id === expenseId);
+  if (idx === -1) return state;
+
+  const current = list[idx];
+  const nextExpenses = list.slice();
+  nextExpenses[idx] = {
+    ...current,
+    isPersonal: !Boolean(current.isPersonal),
+  };
+
+  return {
+    ...state,
+    extraExpenses: nextExpenses,
   };
 }
 
@@ -1167,10 +2217,14 @@ export function setSpotNote(state, spotId, note) {
   };
 }
 
-export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount } = {}) {
+export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, companionNames } = {}) {
   const nextRate = Number(exchangeRate);
   const nextBudget = Number(totalBudgetJpy);
   const nextCount = travelerCount !== undefined ? clampTravelerCount(travelerCount, state.settings.travelerCount || 3) : (state.settings.travelerCount || 3);
+  const nextCompanions =
+    companionNames !== undefined
+      ? sanitizeCompanionNames(companionNames)
+      : sanitizeCompanionNames(state?.settings?.companionNames);
 
   return {
     ...state,
@@ -1178,7 +2232,15 @@ export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCo
       exchangeRate: Number.isFinite(nextRate) && nextRate > 0 ? Math.round(nextRate * 100) / 100 : state.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(nextBudget) && nextBudget >= 0 ? Math.round(nextBudget) : state.settings.totalBudgetJpy,
       travelerCount: nextCount,
+      companionNames: nextCompanions,
     },
+  };
+}
+
+export function dismissQuickGuide(state, dismissed = true) {
+  return {
+    ...state,
+    quickGuideDismissed: Boolean(dismissed),
   };
 }
 
@@ -1305,6 +2367,73 @@ export function computeChecklistProgress(tripData, state) {
   };
 }
 
+export function formatDiningPhrase(phrase, travelerCount = 3) {
+  if (!phrase || typeof phrase !== 'object') return null;
+  const count = clampTravelerCount(travelerCount, 3);
+  if (!phrase.isPartyCount) {
+    return { ...phrase };
+  }
+  const pronMap = {
+    1: '히토리데스 (이치메이데스)',
+    2: '후타리데스 (니메이데스)',
+    3: '산닌데스 (산메이데스)',
+    4: '요닌데스 (욘메이데스)',
+    5: '고닌데스 (고메이데스)',
+    6: '로쿠닌데스 (로쿠메이데스)',
+  };
+  return {
+    ...phrase,
+    ko: `${count}명입니다`,
+    jp: `${count}名です`,
+    pron: pronMap[count] || `${count}메이데스`,
+  };
+}
+
+export function computeClinicChecklistProgress(tripData, state) {
+  const items = Array.isArray(tripData?.clinicChecklist) ? tripData.clinicChecklist : [];
+  const checkedSet = new Set(Array.isArray(state?.checkedItems) ? state.checkedItems : []);
+
+  const stageOrder = [];
+  const stageMap = new Map();
+  let total = 0;
+  let completed = 0;
+
+  for (const item of items) {
+    if (!item || typeof item.id !== 'string' || !item.id) continue;
+    const stageName = typeof item.stage === 'string' && item.stage.trim() ? item.stage.trim() : '클리닉 준비';
+    if (!stageMap.has(stageName)) {
+      const entry = { stage: stageName, items: [], total: 0, completed: 0, remaining: 0, percent: 0 };
+      stageMap.set(stageName, entry);
+      stageOrder.push(entry);
+    }
+    const stageEntry = stageMap.get(stageName);
+    stageEntry.items.push(item);
+    stageEntry.total += 1;
+    total += 1;
+    if (checkedSet.has(item.id)) {
+      stageEntry.completed += 1;
+      completed += 1;
+    }
+  }
+
+  const stages = stageOrder.map((entry) => ({
+    ...entry,
+    remaining: Math.max(0, entry.total - entry.completed),
+    percent: entry.total > 0 ? Math.round((entry.completed / entry.total) * 100) : 0,
+  }));
+
+  const remaining = Math.max(0, total - completed);
+  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  return {
+    total,
+    completed,
+    remaining,
+    percent,
+    stages,
+  };
+}
+
 export function computeSummary(tripData, state) {
   const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
   const totalBudgetJpy = Number(state?.settings?.totalBudgetJpy) >= 0 ? Number(state.settings.totalBudgetJpy) : 0;
@@ -1317,6 +2446,8 @@ export function computeSummary(tripData, state) {
   let remainingEstimatedJpy = 0;
   let spotSpentJpy = 0;
   let extraSpentJpy = 0;
+  let personalSpentJpy = 0;
+  let personalExpenseCount = 0;
 
   const categoryTotals = Object.fromEntries(
     CATEGORY_META.map((meta) => [
@@ -1341,6 +2472,11 @@ export function computeSummary(tripData, state) {
       extraByDay[item.dayId] = (extraByDay[item.dayId] || 0) + amt;
       const catKey = mapExpenseCategoryToKey(item.category);
       categoryTotals[catKey].actualJpy += amt;
+      if (Boolean(item?.isPersonal)) {
+        personalSpentJpy += amt;
+        personalExpenseCount += 1;
+        continue;
+      }
       const payerName = typeof item.payer === 'string' ? item.payer.trim() : '';
       if (payerName) {
         namedTotalJpy += amt;
@@ -1353,7 +2489,7 @@ export function computeSummary(tripData, state) {
   }
 
   const rawDays = (tripData?.days || []).map((day) => {
-    const spots = day.spots || [];
+    const spots = getOrderedDaySpots(day, state);
     let dayCompleted = 0;
     let daySkipped = 0;
     let dayRemainingSpotsCount = 0;
@@ -1457,10 +2593,22 @@ export function computeSummary(tripData, state) {
     };
   });
 
-  const perPersonSpentJpy = Math.round(totalSpentJpy / travelerCount);
+  const sharedSpentJpy = Math.max(0, totalSpentJpy - personalSpentJpy);
+  const sharedSpentKrw = Math.round(sharedSpentJpy * rate);
+  const personalSpentKrw = Math.round(personalSpentJpy * rate);
+  const perPersonSpentJpy = Math.round(sharedSpentJpy / travelerCount);
   const perPersonBudgetJpy = Math.round(totalBudgetJpy / travelerCount);
   const perPersonEstimatedJpy = Math.round(estimatedTotalJpy / travelerCount);
   const perPersonRemainingJpy = Math.round(remainingBudgetJpy / travelerCount);
+
+  const companionNames = sanitizeCompanionNames(state?.settings?.companionNames);
+  if (namedTotalJpy > 0 && companionNames.length > 0) {
+    for (const name of companionNames) {
+      if (!payerMap.has(name)) {
+        payerMap.set(name, { payer: name, totalJpy: 0, count: 0 });
+      }
+    }
+  }
 
   const avgShareJpy = Math.round(namedTotalJpy / travelerCount);
   const byPayer = Array.from(payerMap.values())
@@ -1483,6 +2631,10 @@ export function computeSummary(tripData, state) {
     totalNamedKrw: Math.round(namedTotalJpy * rate),
     avgShareJpy,
     avgShareKrw: Math.round(avgShareJpy * rate),
+    personalSpentJpy,
+    personalSpentKrw,
+    personalExpenseCount,
+    companionNames,
     payerNames: byPayer.map((p) => p.payer),
   };
 
@@ -1499,6 +2651,11 @@ export function computeSummary(tripData, state) {
     remainingEstimatedKrw: Math.round(remainingEstimatedJpy * rate),
     spotSpentJpy,
     extraSpentJpy,
+    sharedSpentJpy,
+    sharedSpentKrw,
+    personalSpentJpy,
+    personalSpentKrw,
+    personalExpenseCount,
     totalSpentJpy,
     totalSpentKrw,
     totalBudgetJpy,
@@ -1532,6 +2689,185 @@ export function computeSummary(tripData, state) {
     byPayer,
     payerSummary,
     byCategory,
+    days,
+  };
+}
+
+export function computeSettlementTransfers(byPayer, exchangeRate = 9.2) {
+  const list = Array.isArray(byPayer) ? byPayer : [];
+  const fx = Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+
+  const creditors = [];
+  const debtors = [];
+  for (const row of list) {
+    if (!row || typeof row.payer !== 'string' || !row.payer.trim()) continue;
+    const diff = Math.round(Number(row.diffJpy || 0));
+    if (diff > 0) {
+      creditors.push({ payer: row.payer.trim(), amount: diff });
+    } else if (diff < 0) {
+      debtors.push({ payer: row.payer.trim(), amount: Math.abs(diff) });
+    }
+  }
+
+  creditors.sort((a, b) => (b.amount !== a.amount ? b.amount - a.amount : a.payer.localeCompare(b.payer, 'ko-KR')));
+  debtors.sort((a, b) => (b.amount !== a.amount ? b.amount - a.amount : a.payer.localeCompare(b.payer, 'ko-KR')));
+
+  const transfers = [];
+  let i = 0;
+  let j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const d = debtors[i];
+    const c = creditors[j];
+    const send = Math.min(d.amount, c.amount);
+    if (send > 0) {
+      transfers.push({
+        from: d.payer,
+        to: c.payer,
+        amountJpy: send,
+        amountKrw: Math.round(send * fx),
+      });
+      d.amount -= send;
+      c.amount -= send;
+    }
+    if (d.amount <= 0) i += 1;
+    if (c.amount <= 0) j += 1;
+  }
+  return transfers;
+}
+
+export function formatKakaoSettlementNotice(tripData, state) {
+  const summary = computeSummary(tripData, state);
+  const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
+  const ratePer100 = Math.round(rate * 100);
+  const transfers = computeSettlementTransfers(summary.byPayer, rate);
+
+  const lines = [
+    `[오사카 2박 3일 더치페이 정산] (${summary.travelerCount}인 기준 · 100엔 ≈ ${ratePer100}원)`,
+    `💰 총 실제 지출: ¥${summary.totalSpentJpy.toLocaleString('ko-KR')} (${summary.totalSpentKrw.toLocaleString('ko-KR')}원)`,
+    `🤝 공용 N빵 합계: ¥${summary.sharedSpentJpy.toLocaleString('ko-KR')} · 1인당 ¥${summary.perPerson.spentJpy.toLocaleString('ko-KR')} (${summary.perPerson.spentKrw.toLocaleString('ko-KR')}원)`,
+  ];
+
+  if (summary.personalExpenseCount > 0) {
+    lines.push(
+      `📌 1인 개인 지출(정산 제외): ${summary.personalExpenseCount}건 ¥${summary.personalSpentJpy.toLocaleString('ko-KR')} (${summary.personalSpentKrw.toLocaleString('ko-KR')}원)`,
+    );
+  }
+
+  if (summary.byPayer.length > 0) {
+    lines.push('', `👤 결제자별 공용 지출 (1인 평균 ¥${summary.payerSummary.avgShareJpy.toLocaleString('ko-KR')})`);
+    for (const p of summary.byPayer) {
+      const diffText =
+        p.diffJpy > 0
+          ? `+¥${p.diffJpy.toLocaleString('ko-KR')} 받기`
+          : p.diffJpy < 0
+            ? `-¥${Math.abs(p.diffJpy).toLocaleString('ko-KR')} 보내기`
+            : '정산 일치';
+      lines.push(`- ${p.payer}: ¥${p.totalJpy.toLocaleString('ko-KR')} (${diffText})`);
+    }
+  }
+
+  lines.push('', '💸 최소 송금 안내');
+  if (transfers.length > 0) {
+    for (const t of transfers) {
+      lines.push(
+        `- ${t.from} → ${t.to}: ¥${t.amountJpy.toLocaleString('ko-KR')} (약 ${t.amountKrw.toLocaleString('ko-KR')}원)`,
+      );
+    }
+  } else {
+    lines.push('- 추가 송금 없음 (결제자 내역 입력 시 자동 계산됩니다)');
+  }
+
+  return lines.join('\n');
+}
+
+export function computeTripBalanceReport(tripData, state) {
+  const daysList = Array.isArray(tripData?.days) ? tripData.days : [];
+  let totalConflicts = 0;
+  let totalEstimatedJpy = 0;
+
+  const rawDays = daysList.map((day) => {
+    const dayEval = evaluateDaySchedule(day, state, tripData);
+    const activeSpots = (dayEval.spots || []).filter((s) => !s.skipped);
+    const warningsCount = Array.isArray(dayEval.warnings) ? dayEval.warnings.length : 0;
+    totalConflicts += warningsCount;
+
+    let totalDurationMin = 0;
+    let totalTransitMin = 0;
+    let estimatedJpy = 0;
+    const fixedBuffers = [];
+    let prevActive = null;
+
+    for (const s of activeSpots) {
+      const dur = Number(s.durationMin || 0);
+      const transitMin = s.transitCostIncludedInSpot
+        ? prevActive
+          ? estimateZoneTransit(prevActive.zone, s.zone).minutes
+          : 0
+        : Number(s.activeTransit?.durationMin || 0);
+      totalDurationMin += dur;
+      totalTransitMin += transitMin;
+      estimatedJpy += Number(s.estimatedJpy || 0) + Number(s.transitCostJpy || 0);
+
+      if ((s.isFixedTime || s.deadlineTime) && Number.isFinite(s.effectiveMin)) {
+        let bufferMin = null;
+        if (prevActive && Number.isFinite(prevActive.effectiveMin)) {
+          const projectedArrival = prevActive.effectiveMin + prevActive.durationMin + transitMin;
+          const targetMin = s.deadlineTime
+            ? (parseTimeToMinutes(s.deadlineTime) ?? s.effectiveMin)
+            : s.effectiveMin;
+          bufferMin = Math.round(Math.max(s.effectiveMin, targetMin) - projectedArrival);
+        } else if (s.deadlineTime) {
+          const dlMin = parseTimeToMinutes(s.deadlineTime);
+          if (dlMin !== null) {
+            bufferMin = Math.round(dlMin - s.effectiveMin);
+          }
+        }
+        if (bufferMin !== null) {
+          fixedBuffers.push({
+            spotId: s.id,
+            name: s.name,
+            targetTime: s.effectiveTime,
+            bufferMin,
+          });
+        }
+      }
+
+      if (Number.isFinite(s.effectiveMin)) {
+        prevActive = { effectiveMin: s.effectiveMin, durationMin: dur, zone: s.zone || '' };
+      }
+    }
+
+    totalEstimatedJpy += estimatedJpy;
+    const totalActiveMin = totalDurationMin + totalTransitMin;
+    const minBufferMin = fixedBuffers.length > 0 ? Math.min(...fixedBuffers.map((b) => b.bufferMin)) : null;
+    const paceLabel = totalActiveMin <= 240 ? '여유' : totalActiveMin <= 420 ? '균형' : '빡빡';
+
+    return {
+      dayId: day.id,
+      shortLabel: day.shortLabel || day.id,
+      dateLabel: day.dateLabel || '',
+      spotCount: activeSpots.length,
+      totalDurationMin,
+      totalTransitMin,
+      totalActiveMin,
+      paceLabel,
+      warningsCount,
+      fixedBuffers,
+      minBufferMin,
+      estimatedJpy,
+    };
+  });
+
+  const days = rawDays.map((d) => ({
+    ...d,
+    sharePercent: totalEstimatedJpy > 0 ? Math.round((d.estimatedJpy / totalEstimatedJpy) * 100) : 0,
+  }));
+
+  return {
+    totalConflicts,
+    isConflictFree: totalConflicts === 0,
+    totalEstimatedJpy,
+    avgDailyEstimatedJpy: days.length > 0 ? Math.round(totalEstimatedJpy / days.length) : 0,
     days,
   };
 }
@@ -1583,6 +2919,7 @@ function normalizeState(raw, tripData) {
           category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : '기타',
           payer: typeof item.payer === 'string' ? item.payer.trim() : '',
           amountJpy: Math.round(Number(item.amountJpy)),
+          isPersonal: Boolean(item.isPersonal),
         }))
     : [];
 
@@ -1640,13 +2977,58 @@ function normalizeState(raw, tripData) {
   const rawClinicAddress = typeof raw.clinicBooking?.address === 'string' ? raw.clinicBooking.address.trim() : '';
   const hasCustomClinic = Boolean(rawClinicName);
 
+  const daySpotOrders = {};
+  if (raw.daySpotOrders && typeof raw.daySpotOrders === 'object' && !Array.isArray(raw.daySpotOrders)) {
+    for (const [k, v] of Object.entries(raw.daySpotOrders)) {
+      if (!validDayIds.has(k) || !Array.isArray(v)) continue;
+      const cleanIds = [];
+      const seen = new Set();
+      for (const item of v) {
+        if (typeof item !== 'string') continue;
+        const clean = item.trim();
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        cleanIds.push(clean);
+      }
+      if (cleanIds.length > 0) {
+        daySpotOrders[k] = cleanIds;
+      }
+    }
+  }
+
+  const customAddedSpots = { day1: [], day2: [], day3: [] };
+  for (const day of tripData?.days || []) {
+    if (day?.id) customAddedSpots[day.id] = [];
+  }
+  if (raw.customAddedSpots && typeof raw.customAddedSpots === 'object' && !Array.isArray(raw.customAddedSpots)) {
+    for (const [k, v] of Object.entries(raw.customAddedSpots)) {
+      if (typeof k !== 'string' || !validDayIds.has(k) || !Array.isArray(v)) continue;
+      const seenIds = new Set();
+      const cleaned = [];
+      for (let i = 0; i < v.length; i += 1) {
+        const normalizedSpot = normalizeCustomSpot(v[i], k, i);
+        if (!normalizedSpot || seenIds.has(normalizedSpot.id)) continue;
+        seenIds.add(normalizedSpot.id);
+        cleaned.push(normalizedSpot);
+      }
+      customAddedSpots[k] = cleaned;
+    }
+  }
+
+  const manualNowSpotId =
+    typeof raw.manualNowSpotId === 'string' && raw.manualNowSpotId.trim() ? raw.manualNowSpotId.trim() : null;
+
   return {
     version: 1,
     coursePreset,
     onboardingDone,
+    quickGuideDismissed: Boolean(raw.quickGuideDismissed),
     activeDayId: typeof raw.activeDayId === 'string' && validDayIds.has(raw.activeDayId) ? raw.activeDayId : base.activeDayId,
     activeTab: typeof raw.activeTab === 'string' && VALID_TABS.has(raw.activeTab) ? raw.activeTab : base.activeTab,
+    manualNowSpotId,
+    daySpotOrders,
     dayTimeOffsets,
+    customAddedSpots,
     completedSpotIds: toStringArray(raw.completedSpotIds),
     skippedSpotIds: toStringArray(raw.skippedSpotIds),
     planBSelections,
@@ -1660,6 +3042,7 @@ function normalizeState(raw, tripData) {
       exchangeRate: Number.isFinite(settingsRate) && settingsRate > 0 ? Math.round(settingsRate * 100) / 100 : base.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(settingsBudget) && settingsBudget >= 0 ? Math.round(settingsBudget) : base.settings.totalBudgetJpy,
       travelerCount: settingsTravelers,
+      companionNames: sanitizeCompanionNames(raw.settings?.companionNames),
     },
     accommodation: {
       name: hasCustomAcc ? rawAccName : base.accommodation.name,
@@ -1745,32 +3128,440 @@ export function resetTripState(tripData) {
   return createInitialState(tripData);
 }
 
-export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
+export function resetVisitsOnly(state) {
   return {
+    ...state,
+    completedSpotIds: [],
+    skippedSpotIds: [],
+    manualNowSpotId: null,
+  };
+}
+
+export function resetExpensesOnly(state) {
+  return {
+    ...state,
+    spotExpenses: {},
+    extraExpenses: [],
+  };
+}
+
+export function getResetImpactSummary(state, scope = 'all') {
+  const completedCount = Array.isArray(state?.completedSpotIds) ? state.completedSpotIds.length : 0;
+  const skippedCount = Array.isArray(state?.skippedSpotIds) ? state.skippedSpotIds.length : 0;
+  const hasManualNow = Boolean(state?.manualNowSpotId);
+  const spotExpenseEntries = Object.values(state?.spotExpenses || {}).filter((v) => Number(v) > 0);
+  const extraExpenses = Array.isArray(state?.extraExpenses) ? state.extraExpenses : [];
+  const spotExpenseCount = spotExpenseEntries.length;
+  const extraExpenseCount = extraExpenses.length;
+  const totalExpenseCount = spotExpenseCount + extraExpenseCount;
+  const spotSpentJpy = spotExpenseEntries.reduce((sum, v) => sum + Math.round(Number(v || 0)), 0);
+  const extraSpentJpy = extraExpenses.reduce((sum, item) => sum + Math.round(Number(item?.amountJpy || 0)), 0);
+  const totalSpentJpy = spotSpentJpy + extraSpentJpy;
+
+  const planBCount = Object.keys(state?.planBSelections || {}).length;
+  const customSpotCount = Object.keys(state?.customSpotOverrides || {}).length;
+  const customAddedCount = Object.values(state?.customAddedSpots || {}).reduce(
+    (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+    0,
+  );
+  const transitCount = Object.keys(state?.transitSelections || {}).length;
+  const orderCount = Object.keys(state?.daySpotOrders || {}).length;
+  const noteCount = Object.keys(state?.spotNotes || {}).length;
+  const checkedCount = Array.isArray(state?.checkedItems) ? state.checkedItems.length : 0;
+
+  let title = '전체 기록 초기화 확인';
+  const deleteItems = [];
+  const preserveItems = [];
+
+  if (scope === 'visits') {
+    title = '방문 기록만 초기화할까요?';
+    deleteItems.push(`완료 체크 ${completedCount}건 · 건너뜀 ${skippedCount}건${hasManualNow ? ' · 수동 Now 지정' : ''}`);
+    preserveItems.push(`실제 지출 기록 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) 보존`);
+    preserveItems.push('일정 교체·직접 수정·직접 추가 스팟·순서·메모·숙소·병원·체크리스트 보존');
+  } else if (scope === 'expenses') {
+    title = '지출 내역만 초기화할까요?';
+    deleteItems.push(`스팟 지출 ${spotExpenseCount}건 + 추가 지출 ${extraExpenseCount}건 (합계 ¥${totalSpentJpy.toLocaleString('ko-KR')})`);
+    preserveItems.push(`방문 완료(${completedCount}건)·건너뜀(${skippedCount}건)·일정 구성${customAddedCount > 0 ? `(직접 추가 ${customAddedCount}건)` : ''} 보존`);
+    preserveItems.push('일정 메모·숙소·병원·예약정보·체크리스트 보존');
+  } else {
+    deleteItems.push(`방문 기록(완료 ${completedCount} · 건너뜀 ${skippedCount}) 및 수동 일정 변경`);
+    deleteItems.push(`지출 내역 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) · 메모 ${noteCount}건 · 체크리스트 ${checkedCount}건`);
+    deleteItems.push(`일정 교체 ${planBCount}건 · 직접 수정 ${customSpotCount}건 · 직접 추가 ${customAddedCount}건 · 교통 ${transitCount}건 · 순서 ${orderCount}건`);
+    preserveItems.push('기본 헨나 호텔 숙소·12/9 13:00 슬림클리닉 기본 정보로 초기화됩니다.');
+  }
+
+  return {
+    scope: scope === 'visits' || scope === 'expenses' ? scope : 'all',
+    title,
+    deleteItems,
+    preserveItems,
+    counts: {
+      completedCount,
+      skippedCount,
+      hasManualNow,
+      spotExpenseCount,
+      extraExpenseCount,
+      totalExpenseCount,
+      totalSpentJpy,
+      planBCount,
+      customSpotCount,
+      customAddedCount,
+      transitCount,
+      orderCount,
+      noteCount,
+      checkedCount,
+    },
+  };
+}
+
+export function getEmergencySosContacts(tripData, state) {
+  const baseContacts = Array.isArray(tripData?.emergencySosContacts) ? tripData.emergencySosContacts : [];
+  const acc = state?.accommodation || tripData?.defaultAccommodation || {};
+  const clinic = state?.clinicBooking || tripData?.defaultClinicBooking || {};
+
+  return baseContacts.map((entry) => {
+    let name = entry.name || '';
+    let phone = entry.phone || '';
+    let phoneNote = entry.phoneNote || '';
+    let jpAddress = entry.jpAddress || '';
+    let koAddress = entry.koAddress || '';
+    const note = entry.note || '';
+
+    if (entry.id === 'sos-hotel') {
+      name = (typeof acc.name === 'string' && acc.name.trim()) || entry.name;
+      koAddress = (typeof acc.address === 'string' && acc.address.trim()) || entry.koAddress;
+      const isHennNa = /헨나|henn\s*na|2-10-16|西心斎橋2-10-16/i.test(`${name} ${koAddress}`);
+      if (isHennNa) {
+        phone = entry.phone || '+81-50-5576-8350';
+        jpAddress = entry.jpAddress || '';
+      } else {
+        phone = '';
+        phoneNote = '변경된 숙소의 예약 확인서에서 전화번호를 확인하세요';
+        jpAddress = (typeof acc.address === 'string' && acc.address.trim()) || '';
+      }
+    } else if (entry.id === 'sos-clinic') {
+      name = (typeof clinic.name === 'string' && clinic.name.trim()) || entry.name;
+      koAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || entry.koAddress;
+      phone = '';
+      const combinedClinicText = `${name} ${koAddress} ${clinic.area || ''}`;
+      const isUmeda = /우메다|umeda|梅田|sonezaki|曾根崎/i.test(combinedClinicText);
+      const isShinsaibashi = /신사이바시|shinsaibashi|心斎橋|minamisenba|南船場|케이즈/i.test(combinedClinicText);
+      if (isUmeda) {
+        jpAddress =
+          entry.umedaJpAddress ||
+          '〒530-0057 大阪府大阪市北区曾根崎2-12-4 コフレ梅田B2F (AND美容外科 梅田院)';
+      } else if (isShinsaibashi) {
+        jpAddress = entry.jpAddress || '';
+      } else {
+        jpAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || entry.jpAddress || '';
+      }
+    }
+
+    const telHref = phone ? `tel:${phone}` : '';
+    const copyText = [name, jpAddress || koAddress, phone ? `TEL: ${phone}` : ''].filter(Boolean).join('\n');
+
+    return {
+      id: entry.id,
+      category: entry.category || '',
+      icon: entry.icon || '📌',
+      name,
+      phone,
+      telHref,
+      phoneNote,
+      jpAddress,
+      koAddress,
+      copyText,
+      note,
+    };
+  });
+}
+
+export function computeTransitPassComparison(tripData, state) {
+  const travelerCount = clampTravelerCount(
+    state?.settings?.travelerCount,
+    Number(tripData?.meta?.travelerCount || 3),
+  );
+  const rawRate = Number(state?.settings?.exchangeRate);
+  const defaultRate = Number(tripData?.meta?.defaultExchangeRate || 9.2);
+  const exchangeRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : defaultRate;
+  const toKrwAmount = (jpy) => Math.round(Number(jpy || 0) * exchangeRate);
+
+  const cfg = tripData?.transitPassConfig || {};
+  const rapitOneWayJpy = Number(cfg.rapitOneWayJpy || 1490);
+  const expressOneWayJpy = Number(cfg.expressOneWayJpy || 970);
+  const metroWeekdayPassJpy = Number(cfg.metroWeekdayPassJpy || 820);
+  const metroWeekendPassJpy = Number(cfg.metroWeekendPassJpy || 620);
+  const airportSpotSet = new Set(
+    Array.isArray(cfg.airportSpotIds) ? cfg.airportSpotIds : ['d1-airport', 'd3-airport-move'],
+  );
+
+  let airportLegCount = 0;
+  let currentAirportTotalJpy = 0;
+  const airportLegs = [];
+  const cityDays = [];
+
+  for (const day of Array.isArray(tripData?.days) ? tripData.days : []) {
+    const dayEval = evaluateDaySchedule(day, state, tripData);
+    let isWeekend = false;
+    if (typeof day.isoDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day.isoDate)) {
+      const dow = new Date(`${day.isoDate}T12:00:00Z`).getUTCDay();
+      isWeekend = dow === 0 || dow === 6;
+    } else {
+      isWeekend = /(토|일)/.test(day.dateLabel || '');
+    }
+    const passPricePerPersonJpy = isWeekend ? metroWeekendPassJpy : metroWeekdayPassJpy;
+
+    let daySubwayPerPersonJpy = 0;
+    let daySubwayTotalJpy = 0;
+    let daySubwayRides = 0;
+    let dayOtherTransitTotalJpy = 0;
+
+    for (const spot of Array.isArray(dayEval?.spots) ? dayEval.spots : []) {
+      if (spot.skipped) continue;
+      if (airportSpotSet.has(spot.id)) {
+        airportLegCount += 1;
+        const costJpy = spot.activeTransit ? Number(spot.activeTransit.costJpy || 0) : Number(spot.estimatedJpy || 0);
+        const perPersonJpy = spot.activeTransit?.perPersonJpy
+          ? Number(spot.activeTransit.perPersonJpy)
+          : Math.round(costJpy / travelerCount);
+        currentAirportTotalJpy += costJpy;
+        airportLegs.push({
+          spotId: spot.id,
+          dayId: day.id,
+          label: spot.activeTransit?.label || spot.name,
+          mode: spot.activeTransit?.mode || 'train',
+          costJpy,
+          perPersonJpy,
+        });
+        continue;
+      }
+
+      if (spot.activeTransit?.mode === 'subway') {
+        const perPerson =
+          Number(spot.activeTransit.perPersonJpy || 0) ||
+          Math.round(Number(spot.activeTransit.costJpy || 0) / travelerCount);
+        const total = Number(spot.activeTransit.costJpy || perPerson * travelerCount);
+        daySubwayPerPersonJpy += perPerson;
+        daySubwayTotalJpy += total;
+        daySubwayRides += 1;
+      } else if (spot.activeTransit && Number(spot.activeTransit.costJpy || 0) > 0) {
+        dayOtherTransitTotalJpy += Number(spot.activeTransit.costJpy || 0);
+      }
+    }
+
+    const passTotalJpy = passPricePerPersonJpy * travelerCount;
+    const recommendPass = daySubwayPerPersonJpy > passPricePerPersonJpy;
+    const optimalPerPersonJpy = recommendPass ? passPricePerPersonJpy : daySubwayPerPersonJpy;
+    const optimalTotalJpy = optimalPerPersonJpy * travelerCount;
+    const savingsPerPersonJpy = Math.max(0, daySubwayPerPersonJpy - passPricePerPersonJpy);
+    const savingsTotalJpy = savingsPerPersonJpy * travelerCount;
+
+    cityDays.push({
+      dayId: day.id,
+      shortLabel: day.shortLabel || day.id,
+      dateLabel: day.dateLabel || '',
+      isWeekend,
+      subwayRideCount: daySubwayRides,
+      icocaPerPersonJpy: daySubwayPerPersonJpy,
+      icocaTotalJpy: daySubwayTotalJpy,
+      passPricePerPersonJpy,
+      passTotalJpy,
+      recommendPass,
+      optimalPerPersonJpy,
+      optimalTotalJpy,
+      savingsPerPersonJpy,
+      savingsTotalJpy,
+      otherTransitTotalJpy: dayOtherTransitTotalJpy,
+    });
+  }
+
+  const rapitPerPersonJpy = airportLegCount * rapitOneWayJpy;
+  const rapitTotalJpy = rapitPerPersonJpy * travelerCount;
+  const rapitTotalKrw = toKrwAmount(rapitTotalJpy);
+  const expressPerPersonJpy = airportLegCount * expressOneWayJpy;
+  const expressTotalJpy = expressPerPersonJpy * travelerCount;
+  const expressTotalKrw = toKrwAmount(expressTotalJpy);
+  const currentSelectedTotalJpy = currentAirportTotalJpy;
+  const currentSelectedPerPersonJpy = Math.round(currentAirportTotalJpy / travelerCount);
+  const currentSelectedTotalKrw = toKrwAmount(currentAirportTotalJpy);
+  const expressSavingsPerPersonJpy = Math.max(0, rapitPerPersonJpy - expressPerPersonJpy);
+  const expressSavingsTotalJpy = Math.max(0, rapitTotalJpy - expressTotalJpy);
+  const expressSavingsTotalKrw = toKrwAmount(expressSavingsTotalJpy);
+
+  const icocaPerPersonJpy = cityDays.reduce((sum, d) => sum + d.icocaPerPersonJpy, 0);
+  const icocaTotalJpy = cityDays.reduce((sum, d) => sum + d.icocaTotalJpy, 0);
+  const icocaTotalKrw = toKrwAmount(icocaTotalJpy);
+  const optimalPerPersonJpy = cityDays.reduce((sum, d) => sum + d.optimalPerPersonJpy, 0);
+  const optimalTotalJpy = cityDays.reduce((sum, d) => sum + d.optimalTotalJpy, 0);
+  const optimalTotalKrw = toKrwAmount(optimalTotalJpy);
+  const allDaysPassPerPersonJpy = cityDays.reduce((sum, d) => sum + d.passPricePerPersonJpy, 0);
+  const allDaysPassTotalJpy = allDaysPassPerPersonJpy * travelerCount;
+  const allDaysPassTotalKrw = toKrwAmount(allDaysPassTotalJpy);
+  const passRecommendedDays = cityDays.filter((d) => d.recommendPass);
+  const citySavingsPerPersonJpy = Math.max(0, icocaPerPersonJpy - optimalPerPersonJpy);
+  const citySavingsTotalJpy = Math.max(0, icocaTotalJpy - optimalTotalJpy);
+  const citySavingsTotalKrw = toKrwAmount(citySavingsTotalJpy);
+  const recommendationType = passRecommendedDays.length > 0 ? 'hybrid-pass' : 'icoca';
+  const recommendationLabel =
+    passRecommendedDays.length > 0
+      ? `${passRecommendedDays.map((d) => d.shortLabel).join('·')}만 메트로 1일권 + 나머지 ICOCA 추천`
+      : '전 일차 ICOCA 개별 결제 추천';
+
+  const rapitPlusIcocaPerPersonJpy = rapitPerPersonJpy + icocaPerPersonJpy;
+  const rapitPlusIcocaTotalJpy = rapitTotalJpy + icocaTotalJpy;
+  const rapitPlusIcocaTotalKrw = toKrwAmount(rapitPlusIcocaTotalJpy);
+  const bestValuePerPersonJpy = expressPerPersonJpy + optimalPerPersonJpy;
+  const bestValueTotalJpy = expressTotalJpy + optimalTotalJpy;
+  const bestValueTotalKrw = toKrwAmount(bestValueTotalJpy);
+  const currentPlusOptimalTotalJpy = currentSelectedTotalJpy + optimalTotalJpy;
+  const currentPlusOptimalTotalKrw = toKrwAmount(currentPlusOptimalTotalJpy);
+  const maxSavingsPerPersonJpy = Math.max(0, rapitPlusIcocaPerPersonJpy - bestValuePerPersonJpy);
+  const maxSavingsTotalJpy = Math.max(0, rapitPlusIcocaTotalJpy - bestValueTotalJpy);
+  const maxSavingsTotalKrw = toKrwAmount(maxSavingsTotalJpy);
+
+  return {
+    travelerCount,
+    exchangeRate,
+    airport: {
+      legCount: airportLegCount,
+      legs: airportLegs,
+      rapitPerPersonJpy,
+      rapitTotalJpy,
+      rapitTotalKrw,
+      expressPerPersonJpy,
+      expressTotalJpy,
+      expressTotalKrw,
+      currentSelectedPerPersonJpy,
+      currentSelectedTotalJpy,
+      currentSelectedTotalKrw,
+      expressSavingsPerPersonJpy,
+      expressSavingsTotalJpy,
+      expressSavingsTotalKrw,
+    },
+    city: {
+      days: cityDays,
+      icocaPerPersonJpy,
+      icocaTotalJpy,
+      icocaTotalKrw,
+      optimalPerPersonJpy,
+      optimalTotalJpy,
+      optimalTotalKrw,
+      allDaysPassPerPersonJpy,
+      allDaysPassTotalJpy,
+      allDaysPassTotalKrw,
+      passRecommendedDays,
+      savingsPerPersonJpy: citySavingsPerPersonJpy,
+      savingsTotalJpy: citySavingsTotalJpy,
+      savingsTotalKrw: citySavingsTotalKrw,
+      recommendationType,
+      recommendationLabel,
+    },
+    combined: {
+      rapitPlusIcocaPerPersonJpy,
+      rapitPlusIcocaTotalJpy,
+      rapitPlusIcocaTotalKrw,
+      bestValuePerPersonJpy,
+      bestValueTotalJpy,
+      bestValueTotalKrw,
+      currentPlusOptimalTotalJpy,
+      currentPlusOptimalTotalKrw,
+      maxSavingsPerPersonJpy,
+      maxSavingsTotalJpy,
+      maxSavingsTotalKrw,
+    },
+  };
+}
+
+export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
+  function loadWithStatus(tripData) {
+    if (!storageLike || typeof storageLike.getItem !== 'function') {
+      return {
+        state: createInitialState(tripData),
+        status: 'unavailable',
+        error: null,
+        message: '브라우저 저장소에 접근할 수 없어 임시 모드로 실행합니다.',
+      };
+    }
+    let raw = null;
+    try {
+      raw = storageLike.getItem(storageKey);
+    } catch (error) {
+      return {
+        state: createInitialState(tripData),
+        status: 'unavailable',
+        error,
+        message: '브라우저 저장소 접근이 차단되어 임시 모드로 실행합니다.',
+      };
+    }
+    if (!raw) {
+      return {
+        state: createInitialState(tripData),
+        status: 'empty',
+        error: null,
+        message: '',
+      };
+    }
+    try {
+      return {
+        state: importStateJson(raw, tripData),
+        status: 'ok',
+        error: null,
+        message: '',
+      };
+    } catch (error) {
+      return {
+        state: createInitialState(tripData),
+        status: 'corrupted',
+        error,
+        message: '저장된 여행 데이터가 손상되어 기본 일정으로 안전 복구했습니다.',
+      };
+    }
+  }
+
+  function saveWithStatus(state) {
+    if (!storageLike || typeof storageLike.setItem !== 'function') {
+      return {
+        ok: false,
+        reason: 'unavailable',
+        error: null,
+        message: '브라우저 저장소를 사용할 수 없어 변경 사항이 기기에 저장되지 않았습니다.',
+      };
+    }
+    try {
+      storageLike.setItem(storageKey, exportStateJson(state));
+      return {
+        ok: true,
+        reason: 'ok',
+        error: null,
+        message: '',
+      };
+    } catch (error) {
+      const msg = String(error?.message || '');
+      const isQuota =
+        error?.name === 'QuotaExceededError' ||
+        error?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        error?.code === 22 ||
+        error?.code === 1014 ||
+        /quota/i.test(msg);
+      return {
+        ok: false,
+        reason: isQuota ? 'quota' : 'blocked',
+        error,
+        message: isQuota
+          ? '기기 저장 공간이 부족해 저장에 실패했습니다. JSON 백업을 복사해 보관해 주세요.'
+          : '시크릿 모드 또는 저장소 차단으로 기기 저장에 실패했습니다. JSON 백업을 복사해 보관해 주세요.',
+      };
+    }
+  }
+
+  return {
+    loadWithStatus,
+    saveWithStatus,
     load(tripData) {
-      if (!storageLike || typeof storageLike.getItem !== 'function') {
-        return createInitialState(tripData);
-      }
-      try {
-        const raw = storageLike.getItem(storageKey);
-        if (!raw) {
-          return createInitialState(tripData);
-        }
-        return importStateJson(raw, tripData);
-      } catch {
-        return createInitialState(tripData);
-      }
+      return loadWithStatus(tripData).state;
     },
     save(state) {
-      if (!storageLike || typeof storageLike.setItem !== 'function') {
-        return false;
-      }
-      try {
-        storageLike.setItem(storageKey, exportStateJson(state));
-        return true;
-      } catch {
-        return false;
-      }
+      return saveWithStatus(state).ok;
     },
     clear() {
       if (!storageLike || typeof storageLike.removeItem !== 'function') {

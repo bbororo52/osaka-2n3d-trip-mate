@@ -2,8 +2,31 @@
 <html lang="ko">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>오사카 2박 3일 · 남자 3명 먹방·클리닉 동선 (12.8~12.10)</title>
+    <meta
+      name="description"
+      content="성인 남자 3명 오사카 2박 3일(12.8~12.10) 첫 방문 관광+먹방 단일 코스 · 12/9 13:00 슬림클리닉 · 헨나 호텔 난바 · 예산·면세·실시간 동선 가이드"
+    />
+    <meta name="theme-color" content="#d94e28" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="ko_KR" />
+    <meta property="og:site_name" content="오사카 2박 3일 동행 가이드" />
+    <meta property="og:title" content="오사카 2박 3일 · 남자 3명 먹방·클리닉 동선 (12.8~12.10)" />
+    <meta
+      property="og:description"
+      content="도톤보리 크루즈·오사카성·우메다 공중정원·12/9 슬림클리닉·구로몬시장 · 이동수단·예산 진단·면세 계산기까지 한눈에!"
+    />
+    <meta property="og:url" content="https://bbororo52.github.io/osaka-2n3d-trip-mate/" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23d94e28'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='34'%3E%F0%9F%8D%9C%3C/text%3E%3C/svg%3E"
+    />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -78,6 +101,34 @@
           <button type="button" class="btn btn-ghost btn-sm" data-action="close-sheet">닫기</button>
         </div>
         <div id="planb-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <button
+      type="button"
+      id="jump-now-fab"
+      class="jump-now-fab hidden"
+      data-action="jump-to-now"
+      aria-label="현재 일정으로 점프"
+    >
+      📍 지금 일정으로
+    </button>
+
+    <div
+      id="reset-confirm-modal"
+      class="modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="reset-modal-title"
+    >
+      <div class="modal-backdrop" data-action="close-reset-modal"></div>
+      <div class="modal-panel">
+        <h2 id="reset-modal-title" class="section-title" style="margin:0;">초기화 확인</h2>
+        <div id="reset-modal-body" class="list-stack"></div>
+        <div class="input-row" style="justify-content:flex-end;margin-top:4px;">
+          <button type="button" class="btn btn-ghost" data-action="close-reset-modal">취소</button>
+          <button type="button" class="btn btn-danger" data-action="confirm-reset">초기화 실행</button>
+        </div>
       </div>
     </div>
 

@@ -1,23 +1,55 @@
 import { FOOD_CATEGORIES, TRIP_DATA, getTripDataForPreset } from './data/tripData.js';
 import {
+  STORAGE_KEY,
+  addCustomAddedSpot,
   addExtraExpense,
   applyRecommendedAccommodation,
   applyRecommendedClinic,
   buildGoogleMapsUrl,
+  calculateDistanceMeters,
+  calculateTaxFreeShopping,
+  clearManualNowSpot,
   computeChecklistProgress,
+  computeClinicChecklistProgress,
   computeScheduleTimeDiffs,
+  computeSettlementTransfers,
   computeSummary,
+  computeTransitPassComparison,
+  computeTripBalanceReport,
   createStorageAdapter,
+  dismissQuickGuide,
   evaluateDaySchedule,
   exportStateJson,
+  findNearestSpots,
+  formatCountdownLabel,
+  formatDiningPhrase,
+  formatDistanceLabel,
+  formatKakaoScheduleNotice,
+  formatKakaoSettlementNotice,
+  getAdjacentDayId,
+  getDayAllSpots,
+  getDayExecutionSummary,
+  getEmergencySosContacts,
   getNearbyFoodCategories,
   getNearbyFoodOptions,
   getNowSpot,
+  getOrderedDaySpots,
+  getResetImpactSummary,
+  getSpotCoords,
+  getSpotTimingStatus,
+  getUpcomingKeyDeadlines,
   importStateJson,
   maskSensitiveValue,
+  parseDayQueryParam,
+  partitionDaySpotsByStatus,
+  removeCustomAddedSpot,
   removeExtraExpense,
+  reorderDaySpots,
+  resetDaySpotOrder,
   resetDayTimeOffset,
+  resetExpensesOnly,
   resetTripState,
+  resetVisitsOnly,
   resolveCustomSpotMapQuery,
   resolveSpotView,
   selectPlanB,
@@ -25,23 +57,41 @@ import {
   setActiveDay,
   setActiveTab,
   setCustomSpot,
+  setManualNowSpot,
   setSpotExpense,
   setSpotNote,
   shiftDayTimeOffset,
   toggleChecklistItem,
+  toggleExtraExpensePersonal,
   toggleShowSensitive,
   toggleSpotComplete,
   toggleSpotSkip,
   updateAccommodation,
   updateBookingSecrets,
   updateClinicBooking,
+  updateExtraExpense,
   updateSettings,
+  validateSpotExpenseInput,
 } from './core/tripStore.js';
 
 const VALID_HASH_TABS = new Set(['schedule', 'budget', 'flight', 'checklist']);
 const storage = createStorageAdapter(typeof window !== 'undefined' ? window.localStorage : null);
 
-let state = storage.load(TRIP_DATA);
+const initialLoadResult = storage.loadWithStatus(TRIP_DATA);
+let state = initialLoadResult.state;
+let storageHealth = {
+  status:
+    initialLoadResult.status === 'corrupted' || initialLoadResult.status === 'unavailable'
+      ? initialLoadResult.status
+      : 'ok',
+  message: initialLoadResult.message || '',
+  bannerDismissed: false,
+};
+let lastUndoSnapshot = null;
+const spotExpenseErrors = {};
+const spotExpenseDrafts = {};
+let recentCompletedSpotId = null;
+let recentPromotedNowSpotId = null;
 let planBSheetSpotId = null;
 let activeFoodCategory = 'all';
 const openSpotDrawers = new Set();
@@ -52,6 +102,20 @@ let toastTimer = null;
 let recentTimeShifts = {};
 let recentTimeShiftDayId = null;
 let recentTimeShiftTimer = null;
+let taxFreeAmountInput = '5500';
+let taxFreeRate = 10;
+let activeDrag = null;
+let pendingResetScope = null;
+let daySwipeState = null;
+let hasFatalRenderError = false;
+let countdownIntervalId = null;
+let activePhraseId = null;
+let editingExpenseId = null;
+let isCompactView = true;
+const expandedPastDays = new Set();
+let gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
+let isOffline = typeof navigator !== 'undefined' ? navigator.onLine === false : false;
+let isSwReady = false;
 
 const mainEl = document.getElementById('app-main');
 const headerChipsEl = document.getElementById('header-chips');
@@ -59,6 +123,10 @@ const planBSheetEl = document.getElementById('planb-sheet');
 const planBSheetBodyEl = document.getElementById('planb-sheet-body');
 const planBSheetEyebrowEl = document.getElementById('planb-sheet-eyebrow');
 const planBSheetTitleEl = document.getElementById('planb-sheet-title');
+const jumpNowFabEl = document.getElementById('jump-now-fab');
+const resetModalEl = document.getElementById('reset-confirm-modal');
+const resetModalTitleEl = document.getElementById('reset-modal-title');
+const resetModalBodyEl = document.getElementById('reset-modal-body');
 const toastEl = document.getElementById('toast');
 
 function getTabFromHash() {
@@ -67,13 +135,27 @@ function getTabFromHash() {
   return VALID_HASH_TABS.has(raw) ? raw : null;
 }
 
-function syncHashToTab(tabId) {
+function getDayQueryNumber(dayId) {
+  const days = getActiveTripData()?.days || [];
+  const idx = days.findIndex((d) => d.id === dayId);
+  return String(idx >= 0 ? idx + 1 : 1);
+}
+
+function buildAppRelativeUrl(tabId, dayId = state.activeDayId) {
+  const params = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
+  params.set('day', getDayQueryNumber(dayId));
+  const basePath = typeof window !== 'undefined' ? window.location.pathname : '/';
+  return `${basePath}?${params.toString()}#${tabId}`;
+}
+
+function syncHashToTab(tabId, dayId = state.activeDayId) {
   if (typeof window === 'undefined' || window.location.protocol === 'file:') return;
   if (!VALID_HASH_TABS.has(tabId)) return;
-  const targetHash = `#${tabId}`;
-  if (window.location.hash !== targetHash) {
+  const nextUrl = buildAppRelativeUrl(tabId, dayId);
+  const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (currentUrl !== nextUrl) {
     try {
-      window.history.replaceState(null, '', targetHash);
+      window.history.replaceState(null, '', nextUrl);
     } catch {
       // ignore history restriction
     }
@@ -105,21 +187,45 @@ function toKrw(jpyAmount) {
   return Math.round(Number(jpyAmount || 0) * Number(state.settings.exchangeRate || 9.2));
 }
 
-function showToast(message) {
+function showToast(message, { undoable = false } = {}) {
   if (!toastEl) return;
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (undoable && lastUndoSnapshot) {
+    toastEl.innerHTML = `<span>${escapeHtml(message)}</span><button type="button" class="toast-undo-btn" data-action="undo-last-action">되돌리기</button>`;
+    toastEl.classList.add('has-action', 'visible');
+    toastTimer = setTimeout(() => {
+      toastEl.classList.remove('visible', 'has-action');
+    }, 4500);
+    return;
+  }
+  toastEl.classList.remove('has-action');
   toastEl.textContent = message;
   toastEl.classList.add('visible');
-  if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
-    toastEl.classList.remove('visible');
+    toastEl.classList.remove('visible', 'has-action');
   }, 2200);
 }
 
-function commitState(nextState, toastMsg = '') {
+function commitState(nextState, toastMsg = '', { undoable = false } = {}) {
+  lastUndoSnapshot = undoable ? { prevState: state } : null;
   state = nextState;
-  storage.save(state);
+  const saveResult = storage.saveWithStatus(state);
+  if (saveResult.ok) {
+    if (storageHealth.status !== 'corrupted') {
+      storageHealth = { status: 'ok', message: '', bannerDismissed: false };
+    }
+  } else {
+    storageHealth = {
+      status: saveResult.reason,
+      message: saveResult.message,
+      bannerDismissed: false,
+    };
+  }
   render();
-  if (toastMsg) showToast(toastMsg);
+  if (toastMsg) showToast(toastMsg, { undoable });
 }
 
 function clearRecentTimeShifts({ rerender = false } = {}) {
@@ -137,10 +243,10 @@ function clearRecentTimeShifts({ rerender = false } = {}) {
 
 function findDayBySpotId(tripData, spotId) {
   if (!tripData || !Array.isArray(tripData.days) || !spotId) return null;
-  return tripData.days.find((day) => Array.isArray(day.spots) && day.spots.some((s) => s.id === spotId)) || null;
+  return tripData.days.find((day) => getDayAllSpots(day, state).some((s) => s.id === spotId)) || null;
 }
 
-function commitScheduleChangeWithDiff(spotId, nextState, toastMsg = '') {
+function commitScheduleChangeWithDiff(spotId, nextState, toastMsg = '', options = {}) {
   const activeData = getActiveTripData();
   const targetDay = findDayBySpotId(activeData, spotId);
   const prevEval = targetDay ? evaluateDaySchedule(targetDay, state, activeData) : null;
@@ -155,7 +261,7 @@ function commitScheduleChangeWithDiff(spotId, nextState, toastMsg = '') {
       clearRecentTimeShifts({ rerender: true });
     }, 5000);
   }
-  commitState(nextState, toastMsg);
+  commitState(nextState, toastMsg, options);
 }
 
 function switchTab(nextTab, { syncHash = true } = {}) {
@@ -181,7 +287,7 @@ function switchTab(nextTab, { syncHash = true } = {}) {
 function findSpotById(spotId) {
   const activeData = getActiveTripData();
   for (const day of activeData.days) {
-    const spot = day.spots.find((item) => item.id === spotId);
+    const spot = getDayAllSpots(day, state).find((item) => item.id === spotId);
     if (spot) return { day, spot };
   }
   return null;
@@ -192,10 +298,16 @@ function renderHeaderChips(summary) {
   const remainLabel = summary.isOverBudget
     ? `${summary.travelerCount}인 초과 ${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
     : `${summary.travelerCount}인 잔액 ${formatJpy(summary.remainingBudgetJpy)} (1인 ${formatJpy(summary.perPerson.remainingJpy)})`;
+  const networkChip = isOffline
+    ? '<span class="stat-chip warn">📴 오프라인 모드</span>'
+    : isSwReady
+      ? '<span class="stat-chip">📶 오프라인 준비됨</span>'
+      : '';
 
   headerChipsEl.innerHTML = `
     <span class="stat-chip">진행 ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)</span>
     <span class="${remainClass}">${remainLabel}</span>
+    ${networkChip}
   `;
 }
 
@@ -208,7 +320,51 @@ function renderNav() {
   }
 }
 
-function renderNowBanner(nowInfo, travelerCount) {
+function renderStorageBadge() {
+  if (storageHealth.status === 'ok') {
+    return '<span class="badge badge-saved">✓ 기기 저장됨</span>';
+  }
+  if (storageHealth.status === 'corrupted') {
+    return '<span class="badge badge-amber">⚠️ 복구됨</span>';
+  }
+  return '<span class="badge badge-danger">⚠️ 저장 실패</span>';
+}
+
+function renderStorageStatusBanner() {
+  if (storageHealth.status === 'ok' || storageHealth.bannerDismissed || !storageHealth.message) {
+    return '';
+  }
+  const isDanger =
+    storageHealth.status === 'quota' ||
+    storageHealth.status === 'blocked' ||
+    storageHealth.status === 'unavailable';
+  return `
+    <section class="storage-status-banner ${isDanger ? 'is-danger' : ''}" role="alert">
+      <div><strong>${isDanger ? '⚠️ 로컬 저장 실패 안내' : '⚠️ 손상 데이터 복구 안내'}</strong></div>
+      <div class="small">${escapeHtml(storageHealth.message)}</div>
+      <div class="storage-status-actions">
+        <button type="button" class="btn btn-sm btn-soft" data-action="export-copy">📋 JSON 백업 복사</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-storage-banner">닫기</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
+  const travelerCount = summary.travelerCount;
+  const storageBadgeHtml = renderStorageBadge();
+  const nowProgressHtml = `
+    <div class="now-progress-wrap">
+      <div class="now-progress-meta">
+        <span>전체 진행 ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)</span>
+        ${storageBadgeHtml}
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill matcha" style="width:${summary.progressPercent}%;"></div>
+      </div>
+    </div>
+  `;
+
   if (!nowInfo) {
     return `
       <section class="now-card" aria-label="여행 진행 완료">
@@ -216,6 +372,7 @@ function renderNowBanner(nowInfo, travelerCount) {
           <span class="now-pill">🎉 ${travelerCount}명 오사카 일정 완주</span>
           <span class="badge badge-matcha">모든 스팟 완료</span>
         </div>
+        ${nowProgressHtml}
         <h2 class="now-name">2박 3일 먹방 · 클리닉 동선 완료!</h2>
         <p class="small muted">예산·정산 탭에서 1인당 더치페이를 확인하고, 항공·숙소·병원 탭에서 귀국편 LJ0330(14:50 KIX)과 보냉백 기내 수하물을 확인하세요.</p>
       </section>
@@ -223,6 +380,32 @@ function renderNowBanner(nowInfo, travelerCount) {
   }
 
   const { dayId, dayShortLabel, dayDateLabel, resolved } = nowInfo;
+  const nowDay = activeData?.days?.find((d) => d.id === dayId) || null;
+  const nowDayExec = getDayExecutionSummary(nowDay, state, activeData);
+  const nowTiming = getSpotTimingStatus(nowDay, resolved, nowMs);
+  const keyDeadlines = getUpcomingKeyDeadlines(activeData, state, nowMs, resolved.id);
+  const countdownVariant = nowTiming.isOverdue ? 'is-overdue' : nowTiming.isUrgent ? 'is-urgent' : 'is-upcoming';
+  const countdownMainText = nowTiming.countdownText
+    ? `${nowTiming.isOverdue ? '예정 시각 초과 · ' : '다음 스팟까지 '}${nowTiming.countdownText} (목표 ${resolved.effectiveTime})`
+    : `목표 시각 ${resolved.effectiveTime}`;
+  const isEnteringNow = recentPromotedNowSpotId === resolved.id;
+
+  const milestonesHtml =
+    keyDeadlines.length > 0
+      ? `
+        <div class="now-milestones" aria-label="주요 고정 일정 카운트다운">
+          ${keyDeadlines
+            .map((m) => {
+              const mClass = m.timing.isOverdue ? 'is-overdue' : m.timing.isUrgent ? 'is-urgent' : '';
+              const mDate = String(m.dayDateLabel || '').split(' ')[0];
+              const mText = m.timing.isOverdue ? `지연 중 (${m.timing.countdownText})` : m.timing.countdownText;
+              return `<span class="now-milestone-chip ${mClass}">${escapeHtml(m.label)} (${escapeHtml(mDate)} ${escapeHtml(m.timeLabel)}) · ${escapeHtml(mText)}</span>`;
+            })
+            .join('')}
+        </div>
+      `
+      : '';
+
   const timeText = resolved.isShifted
     ? `${resolved.autoTime} → ${resolved.effectiveTime}`
     : resolved.isAutoAdjusted
@@ -230,12 +413,22 @@ function renderNowBanner(nowInfo, travelerCount) {
       : resolved.effectiveTime;
 
   return `
-    <section class="now-card" aria-label="지금 갈 다음 스팟">
+    <section class="now-card ${nowTiming.isOverdue ? 'is-overdue' : ''} ${isEnteringNow ? 'is-entering' : ''}" aria-label="지금 갈 다음 스팟">
       <div class="now-top">
         <span class="now-pill">지금 순서 · ${escapeHtml(dayShortLabel)} (${escapeHtml(dayDateLabel)})</span>
-        <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)} · ${escapeHtml(resolved.category)}</span>
+        <div class="input-row" style="gap:6px;">
+          ${nowDayExec.currentSpotOrder ? `<span class="badge">${escapeHtml(dayShortLabel)} ${nowDayExec.currentSpotOrder}/${nowDayExec.activeTotal}번째</span>` : ''}
+          ${nowInfo.isManualNow ? '<span class="badge badge-accent">수동 지정</span>' : ''}
+          ${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연 중</span>' : ''}
+          <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)} · ${escapeHtml(resolved.category)}</span>
+        </div>
       </div>
+      ${nowProgressHtml}
       <h2 class="now-name">${escapeHtml(resolved.name)}</h2>
+      <div class="now-countdown-box ${countdownVariant}" aria-live="polite">
+        <div class="now-countdown-main">⏱️ ${escapeHtml(countdownMainText)}</div>
+        ${milestonesHtml}
+      </div>
       <p class="small muted">🚇 ${escapeHtml(resolved.transitFromPrev)}</p>
       ${
         resolved.cautionBadges && resolved.cautionBadges.length > 0
@@ -254,11 +447,17 @@ function renderNowBanner(nowInfo, travelerCount) {
         <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(resolved.id)}">${resolved.isFoodSpot && resolved.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}</button>
         <button type="button" class="btn btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">상세 · 지출</button>
       </div>
+      ${
+        nowInfo.isManualNow
+          ? '<button type="button" class="btn btn-sm btn-ghost now-auto-reset-btn" data-action="clear-now-spot">↺ 자동 순서로 복귀</button>'
+          : ''
+      }
     </section>
   `;
 }
 
 function renderScheduleTab(summary) {
+  const nowMs = Date.now();
   const activeData = getActiveTripData();
   const nowInfo = getNowSpot(activeData, state);
   const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
@@ -279,12 +478,50 @@ function renderScheduleTab(summary) {
     })
     .join('');
 
+  const airportMoveResolved =
+    currentDay.id === 'day3' ? dayEval.spots.find((s) => s.id === 'd3-airport-move') || null : null;
+  const airportTransitHtml =
+    airportMoveResolved && !airportMoveResolved.skipped && airportMoveResolved.transitOptions?.length
+      ? `
+        <div class="transit-option-bar" role="group" aria-label="난카이 난바역 공항 이동 수단 선택">
+          ${airportMoveResolved.transitOptions
+            .map((opt) => {
+              const isActive = airportMoveResolved.activeTransitId === opt.id;
+              const fareText = opt.costJpy > 0 ? formatJpy(opt.costJpy) : '무료';
+              return `
+                <button
+                  type="button"
+                  class="transit-chip ${isActive ? 'is-active' : ''}"
+                  data-action="select-transit"
+                  data-spot-id="d3-airport-move"
+                  data-transit-id="${escapeHtml(opt.id)}"
+                  aria-pressed="${isActive}"
+                >
+                  ${escapeHtml(opt.icon || '🚄')} ${escapeHtml(opt.label)} · ${Number(opt.durationMin)}분 · ${escapeHtml(fareText)}
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+        ${
+          airportMoveResolved.activeTransit
+            ? `<div class="transit-timetable-note">🕒 ${escapeHtml(airportMoveResolved.activeTransit.timetableNote || airportMoveResolved.activeTransit.detail)}${
+                airportMoveResolved.activeTransit.costJpy > 0
+                  ? ` · ${count}인 ${formatJpy(airportMoveResolved.activeTransit.costJpy)} (1인 ${formatJpy(airportMoveResolved.activeTransit.perPersonJpy)})`
+                  : ''
+              }</div>`
+            : ''
+        }
+      `
+      : '';
+
   const day3DeadlineBanner =
     currentDay.id === 'day3'
       ? `
         <section class="day3-deadline-hero" aria-label="출국 역산 데드라인 안내">
           <strong>⏰ Day 3 출국 데드라인 · 11:30 난카이 난바역 출발 필수</strong>
           <div class="small">14:50 간사이공항 T1 출발(진에어 LJ0330) 기준 12:20 공항 도착 목표입니다. 11:15까지 코인라커·보냉백(기내 휴대)을 정리하고 난카이 난바역으로 출발하세요.</div>
+          ${airportTransitHtml}
           <div class="input-row">
             <a class="btn btn-sm btn-primary" href="${escapeHtml(buildGoogleMapsUrl('Nankai Namba Station Osaka'))}" target="_blank" rel="noopener noreferrer">📍 난카이 난바역 길찾기</a>
             <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">✈️ 항공·수하물 확인</button>
@@ -308,6 +545,11 @@ function renderScheduleTab(summary) {
             ? `<button type="button" class="btn btn-sm btn-ghost" data-action="reset-day-time" data-day-id="${escapeHtml(currentDay.id)}">정시 초기화</button>`
             : ''
         }
+        ${
+          dayEval.isCustomOrder
+            ? `<button type="button" class="btn btn-sm btn-soft" data-action="reset-day-order" data-day-id="${escapeHtml(currentDay.id)}">↺ 순서 초기화</button>`
+            : ''
+        }
       </div>
     </section>
   `;
@@ -326,243 +568,530 @@ function renderScheduleTab(summary) {
       `
       : '';
 
-  const timelineHtml = dayEval.spots
-    .map((r) => {
-      const isNow = nowInfo && nowInfo.spot.id === r.id;
-      const isDrawerOpen = openSpotDrawers.has(r.id);
-      const isDetailsOpen = openSpotDetails.has(r.id);
-      const isClinic = r.costCategory === 'clinic';
-      const timeShift = recentTimeShiftDayId === currentDay.id ? recentTimeShifts[r.id] || null : null;
-      const cardClass = [
-        'spot-card',
-        isNow ? 'is-now' : '',
-        isClinic ? 'is-clinic' : '',
-        r.completed ? 'is-done' : '',
-        r.skipped ? 'is-skipped' : '',
-        timeShift ? (timeShift.direction === 'pulled' ? 'is-time-pulled' : 'is-time-pushed') : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
+  const renderSpotCardItem = (r) => {
+    const isNow = nowInfo && nowInfo.spot.id === r.id;
+    const isDrawerOpen = openSpotDrawers.has(r.id);
+    const isDetailsOpen = openSpotDetails.has(r.id);
+    const showRichSections = !isCompactView || isDetailsOpen;
+    const isClinic = r.costCategory === 'clinic';
+    const timing = getSpotTimingStatus(currentDay, r, nowMs);
+    const timeShift = recentTimeShiftDayId === currentDay.id ? recentTimeShifts[r.id] || null : null;
+    const spotCoords = r.coords || getSpotCoords(r, activeData);
+    const distMeters =
+      gpsState.coords && spotCoords ? calculateDistanceMeters(gpsState.coords, spotCoords) : null;
+    const distLabel = distMeters !== null ? formatDistanceLabel(distMeters) : '';
+    const effectiveMapUrl = gpsState.coords ? buildGoogleMapsUrl(r.mapQuery, gpsState.coords) : r.mapUrl;
 
-      const timeHtml = r.isShifted
-        ? `<span class="time-shifted-old">${escapeHtml(r.autoTime)}</span><span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`
-        : r.isAutoAdjusted
-          ? `<span class="time-shifted-old">${escapeHtml(r.originalTime)}</span><span class="spot-time">${escapeHtml(r.autoTime)}</span>`
-          : `<span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`;
+    const cardClass = [
+      'spot-card',
+      !showRichSections ? 'is-compact' : '',
+      isNow ? 'is-now' : '',
+      isClinic ? 'is-clinic' : '',
+      r.completed ? 'is-done' : '',
+      r.id === recentCompletedSpotId ? 'is-just-completed' : '',
+      r.skipped ? 'is-skipped' : '',
+      timing.isOverdue ? 'is-overdue' : '',
+      timeShift ? (timeShift.direction === 'pulled' ? 'is-time-pulled' : 'is-time-pushed') : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
 
-      const conflictBadgesHtml = r.warnings
-        .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
-        .join('');
+    const timeHtml = r.isShifted
+      ? `<span class="time-shifted-old">${escapeHtml(r.autoTime)}</span><span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`
+      : r.isAutoAdjusted
+        ? `<span class="time-shifted-old">${escapeHtml(r.originalTime)}</span><span class="spot-time">${escapeHtml(r.autoTime)}</span>`
+        : `<span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`;
 
-      const limitHintParts = [`약 ${r.durationMin}분`];
-      if (r.closeTime) limitHintParts.push(`마감 ${r.closeTime}`);
-      if (r.deadlineTime) limitHintParts.push(`데드라인 ${r.deadlineTime}`);
+    const conflictBadgesHtml = r.warnings
+      .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
+      .join('');
 
-      const titleHintText =
-        r.isFoodSpot && r.nearbyCount > 0
-          ? `🍽️ 눌러서 근처 맛집 변경 (${r.nearbyCount}곳) · 직접 수정 · 빼기`
-          : '✏️ 눌러서 대안 교체 · 직접 수정 · 빼기';
+    const limitHintParts = [`약 ${r.durationMin}분`];
+    if (r.closeTime) limitHintParts.push(`마감 ${r.closeTime}`);
+    if (r.deadlineTime) limitHintParts.push(`데드라인 ${r.deadlineTime}`);
 
-      const titleBlockHtml = `
-        <button type="button" class="spot-title-trigger" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
-          <h3 class="spot-name">${escapeHtml(r.name)}</h3>
-          <span class="spot-title-hint">${escapeHtml(titleHintText)}</span>
-        </button>
-      `;
+    const titleHintText =
+      r.isFoodSpot && r.nearbyCount > 0
+        ? `🍽️ 눌러서 근처 맛집 변경 (${r.nearbyCount}곳) · 직접 수정 · 빼기`
+        : '✏️ 눌러서 대안 교체 · 직접 수정 · 빼기';
 
-      const transitOptionsHtml =
-        !r.skipped && r.transitOptions && r.transitOptions.length > 0
-          ? `
-            <div class="transit-option-bar" role="group" aria-label="구간 이동 수단 선택">
-              ${r.transitOptions
-                .map((opt) => {
-                  const isActive = r.activeTransitId === opt.id;
-                  const fareText = opt.costJpy > 0 ? formatJpy(opt.costJpy) : '무료';
-                  return `
-                    <button
-                      type="button"
-                      class="transit-chip ${isActive ? 'is-active' : ''}"
-                      data-action="select-transit"
-                      data-spot-id="${escapeHtml(r.id)}"
-                      data-transit-id="${escapeHtml(opt.id)}"
-                      aria-pressed="${isActive}"
-                    >
-                      ${escapeHtml(opt.icon || '🚶')} ${escapeHtml(opt.label)} · ${Number(opt.durationMin)}분 · ${escapeHtml(fareText)}
-                    </button>
-                  `;
-                })
-                .join('')}
-            </div>
-            ${
-              r.activeTransit
-                ? `<div class="transit-timetable-note">🕒 ${escapeHtml(r.activeTransit.timetableNote || r.activeTransit.detail)}${
-                    r.activeTransit.costJpy > 0
-                      ? ` · ${count}인 ${formatJpy(r.activeTransit.costJpy)} (1인 ${formatJpy(r.activeTransit.perPersonJpy)})`
-                      : ''
-                  }</div>`
-                : ''
-            }
-          `
-          : '';
+    const titleBlockHtml = `
+      <button type="button" class="spot-title-trigger" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
+        <h3 class="spot-name">${escapeHtml(r.name)}</h3>
+        <span class="spot-title-hint">${escapeHtml(titleHintText)}</span>
+      </button>
+    `;
 
-      const detailsObj = r.details || {};
-      const detailPanelHtml = isDetailsOpen
+    const transitOptionsHtml =
+      showRichSections && !r.skipped && r.transitOptions && r.transitOptions.length > 0
         ? `
-          <div class="spot-detail-panel">
-            ${detailsObj.address ? `<div class="spot-detail-row"><strong>📍 위치</strong><span>${escapeHtml(detailsObj.address)}</span></div>` : ''}
-            ${detailsObj.hours ? `<div class="spot-detail-row"><strong>🕒 시간</strong><span>${escapeHtml(detailsObj.hours)}</span></div>` : ''}
-            ${detailsObj.priceBreakdown ? `<div class="spot-detail-row"><strong>💴 요금</strong><span>${escapeHtml(detailsObj.priceBreakdown)}</span></div>` : ''}
-            ${
-              Array.isArray(detailsObj.highlights) && detailsObj.highlights.length > 0
-                ? `<ul class="spot-detail-list">${detailsObj.highlights.map((hl) => `<li>${escapeHtml(hl)}</li>`).join('')}</ul>`
-                : ''
-            }
-            ${detailsObj.notice ? `<div class="spot-detail-notice">📌 ${escapeHtml(detailsObj.notice)}</div>` : ''}
+          <div class="transit-option-bar" role="group" aria-label="구간 이동 수단 선택">
+            ${r.transitOptions
+              .map((opt) => {
+                const isActive = r.activeTransitId === opt.id;
+                const fareText = opt.costJpy > 0 ? formatJpy(opt.costJpy) : '무료';
+                return `
+                  <button
+                    type="button"
+                    class="transit-chip ${isActive ? 'is-active' : ''}"
+                    data-action="select-transit"
+                    data-spot-id="${escapeHtml(r.id)}"
+                    data-transit-id="${escapeHtml(opt.id)}"
+                    aria-pressed="${isActive}"
+                  >
+                    ${escapeHtml(opt.icon || '🚶')} ${escapeHtml(opt.label)} · ${Number(opt.durationMin)}분 · ${escapeHtml(fareText)}
+                  </button>
+                `;
+              })
+              .join('')}
           </div>
+          ${
+            r.activeTransit
+              ? `<div class="transit-timetable-note">🕒 ${escapeHtml(r.activeTransit.timetableNote || r.activeTransit.detail)}${
+                  r.activeTransit.costJpy > 0
+                    ? ` · ${count}인 ${formatJpy(r.activeTransit.costJpy)} (1인 ${formatJpy(r.activeTransit.perPersonJpy)})`
+                    : ''
+                }</div>`
+              : ''
+          }
         `
         : '';
 
-      return `
+    const detailsObj = r.details || {};
+    const detailPanelHtml = isDetailsOpen
+      ? `
+        <div class="spot-detail-panel">
+          ${detailsObj.address ? `<div class="spot-detail-row"><strong>📍 위치</strong><span>${escapeHtml(detailsObj.address)}</span></div>` : ''}
+          ${detailsObj.hours ? `<div class="spot-detail-row"><strong>🕒 시간</strong><span>${escapeHtml(detailsObj.hours)}</span></div>` : ''}
+          ${detailsObj.priceBreakdown ? `<div class="spot-detail-row"><strong>💴 요금</strong><span>${escapeHtml(detailsObj.priceBreakdown)}</span></div>` : ''}
+          ${
+            Array.isArray(detailsObj.highlights) && detailsObj.highlights.length > 0
+              ? `<ul class="spot-detail-list">${detailsObj.highlights.map((hl) => `<li>${escapeHtml(hl)}</li>`).join('')}</ul>`
+              : ''
+          }
+          ${detailsObj.notice ? `<div class="spot-detail-notice">📌 ${escapeHtml(detailsObj.notice)}</div>` : ''}
+        </div>
+      `
+      : '';
+
+    return `
+      <div class="timeline-item" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}">
         <div class="transit-block">
           <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
           ${transitOptionsHtml}
         </div>
         <article class="${cardClass}" id="spot-card-${escapeHtml(r.id)}">
           <div class="spot-head">
-            <div style="width:100%;">
+            <div style="flex:1;min-width:0;">
               <div class="spot-meta">
-                ${timeHtml}
-                <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
-                ${r.isFixedTime ? '<span class="badge badge-clinic">고정 시각</span>' : ''}
-                ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
-                ${r.completed ? '<span class="badge badge-matcha">완료</span>' : ''}
-                ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
-                ${
-                  timeShift
-                    ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
-                    : r.isAutoAdjusted
-                      ? '<span class="badge badge-accent">자동 재조정</span>'
-                      : ''
-                }
-                ${r.isCustomEdited ? '<span class="badge badge-accent">직접 수정</span>' : ''}
-                ${r.isPlanBApplied ? `<span class="badge badge-accent">${r.isFoodSpot ? '맛집 변경됨' : '대안 적용 중'}</span>` : ''}
-                ${conflictBadgesHtml}
-              </div>
-              ${titleBlockHtml}
-              <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied || r.isCustomEdited ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}${limitHintParts.length ? ` · ${escapeHtml(limitHintParts.join(' / '))}` : ''}</p>
+              ${timeHtml}
+              <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
+              ${r.isFixedTime ? '<span class="badge badge-clinic">고정 시각</span>' : ''}
+              ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
+              ${r.completed ? '<span class="badge badge-matcha">완료</span>' : ''}
+              ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
+              ${distLabel ? `<span class="badge gps-dist-badge">📍 ${escapeHtml(distLabel)}</span>` : ''}
+              ${timing.isOverdue ? '<span class="badge badge-danger spot-overdue-badge">⏰ 지연 중</span>' : ''}
+              ${
+                timeShift
+                  ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
+                  : r.isAutoAdjusted
+                    ? '<span class="badge badge-accent">자동 재조정</span>'
+                    : ''
+              }
+              ${r.isCustomEdited ? '<span class="badge badge-accent">직접 수정</span>' : ''}
+              ${r.isCustomAdded ? '<span class="badge custom-spot-badge">직접 추가</span>' : ''}
+              ${r.isPlanBApplied ? `<span class="badge badge-accent">${r.isFoodSpot ? '맛집 변경됨' : '대안 적용 중'}</span>` : ''}
+              ${conflictBadgesHtml}
             </div>
+            ${titleBlockHtml}
+            <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied || r.isCustomEdited ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}${limitHintParts.length ? ` · ${escapeHtml(limitHintParts.join(' / '))}` : ''}</p>
           </div>
+          <button type="button" class="spot-drag-handle" data-drag-handle="true" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" aria-label="드래그해 일정 순서 변경" title="드래그해 순서 변경">⠿</button>
+        </div>
 
+        ${
+          showRichSections && r.cautionBadges && r.cautionBadges.length > 0
+            ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${r.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
+            : ''
+        }
+
+        ${showRichSections ? `<p class="spot-signature">${isClinic ? '🏥' : '🍽️'} ${escapeHtml(r.signature)}</p>` : ''}
+
+        <div class="spot-price-row">
+          <span>${count}인 예상 ${formatJpy(r.estimatedJpy)} (1인 ${formatJpy(r.perPersonEstimatedJpy)} · ${formatKrw(toKrw(r.perPersonEstimatedJpy))})${
+            r.transitCostJpy > 0 ? ` + 이동 ${formatJpy(r.transitCostJpy)}` : ''
+          }</span>
           ${
-            r.cautionBadges && r.cautionBadges.length > 0
-              ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${r.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
+            r.actualJpy !== null
+              ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (1인 ${formatJpy(r.perPersonActualJpy)})</span>`
               : ''
           }
+        </div>
 
-          <p class="spot-signature">${isClinic ? '🏥' : '🍽️'} ${escapeHtml(r.signature)}</p>
+        ${showRichSections ? `<div class="spot-tip">💡 ${escapeHtml(r.tip)}</div>` : ''}
 
-          <div class="spot-price-row">
-            <span>${count}인 예상 ${formatJpy(r.estimatedJpy)} (1인 ${formatJpy(r.perPersonEstimatedJpy)} · ${formatKrw(toKrw(r.perPersonEstimatedJpy))})${
-              r.transitCostJpy > 0 ? ` + 이동 ${formatJpy(r.transitCostJpy)}` : ''
-            }</span>
-            ${
-              r.actualJpy !== null
-                ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (1인 ${formatJpy(r.perPersonActualJpy)})</span>`
+        ${
+          showRichSections && !r.skipped && r.returnGuide
+            ? `
+              <div class="spot-return-guide ${r.returnGuide.isLateNight ? 'is-late-night' : ''}">
+                <div><strong>🏨 ${escapeHtml(r.returnGuide.hotelName)} 귀가 안내</strong>${r.returnGuide.isLateNight ? ' <span class="badge badge-amber">23시 이후 심야 귀가</span>' : ''}</div>
+                <div>🚶 도보 약 ${r.returnGuide.walkMinutes}분 · 🚕 택시 1대 약 ${formatJpy(r.returnGuide.displayTaxiJpy)} (1인 ${formatJpy(r.returnGuide.perPersonTaxiJpy)}${r.returnGuide.isLateNight ? ' · 심야할증 +20% 반영' : ` · 23시 이후 약 ${formatJpy(r.returnGuide.taxiLateNightJpy)}`})</div>
+                <div class="small muted">🚇 ${escapeHtml(r.returnGuide.lastTrainNote)}</div>
+              </div>
+            `
+            : ''
+        }
+
+        ${
+          r.warnings.length > 0
+            ? `<div class="spot-conflict-box ${r.conflictLevel}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
+            : ''
+        }
+
+        ${r.note ? `<div class="spot-note-preview">📝 ${escapeHtml(r.note)}</div>` : ''}
+
+        <div class="spot-quick-row">
+          <button type="button" class="btn btn-sm btn-ghost spot-detail-toggle" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${isDetailsOpen}">
+            ${isDetailsOpen ? '▲ 자세히 접기' : isCompactView ? 'ℹ️ 자세히' : 'ℹ️ 장소 상세정보 보기'}
+          </button>
+          ${
+            !isNow
+              ? `<button type="button" class="btn btn-sm btn-soft spot-set-now-btn" data-action="set-now-spot" data-spot-id="${escapeHtml(r.id)}">📍 지금 일정으로</button>`
+              : nowInfo?.isManualNow
+                ? '<button type="button" class="btn btn-sm btn-ghost spot-set-now-btn" data-action="clear-now-spot">↺ 자동 순서 복귀</button>'
                 : ''
-            }
-          </div>
+          }
+        </div>
+        ${detailPanelHtml}
 
-          <div class="spot-tip">💡 ${escapeHtml(r.tip)}</div>
-
+        <div class="spot-actions">
+          <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
+            ${r.completed ? '✓ 완료됨' : '✓ 완료'}
+          </button>
+          <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
+            ${r.isFoodSpot && r.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}
+          </button>
+          <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵</a>
+          <button type="button" class="btn btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
+            ${isDrawerOpen ? '접기' : '💴 지출·메모'}
+          </button>
           ${
-            r.warnings.length > 0
-              ? `<div class="spot-conflict-box ${r.conflictLevel}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
+            r.isCustomAdded
+              ? `<button type="button" class="btn btn-ghost custom-spot-delete-btn" data-action="delete-custom-spot" data-day-id="${escapeHtml(currentDay.id)}" data-spot-id="${escapeHtml(r.id)}">🗑️ 삭제</button>`
               : ''
           }
+        </div>
 
-          ${r.note ? `<div class="spot-note-preview">📝 ${escapeHtml(r.note)}</div>` : ''}
-
-          <div class="spot-detail-toggle-row">
-            <button type="button" class="btn btn-sm btn-ghost spot-detail-toggle" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${isDetailsOpen}">
-              ${isDetailsOpen ? '▲ 장소 상세정보 접기' : 'ℹ️ 장소 상세정보 보기'}
-            </button>
-          </div>
-          ${detailPanelHtml}
-
-          <div class="spot-actions">
-            <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
-              ${r.completed ? '✓ 완료됨' : '✓ 완료'}
-            </button>
-            <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
-              ${r.isFoodSpot && r.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}
-            </button>
-            <a class="btn btn-primary" href="${escapeHtml(r.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵</a>
-            <button type="button" class="btn btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
-              ${isDrawerOpen ? '접기' : '💴 지출·메모'}
-            </button>
-          </div>
-
-          ${
-            isDrawerOpen
-              ? `
-                <div class="spot-drawer">
-                  <div class="quick-chips">
-                    <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="1000">+¥1,000</button>
-                    <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="3000">+¥3,000</button>
-                    <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="5000">+¥5,000</button>
-                    <button type="button" class="btn btn-sm btn-ghost" data-action="use-estimated-expense" data-spot-id="${escapeHtml(r.id)}" data-amount="${r.estimatedJpy}">예상금액 입력</button>
-                  </div>
-                  <form class="input-row" data-form="spot-expense" data-spot-id="${escapeHtml(r.id)}">
-                    <input
-                      type="number"
-                      inputmode="numeric"
-                      min="0"
-                      step="10"
-                      class="input input-inline"
-                      name="amountJpy"
-                      placeholder="${count}인 실제 지출 엔화 (예: 7500)"
-                      value="${r.actualJpy !== null ? r.actualJpy : ''}"
-                    />
-                    <button type="submit" class="btn btn-sm btn-primary">지출 저장</button>
-                  </form>
-                  <form class="input-row" data-form="spot-note" data-spot-id="${escapeHtml(r.id)}">
-                    <input
-                      type="text"
-                      class="input input-inline"
-                      name="note"
-                      placeholder="현장 메모 (예: 3인 자리 대기 10분, 영수증 보관)"
-                      value="${escapeHtml(r.note)}"
-                    />
-                    <button type="submit" class="btn btn-sm btn-ghost">메모 저장</button>
-                  </form>
-                  <div class="input-row">
-                    <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">
-                      ${r.skipped ? '이 일정 복구하기' : '이 일정 빼기 (자동 재계산)'}
-                    </button>
-                  </div>
+        ${
+          isDrawerOpen
+            ? `
+              <div class="spot-drawer">
+                <div class="quick-chips">
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="1000">+¥1,000</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="3000">+¥3,000</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="5000">+¥5,000</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="use-estimated-expense" data-spot-id="${escapeHtml(r.id)}" data-amount="${r.estimatedJpy}">예상금액 입력</button>
                 </div>
-              `
-              : ''
-          }
-        </article>
-      `;
-    })
-    .join('');
+                ${(() => {
+                  const expenseError = spotExpenseErrors[r.id] || '';
+                  const expenseInputVal =
+                    spotExpenseDrafts[r.id] ?? (r.actualJpy !== null ? String(r.actualJpy) : '');
+                  return `
+                    <form class="input-row" data-form="spot-expense" data-spot-id="${escapeHtml(r.id)}" novalidate>
+                      <input
+                        type="text"
+                        inputmode="numeric"
+                        class="input input-inline ${expenseError ? 'is-invalid' : ''}"
+                        name="amountJpy"
+                        placeholder="${count}인 실제 지출 엔화 (예: 7500)"
+                        value="${escapeHtml(expenseInputVal)}"
+                        aria-invalid="${Boolean(expenseError)}"
+                      />
+                      <button type="submit" class="btn btn-sm btn-primary">지출 저장</button>
+                    </form>
+                    ${expenseError ? `<div class="field-error-text" role="alert">⚠️ ${escapeHtml(expenseError)}</div>` : ''}
+                  `;
+                })()}
+                <form class="input-row" data-form="spot-note" data-spot-id="${escapeHtml(r.id)}">
+                  <input
+                    type="text"
+                    class="input input-inline"
+                    name="note"
+                    placeholder="현장 메모 (예: 3인 자리 대기 10분, 영수증 보관)"
+                    value="${escapeHtml(r.note)}"
+                  />
+                  <button type="submit" class="btn btn-sm btn-ghost">메모 저장</button>
+                </form>
+                <div class="input-row">
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">
+                    ${r.skipped ? '이 일정 복구하기' : '이 일정 빼기 (자동 재계산)'}
+                  </button>
+                </div>
+              </div>
+            `
+            : ''
+        }
+      </article>
+      </div>
+    `;
+  };
+
+  const spotPartition = partitionDaySpotsByStatus(dayEval.spots);
+  const pastExpanded = expandedPastDays.has(currentDay.id);
+  const pastSpotsHtml =
+    spotPartition.pastCount > 0 && pastExpanded
+      ? `<div class="past-spots-list">${spotPartition.pastSpots.map(renderSpotCardItem).join('')}</div>`
+      : '';
+  const pastSpotsSectionHtml =
+    spotPartition.pastCount > 0
+      ? `
+        <section class="past-spots-bar" aria-label="지난 일정 접기 요약">
+          <span class="small">✅ <strong>지난 일정 ${spotPartition.pastCount}건</strong> (완료 ${spotPartition.completedCount} · 건너뜀 ${spotPartition.skippedCount})</span>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-past-spots" data-day-id="${escapeHtml(currentDay.id)}" aria-expanded="${pastExpanded}">
+            ${pastExpanded ? '▲ 접기' : '▼ 펼쳐보기'}
+          </button>
+        </section>
+        ${pastSpotsHtml}
+      `
+      : '';
+
+  const timelineHtml =
+    spotPartition.activeCount > 0
+      ? spotPartition.activeSpots.map(renderSpotCardItem).join('')
+      : '<p class="small muted" style="margin:6px 0;">이 일차의 모든 일정이 완료 또는 건너뜀 처리되었습니다. 위 지난 일정에서 언제든 펼쳐 확인할 수 있습니다.</p>';
+
+  const nearestSpots =
+    gpsState.coords ? findNearestSpots(activeData, state, gpsState.coords, { limit: 1 }) : [];
+  const nearest = nearestSpots[0] || null;
+  const gpsToolbarHtml = `
+    <section class="gps-toolbar" aria-label="내 위치 GPS 거리 안내">
+      <div class="gps-toolbar-head">
+        <span class="small"><strong>📍 내 위치 기반 거리 · 가까운 일정</strong>${
+          gpsState.coords ? ' <span class="badge gps-dist-badge">위치 확인됨</span>' : ''
+        }</span>
+        <div class="gps-toolbar-actions">
+          <button type="button" class="btn btn-sm btn-soft" data-action="request-gps" ${gpsState.status === 'loading' ? 'disabled' : ''}>
+            ${gpsState.status === 'loading' ? '위치 확인 중...' : gpsState.coords ? '↻ 위치 새로고침' : '📍 가까운 스팟 찾기'}
+          </button>
+          ${gpsState.coords ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-gps">초기화</button>' : ''}
+        </div>
+      </div>
+      ${gpsState.error ? `<div class="small" style="color:var(--danger);">⚠️ ${escapeHtml(gpsState.error)}</div>` : ''}
+      ${
+        nearest
+          ? `
+            <div class="gps-nearest-box">
+              <div>
+                <div class="small muted">가장 가까운 남은 일정 · ${escapeHtml(nearest.dayShortLabel)} ${escapeHtml(nearest.effectiveTime)}</div>
+                <strong>${escapeHtml(nearest.name)}</strong>
+                <div class="small" style="color:#0369a1;font-weight:700;">${escapeHtml(nearest.distanceLabel)}</div>
+              </div>
+              <div class="gps-toolbar-actions">
+                <button type="button" class="btn btn-sm btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(nearest.dayId)}" data-spot-id="${escapeHtml(nearest.spotId)}">카드 보기</button>
+                <a class="btn btn-sm btn-primary" href="${escapeHtml(nearest.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 내 위치 출발</a>
+              </div>
+            </div>
+          `
+          : ''
+      }
+    </section>
+  `;
+
+  const scheduleViewBarHtml = `
+    <section class="schedule-view-bar" aria-label="화면 보기 모드 전환">
+      <span class="small muted">남은 일정 <strong>${spotPartition.activeCount}곳</strong>${
+        spotPartition.pastCount > 0 ? ` · 지난 일정 ${spotPartition.pastCount}건 접힘` : ''
+      }</span>
+      <div class="view-mode-switch" role="group" aria-label="카드 상세도 선택">
+        <button type="button" class="btn btn-sm ${isCompactView ? 'btn-primary' : 'btn-ghost'}" data-action="set-view-mode" data-mode="compact" aria-pressed="${isCompactView}">간단 보기</button>
+        <button type="button" class="btn btn-sm ${!isCompactView ? 'btn-primary' : 'btn-ghost'}" data-action="set-view-mode" data-mode="detailed" aria-pressed="${!isCompactView}">자세히 보기</button>
+      </div>
+    </section>
+  `;
+
+  const currentDayExec = getDayExecutionSummary(currentDay, state, activeData);
+  const nextDayId = getAdjacentDayId(activeData.days, currentDay.id, 'next');
+  const nextDay = nextDayId ? activeData.days.find((d) => d.id === nextDayId) : null;
+  const dayCompleteBannerHtml = currentDayExec.isDayComplete
+    ? `
+      <section class="day-complete-banner" aria-label="일차 완주 축하">
+        <div>
+          <strong>🎉 ${escapeHtml(currentDay.shortLabel)} 일정 완주! (${currentDayExec.completedCount}곳 완료)</strong>
+          <div class="small">${
+            nextDay
+              ? `${escapeHtml(nextDay.shortLabel)} (${escapeHtml(nextDay.dateLabel)}) 일정을 미리 확인해 보세요.`
+              : '예산·정산 탭에서 최종 더치페이 정산을 확인해 보세요.'
+          }</div>
+        </div>
+        ${
+          nextDay
+            ? `<button type="button" class="btn btn-sm btn-matcha" data-action="select-day" data-day-id="${escapeHtml(nextDay.id)}">다음: ${escapeHtml(nextDay.shortLabel)} 보기</button>`
+            : '<button type="button" class="btn btn-sm btn-matcha" data-action="go-budget-tab">예산·정산 확인</button>'
+        }
+      </section>
+    `
+    : '';
+
+function renderQuickOnboardingCard(summary) {
+  if (state.quickGuideDismissed) return '';
+  const count = summary.travelerCount;
+  const ratePer100 = Math.round(state.settings.exchangeRate * 100);
+  const companions = Array.isArray(state.settings.companionNames) ? state.settings.companionNames : [];
 
   return `
-    ${renderNowBanner(nowInfo, count)}
+    <section class="card onboarding-card" aria-label="첫 방문 빠른 여행 설정">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:6px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">👋 오사카 2박 3일 빠른 시작 설정</h2>
+          <p class="small muted" style="margin:2px 0 0;">확정 일정과 동행자·예산을 한 번에 확인하고 바로 시작하세요.</p>
+        </div>
+        <span class="badge badge-accent">첫 방문 안내</span>
+      </div>
+      <div class="onboarding-facts">
+        <span class="badge">✈️ 진에어 12/8 14:50 ↔ 12/10 14:50</span>
+        <span class="badge">🏨 헨나 호텔 난바 2박</span>
+        <span class="badge badge-clinic">🏥 12/9 13:00 슬림클리닉(3명)</span>
+        <span class="badge badge-amber">⏰ 12/10 11:30 공항 출발</span>
+      </div>
+      <form class="form-grid" data-form="quick-onboarding" style="margin-top:10px;">
+        <label class="field-label">
+          여행 인원 (명)
+          <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${count}" required />
+        </label>
+        <label class="field-label">
+          100엔당 원화 (KRW)
+          <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
+        </label>
+        <label class="field-label">
+          ${count}인 총 여행 예산 (JPY)
+          <input type="number" name="totalBudgetJpy" class="input" min="0" step="1000" value="${state.settings.totalBudgetJpy}" required />
+        </label>
+        <label class="field-label">
+          동행자 1 (선택)
+          <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
+        </label>
+        <label class="field-label">
+          동행자 2 (선택)
+          <input type="text" name="companion2" class="input" placeholder="예: 민수" value="${escapeHtml(companions[1] || '')}" />
+        </label>
+        <label class="field-label">
+          동행자 3 (선택)
+          <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
+        </label>
+        <div class="onboarding-actions" style="grid-column:1 / -1;">
+          <button type="submit" class="btn btn-primary">✓ 설정 저장 후 시작</button>
+          <button type="button" class="btn btn-ghost" data-action="dismiss-quick-guide">기본값으로 바로 시작</button>
+        </div>
+      </form>
+    </section>
+  `;
+}
+
+  return `
+    ${renderQuickOnboardingCard(summary)}
+    ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
     ${day3DeadlineBanner}
     <section class="day-overview">
       <div class="input-row" style="justify-content:space-between;margin-bottom:4px;">
         <h2 style="margin:0;">${escapeHtml(currentDay.shortLabel)} (${escapeHtml(currentDay.dateLabel)}) · ${escapeHtml(currentDay.title)}</h2>
-        <span class="badge badge-accent">첫 방문 관광+먹방</span>
+        <div class="day-overview-actions">
+          <span class="badge badge-accent">첫 방문 관광+먹방</span>
+          <button type="button" class="btn btn-sm btn-soft kakao-copy-btn" data-action="copy-kakao-notice">💬 카톡 일정 복사</button>
+        </div>
       </div>
       <p>📍 ${escapeHtml(currentDay.areaSummary)} — ${escapeHtml(currentDay.theme)}</p>
     </section>
+    ${dayCompleteBannerHtml}
+    ${gpsToolbarHtml}
     ${timeShiftBarHtml}
     ${conflictBannerHtml}
-    <section class="timeline" aria-label="시간대별 동선">${timelineHtml}</section>
+    ${scheduleViewBarHtml}
+    ${pastSpotsSectionHtml}
+    <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${timelineHtml}</section>
+    <section class="custom-spot-add-card" aria-label="이 일차에 새 스팟 추가">
+      <details class="custom-spot-add-details">
+        <summary class="custom-spot-add-summary">➕ ${escapeHtml(currentDay.shortLabel)}에 카페·식당·쇼핑 직접 추가</summary>
+        <form class="custom-spot-form-grid" data-form="add-custom-spot" data-day-id="${escapeHtml(currentDay.id)}">
+          <label class="field-label">
+            장소명 (필수)
+            <input type="text" name="name" class="input" placeholder="예: 블루보틀 우메다" required />
+          </label>
+          <label class="field-label">
+            유형
+            <select name="spotType" class="input">
+              <option value="cafe">☕ 카페</option>
+              <option value="restaurant">🍽️ 식당</option>
+              <option value="shopping">🛍️ 쇼핑</option>
+            </select>
+          </label>
+          <label class="field-label">
+            방문 시각 (선택)
+            <input type="text" name="time" class="input" placeholder="예: 15:30 (비우면 자동 배치)" />
+          </label>
+          <label class="field-label">
+            소요 시간 (분)
+            <input type="number" name="durationMin" class="input" min="15" max="360" step="5" value="45" />
+          </label>
+          <label class="field-label">
+            ${count}인 예상 비용 (JPY)
+            <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="0" />
+          </label>
+          <label class="field-label">
+            구글맵 검색어 또는 링크 (선택)
+            <input type="text" name="mapQuery" class="input" placeholder="검색어 또는 https://maps.app.goo.gl/..." />
+          </label>
+          <div class="custom-spot-form-submit">
+            <button type="submit" class="btn btn-primary" style="width:100%;">➕ 이 일차에 스팟 추가</button>
+          </div>
+        </form>
+      </details>
+    </section>
+  `;
+}
+
+function renderTaxFreeResultHtml(rawAmount, rate, exchangeRate) {
+  const res = calculateTaxFreeShopping({
+    amountJpy: Number(rawAmount),
+    taxRate: rate,
+    exchangeRate,
+  });
+
+  if (res.taxIncludedJpy <= 0) {
+    return `
+      <div class="taxfree-status is-pending">
+        <strong>금액을 입력하면 면세 여부를 바로 계산합니다</strong>
+        <div class="small">기준: ${res.taxRate}% 세율 기준 세금 포함 ${formatJpy(res.thresholdIncludedJpy)} (세전 ¥5,000) 이상</div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="taxfree-status ${res.isEligible ? 'is-ok' : 'is-pending'}">
+      <strong>${
+        res.isEligible
+          ? `✅ 면세 충족! ${res.taxRate}% 소비세 ${formatJpy(res.savedTaxJpy)} (${formatKrw(res.savedTaxKrw)}) 절약`
+          : `📌 면세 기준(${formatJpy(res.thresholdIncludedJpy)})까지 ${formatJpy(res.shortfallJpy)} (${formatKrw(res.shortfallKrw)}) 더 담기`
+      }</strong>
+      <div class="small">${
+        res.isEligible
+          ? '여권 실물 제시 후 세전 금액으로 결제하거나 카운터 면세 환급을 받으세요.'
+          : '1회 합산 세전 ¥5,000 이상이어야 면세 적용됩니다.'
+      }</div>
+    </div>
+    <div class="taxfree-grid">
+      <div class="metric-box">
+        <div class="metric-label">${res.isEligible ? '면세 적용 결제액' : '현재 결제액'}</div>
+        <div class="metric-value" style="color:${res.isEligible ? 'var(--matcha)' : 'var(--text)'};">${formatJpy(res.payableJpy)}</div>
+        <div class="metric-sub">${formatKrw(res.payableKrw)}</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-label">세전 물품가 · 소비세(${res.taxRate}%)</div>
+        <div class="metric-value">${formatJpy(res.taxExcludedJpy)}</div>
+        <div class="metric-sub">세금 ${formatJpy(res.taxAmountJpy)} · ${formatKrw(res.taxExcludedKrw)}</div>
+      </div>
+    </div>
   `;
 }
 
@@ -617,27 +1146,149 @@ function renderBudgetTab(summary) {
     )
     .join('');
 
+  const extraCategories = [
+    '숙소(2박)',
+    '병원·마운자로',
+    '식비·편의점·간식',
+    '교통·ICOCA',
+    '쇼핑·기념품',
+    '기타',
+  ];
+
   const extraList = state.extraExpenses.length
     ? state.extraExpenses
-        .map(
-          (item) => `
-        <div class="list-item">
-          <div>
-            <strong>${escapeHtml(item.label)}</strong>
-            <div class="small muted">${escapeHtml(item.dayId.toUpperCase())} · ${escapeHtml(item.category)}${item.payer ? ` · 👤 ${escapeHtml(item.payer)}` : ''}</div>
-          </div>
-          <div class="input-row">
-            <span><strong>${formatJpy(item.amountJpy)}</strong> (1인 ${formatJpy(Math.round(item.amountJpy / count))})</span>
-            <button type="button" class="btn btn-sm btn-danger" data-action="remove-extra-expense" data-expense-id="${escapeHtml(item.id)}">삭제</button>
-          </div>
-        </div>
-      `,
-        )
+        .map((item) => {
+          if (editingExpenseId === item.id) {
+            const catOptions = extraCategories.includes(item.category)
+              ? extraCategories
+              : [item.category, ...extraCategories];
+            return `
+              <form class="expense-edit-form" data-form="edit-extra-expense" data-expense-id="${escapeHtml(item.id)}">
+                <label class="field-label">
+                  날짜
+                  <select name="dayId" class="select">
+                    ${TRIP_DATA.days
+                      .map((d) => `<option value="${escapeHtml(d.id)}" ${d.id === item.dayId ? 'selected' : ''}>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)})</option>`)
+                      .join('')}
+                  </select>
+                </label>
+                <label class="field-label">
+                  카테고리
+                  <select name="category" class="select">
+                    ${catOptions
+                      .map((cat) => `<option value="${escapeHtml(cat)}" ${cat === item.category ? 'selected' : ''}>${escapeHtml(cat)}</option>`)
+                      .join('')}
+                  </select>
+                </label>
+                <label class="field-label">
+                  결제자 (선택)
+                  <input type="text" name="payer" list="payer-name-list" class="input" value="${escapeHtml(item.payer || '')}" placeholder="비우면 공용 지출" />
+                </label>
+                <label class="field-label">
+                  항목명
+                  <input type="text" name="label" class="input" value="${escapeHtml(item.label)}" required />
+                </label>
+                <label class="field-label">
+                  금액 (JPY)
+                  <input type="number" name="amountJpy" class="input" min="1" step="10" value="${Number(item.amountJpy || 0)}" required />
+                </label>
+                <label class="checkbox-inline expense-edit-full">
+                  <input type="checkbox" name="isPersonal" value="1" ${item.isPersonal ? 'checked' : ''} />
+                  1인 개인 지출 (더치페이 정산 제외)
+                </label>
+                <div class="input-row expense-edit-full" style="justify-content:flex-end;">
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="cancel-edit-expense">취소</button>
+                  <button type="submit" class="btn btn-sm btn-primary">저장</button>
+                </div>
+              </form>
+            `;
+          }
+
+          const isPersonal = Boolean(item.isPersonal);
+          return `
+            <div class="list-item expense-item-card">
+              <div>
+                <div class="input-row" style="gap:6px;">
+                  <strong>${escapeHtml(item.label)}</strong>
+                  ${isPersonal ? '<span class="badge badge-amber">개인(정산 제외)</span>' : ''}
+                </div>
+                <div class="small muted">${escapeHtml(item.dayId.toUpperCase())} · ${escapeHtml(item.category)}${item.payer ? ` · 👤 ${escapeHtml(item.payer)}` : ''}</div>
+              </div>
+              <div class="expense-item-actions">
+                <span>
+                  <strong>${formatJpy(item.amountJpy)}</strong>
+                  ${
+                    isPersonal
+                      ? '<span class="small muted">(개인 · 정산 제외)</span>'
+                      : `<span class="small muted">(1인 ${formatJpy(Math.round(item.amountJpy / count))})</span>`
+                  }
+                </span>
+                <div class="input-row" style="gap:6px;">
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-extra-personal" data-expense-id="${escapeHtml(item.id)}">
+                    ${isPersonal ? '공용 전환' : '개인 제외'}
+                  </button>
+                  <button type="button" class="btn btn-sm btn-soft" data-action="edit-extra-expense" data-expense-id="${escapeHtml(item.id)}">✏️ 편집</button>
+                  <button type="button" class="btn btn-sm btn-danger" data-action="remove-extra-expense" data-expense-id="${escapeHtml(item.id)}">삭제</button>
+                </div>
+              </div>
+            </div>
+          `;
+        })
         .join('')
     : '<p class="small muted">숙소 2박 결제비, 병원 처방 추가비, 편의점·ICOCA 충전 내역을 여기에 기록하세요.</p>';
 
+  const savedCompanions = Array.isArray(state.settings?.companionNames) ? state.settings.companionNames : [];
   const payerNames = summary.payerSummary?.payerNames || [];
-  const payerListOptions = payerNames.map((name) => `<option value="${escapeHtml(name)}"></option>`).join('');
+  const quickChipNames = savedCompanions.length > 0 ? savedCompanions : payerNames;
+  const datalistNames = Array.from(new Set([...savedCompanions, ...payerNames]));
+  const payerListOptions = datalistNames.map((name) => `<option value="${escapeHtml(name)}"></option>`).join('');
+  const payerQuickChipsHtml = quickChipNames.length
+    ? `<div class="companion-chip-row" aria-label="동행자 빠른 선택">${quickChipNames
+        .map(
+          (name) =>
+            `<button type="button" class="btn btn-sm btn-ghost companion-chip" data-action="fill-payer-input" data-payer="${escapeHtml(name)}">👤 ${escapeHtml(name)}</button>`,
+        )
+        .join('')}</div>`
+    : '';
+  const transfers = computeSettlementTransfers(summary.byPayer, state.settings.exchangeRate);
+  const transferRowsHtml = transfers.length
+    ? transfers
+        .map(
+          (t) => `
+            <div class="transfer-row">
+              <strong>${escapeHtml(t.from)} → ${escapeHtml(t.to)}</strong>
+              <span><strong>${formatJpy(t.amountJpy)}</strong> <span class="small muted">(약 ${formatKrw(t.amountKrw)})</span></span>
+            </div>
+          `,
+        )
+        .join('')
+    : '<p class="small muted" style="margin:0;">결제자별 공용 지출이 쌓이면 최소 송금 경로가 자동 계산됩니다.</p>';
+  const balanceReport = computeTripBalanceReport(getActiveTripData(), state);
+  const balanceDaysHtml = balanceReport.days
+    .map((d) => {
+      const paceClass =
+        d.paceLabel === '여유' ? 'is-relaxed' : d.paceLabel === '빡빡' ? 'is-tight' : 'is-balanced';
+      const bufferText =
+        d.minBufferMin !== null
+          ? ` · 고정 일정 여유 ${d.minBufferMin >= 0 ? `+${d.minBufferMin}` : d.minBufferMin}분`
+          : '';
+      return `
+        <div class="balance-day-row">
+          <div>
+            <div class="input-row" style="gap:6px;">
+              <strong>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)})</strong>
+              <span class="badge pace-badge ${paceClass}">${escapeHtml(d.paceLabel)}</span>
+            </div>
+            <div class="small muted">${d.spotCount}곳 · 체류 ${d.totalDurationMin}분 + 이동 ${d.totalTransitMin}분 (총 ${d.totalActiveMin}분)${escapeHtml(bufferText)}</div>
+          </div>
+          <div style="text-align:right;">
+            <strong>${formatJpy(d.estimatedJpy)}</strong>
+            <div class="small muted">전체 예산의 ${d.sharePercent}%</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
   const byPayerHtml = summary.byPayer?.length
     ? summary.byPayer
         .map((p) => {
@@ -736,6 +1387,44 @@ function renderBudgetTab(summary) {
       </div>
     </section>
 
+    <section class="card taxfree-card" aria-label="돈키호테·드럭스토어 미니 면세 계산기">
+      <div class="input-row" style="justify-content:space-between;">
+        <h2 class="section-title" style="margin:0;">🧾 미니 면세 계산기 (돈키호테·쇼핑)</h2>
+        <span class="badge badge-accent">100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원</span>
+      </div>
+      <p class="small muted" style="margin:0;">세금 포함 가격(표시 합계)을 입력하면 면세 가능 금액(세전 ¥5,000 · 세후 ¥5,500/¥5,400)과 원화 환산액을 즉시 계산합니다.</p>
+      <div class="taxfree-rate-bar" role="group" aria-label="일본 소비세율 선택">
+        <button type="button" class="taxfree-rate-chip ${taxFreeRate === 10 ? 'is-active' : ''}" data-action="set-taxfree-rate" data-rate="10" aria-pressed="${taxFreeRate === 10}">
+          10% 일반 물품 (기준 ¥5,500)
+        </button>
+        <button type="button" class="taxfree-rate-chip ${taxFreeRate === 8 ? 'is-active' : ''}" data-action="set-taxfree-rate" data-rate="8" aria-pressed="${taxFreeRate === 8}">
+          8% 식품·음료 (기준 ¥5,400)
+        </button>
+      </div>
+      <div class="input-row">
+        <input
+          id="taxfree-amount-input"
+          type="number"
+          inputmode="numeric"
+          min="0"
+          step="100"
+          class="input input-inline"
+          aria-label="세금 포함 결제 금액 엔화"
+          placeholder="세금 포함 결제액 (예: 5500)"
+          value="${escapeHtml(taxFreeAmountInput)}"
+        />
+      </div>
+      <div class="quick-chips" aria-label="빠른 금액 입력">
+        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="5500">¥5,500</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="10000">¥10,000</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="15000">¥15,000</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="30000">¥30,000</button>
+        <button type="button" class="btn btn-sm btn-soft" data-action="set-taxfree-amount" data-amount="1000" data-mode="add">+¥1,000</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="">초기화</button>
+      </div>
+      <div id="taxfree-result" aria-live="polite">${renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate)}</div>
+    </section>
+
     <section class="card">
       <h2 class="section-title">${count}인 총액 & 1인당 정산 (100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원)</h2>
       <div class="summary-grid">
@@ -761,7 +1450,11 @@ function renderBudgetTab(summary) {
       <div class="split-highlight">
         <div>
           <strong class="small" style="color:var(--matcha);">🤝 1인당 더치페이 정산 (${count}명 기준)</strong>
-          <div class="small muted">1인 예산 ${formatJpy(summary.perPerson.budgetJpy)} (${formatKrw(summary.perPerson.budgetKrw)}) · 코스 예상 ${formatJpy(summary.perPerson.estimatedJpy)}</div>
+          <div class="small muted">1인 예산 ${formatJpy(summary.perPerson.budgetJpy)} (${formatKrw(summary.perPerson.budgetKrw)}) · 코스 예상 ${formatJpy(summary.perPerson.estimatedJpy)}${
+            summary.personalExpenseCount > 0
+              ? ` · 공용 ${formatJpy(summary.sharedSpentJpy)} 기준 N빵 (개인 ${summary.personalExpenseCount}건 ${formatJpy(summary.personalSpentJpy)} 제외)`
+              : ''
+          }</div>
         </div>
         <div style="text-align:right;">
           <strong style="font-size:1.05rem;">1인 실지출 ${formatJpy(summary.perPerson.spentJpy)}</strong>
@@ -784,7 +1477,11 @@ function renderBudgetTab(summary) {
       <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
         <div>
           <h2 class="section-title" style="margin-bottom:2px;">사용자별 지출 입력 & 합산</h2>
-          <p class="small muted" style="margin:0;">이름별 합계 ${formatJpy(summary.payerSummary.totalNamedJpy)} · ${count}명 평균 ${formatJpy(summary.payerSummary.avgShareJpy)} (${formatKrw(summary.payerSummary.avgShareKrw)})</p>
+          <p class="small muted" style="margin:0;">이름별 합계 ${formatJpy(summary.payerSummary.totalNamedJpy)} · ${count}명 평균 ${formatJpy(summary.payerSummary.avgShareJpy)} (${formatKrw(summary.payerSummary.avgShareKrw)})${
+            summary.personalExpenseCount > 0
+              ? ` · 개인(정산 제외) ${summary.personalExpenseCount}건 ${formatJpy(summary.personalSpentJpy)}`
+              : ''
+          }</p>
         </div>
       </div>
       <datalist id="payer-name-list">${payerListOptions}</datalist>
@@ -793,6 +1490,7 @@ function renderBudgetTab(summary) {
           사용자 이름
           <input type="text" name="payer" list="payer-name-list" class="input" placeholder="예: 병민, 민수, 준호" required />
         </label>
+        ${payerQuickChipsHtml ? `<div style="grid-column:1 / -1;">${payerQuickChipsHtml}</div>` : ''}
         <label class="field-label">
           사용 금액 (JPY)
           <input type="number" name="amountJpy" class="input" min="1" step="10" placeholder="예: 4500" required />
@@ -801,11 +1499,22 @@ function renderBudgetTab(summary) {
           간단 메모 (선택)
           <input type="text" name="label" class="input" placeholder="예: 라멘·하이볼, 택시" />
         </label>
+        <label class="checkbox-inline" style="grid-column:1 / -1;">
+          <input type="checkbox" name="isPersonal" value="1" />
+          1인 개인 지출 (더치페이 정산 제외)
+        </label>
         <div style="display:flex;align-items:flex-end;">
           <button type="submit" class="btn btn-matcha" style="width:100%;">+ 합산 추가</button>
         </div>
       </form>
       <div class="list-stack" style="margin-top:12px;">${byPayerHtml}</div>
+      <div class="settlement-transfer-box">
+        <div class="input-row" style="justify-content:space-between;align-items:center;">
+          <strong class="small">💸 최소 송금 더치페이 정산</strong>
+          <button type="button" class="btn btn-sm btn-soft" data-action="copy-kakao-settlement">💬 카톡 정산 복사</button>
+        </div>
+        <div class="list-stack">${transferRowsHtml}</div>
+      </div>
     </section>
 
     <section class="card">
@@ -816,6 +1525,19 @@ function renderBudgetTab(summary) {
     <section class="card">
       <h2 class="section-title">일자별 지출 요약</h2>
       <div class="list-stack">${dayRows}</div>
+    </section>
+
+    <section class="card balance-report-card" aria-label="일차별 동선 및 예산 밸런스 요약">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">⚖️ 일차별 동선 · 예산 밸런스</h2>
+          <p class="small muted" style="margin:2px 0 0;">총 코스 예상 ${formatJpy(balanceReport.totalEstimatedJpy)} · 일평균 ${formatJpy(balanceReport.avgDailyEstimatedJpy)}</p>
+        </div>
+        <span class="badge ${balanceReport.isConflictFree ? 'badge-matcha' : 'badge-danger'}">
+          ${balanceReport.isConflictFree ? '✓ 시간 충돌 0건' : `⚠️ 충돌 ${balanceReport.totalConflicts}건`}
+        </span>
+      </div>
+      <div class="list-stack">${balanceDaysHtml}</div>
     </section>
 
     <section class="card">
@@ -844,6 +1566,7 @@ function renderBudgetTab(summary) {
           결제자 이름 (선택)
           <input type="text" name="payer" list="payer-name-list" class="input" placeholder="비우면 공용 지출" />
         </label>
+        ${payerQuickChipsHtml ? `<div style="grid-column:1 / -1;">${payerQuickChipsHtml}</div>` : ''}
         <label class="field-label">
           내역
           <input type="text" name="label" class="input" placeholder="예: 3인 숙소 2박 결제, 보냉백" required />
@@ -851,6 +1574,10 @@ function renderBudgetTab(summary) {
         <label class="field-label">
           금액 (JPY)
           <input type="number" name="amountJpy" class="input" min="1" step="10" placeholder="예: 62000" required />
+        </label>
+        <label class="checkbox-inline" style="grid-column:1 / -1;">
+          <input type="checkbox" name="isPersonal" value="1" />
+          1인 개인 지출 (더치페이 정산 제외)
         </label>
         <div style="display:flex;align-items:flex-end;">
           <button type="submit" class="btn btn-primary" style="width:100%;">+ 지출 추가</button>
@@ -971,6 +1698,151 @@ function renderFlightTab() {
     .join('');
 
   const noticeList = (TRIP_DATA.clinicNotice || []).map((line) => `<li>${escapeHtml(line)}</li>`).join('');
+  const clinicProgress = computeClinicChecklistProgress(TRIP_DATA, state);
+  const checkedSet = new Set(state.checkedItems || []);
+  const clinicChecklistHtml = clinicProgress.total
+    ? `
+      <div class="clinic-checklist-box">
+        <div class="input-row" style="justify-content:space-between;margin-bottom:6px;">
+          <strong class="small">🩺 슬림클리닉 3단계 체크리스트 (준비·냉장·귀국)</strong>
+          <span class="badge badge-clinic">${clinicProgress.completed}/${clinicProgress.total} (${clinicProgress.percent}%)</span>
+        </div>
+        <div class="progress-track" style="margin-bottom:10px;">
+          <div class="progress-fill clinic" style="width:${clinicProgress.percent}%;"></div>
+        </div>
+        <div class="list-stack">
+          ${clinicProgress.stages
+            .map(
+              (group) => `
+                <div class="clinic-stage-group">
+                  <div class="clinic-stage-title">
+                    <span>${escapeHtml(group.stage)}</span>
+                    <span class="small muted">${group.completed}/${group.total}</span>
+                  </div>
+                  <div class="list-stack">
+                    ${group.items
+                      .map((item) => {
+                        const checked = checkedSet.has(item.id);
+                        return `
+                          <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
+                            <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
+                            <span>
+                              <div class="check-title">${escapeHtml(item.label)}</div>
+                              <div class="check-hint">${escapeHtml(item.hint)}</div>
+                            </span>
+                          </button>
+                        `;
+                      })
+                      .join('')}
+                  </div>
+                </div>
+              `,
+            )
+            .join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+function renderTransitPassComparisonCard(tripData, currentState) {
+  const comp = computeTransitPassComparison(tripData, currentState);
+  const { travelerCount, airport, city, combined } = comp;
+  const airportBestTag =
+    airport.expressSavingsTotalJpy > 0
+      ? `공항급행 시 ${travelerCount}인 ${formatJpy(airport.expressSavingsTotalJpy)} (${formatKrw(airport.expressSavingsTotalKrw)}) 절약`
+      : '구간 변동 없음';
+
+  const dayRowsHtml = city.days
+    .map((d) => {
+      const dayTypeLabel = d.isWeekend ? '주말/공휴일' : '평일';
+      const badgeHtml = d.recommendPass
+        ? `<span class="badge badge-matcha">1일권 추천 (1인 -${formatJpy(d.savingsPerPersonJpy)} · ${travelerCount}인 -${formatJpy(d.savingsTotalJpy)})</span>`
+        : d.icocaPerPersonJpy > 0
+          ? `<span class="badge">ICOCA 유리 (${formatJpy(d.icocaPerPersonJpy)} ≤ ${formatJpy(d.passPricePerPersonJpy)})</span>`
+          : '<span class="badge">지하철 0회 · ICOCA 유리</span>';
+
+      return `
+        <div class="transit-day-row ${d.recommendPass ? 'is-pass-best' : ''}">
+          <div>
+            <strong>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)})</strong>
+            <div class="small muted">지하철 ${d.subwayRideCount}회 · ICOCA 1인 ${formatJpy(d.icocaPerPersonJpy)} (${travelerCount}인 ${formatJpy(d.icocaTotalJpy)}) vs ${dayTypeLabel} 패스 1인 ${formatJpy(d.passPricePerPersonJpy)}</div>
+          </div>
+          ${badgeHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <section class="card transit-pass-card" aria-label="공항 및 시내 교통 패스 비교 계산기">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
+        <div>
+          <h2 class="section-title" style="margin-bottom:2px;">🚆 공항·시내 교통 패스 비교 계산 (${travelerCount}인 기준)</h2>
+          <p class="small muted" style="margin:0;">현재 일정(건너뛴 스팟·교통수단 선택)에 맞춰 라피트/급행과 ICOCA/메트로 1일권을 실시간 비교합니다.</p>
+        </div>
+        <span class="badge ${city.recommendationType === 'hybrid-pass' ? 'badge-matcha' : 'badge-accent'}">${escapeHtml(city.recommendationLabel)}</span>
+      </div>
+
+      <div class="transit-compare-grid">
+        <div class="transit-compare-box">
+          <div class="input-row" style="justify-content:space-between;">
+            <strong>✈️ 공항 철도 (간사이 T1 ↔ 난바 · ${airport.legCount}구간)</strong>
+            <span class="badge badge-accent">${escapeHtml(airportBestTag)}</span>
+          </div>
+          <div class="transit-compare-row">
+            <span>난카이 라피트</span>
+            <strong>1인 ${formatJpy(airport.rapitPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.rapitTotalJpy)} (${formatKrw(airport.rapitTotalKrw)})</strong>
+          </div>
+          <div class="transit-compare-row">
+            <span>난카이 공항급행</span>
+            <strong>1인 ${formatJpy(airport.expressPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.expressTotalJpy)} (${formatKrw(airport.expressTotalKrw)})</strong>
+          </div>
+          <div class="transit-compare-row">
+            <span class="muted">현재 일정 선택 합계</span>
+            <strong>1인 ${formatJpy(airport.currentSelectedPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.currentSelectedTotalJpy)} (${formatKrw(airport.currentSelectedTotalKrw)})</strong>
+          </div>
+        </div>
+
+        <div class="transit-compare-box ${city.savingsTotalJpy > 0 ? 'is-recommended' : ''}">
+          <div class="input-row" style="justify-content:space-between;">
+            <strong>🚇 오사카 시내 지하철 (ICOCA vs 메트로 1일권)</strong>
+            ${
+              city.savingsTotalJpy > 0
+                ? `<span class="badge badge-matcha">${travelerCount}인 ${formatJpy(city.savingsTotalJpy)} (${formatKrw(city.savingsTotalKrw)}) 절약</span>`
+                : '<span class="badge">추가 절약 없음</span>'
+            }
+          </div>
+          <div class="transit-compare-row">
+            <span>전 일차 ICOCA 개별 결제</span>
+            <strong>1인 ${formatJpy(city.icocaPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.icocaTotalJpy)} (${formatKrw(city.icocaTotalKrw)})</strong>
+          </div>
+          <div class="transit-compare-row">
+            <span>일차별 최적 패스 조합</span>
+            <strong>1인 ${formatJpy(city.optimalPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.optimalTotalJpy)} (${formatKrw(city.optimalTotalKrw)})</strong>
+          </div>
+          <div class="transit-compare-row">
+            <span class="muted">전 일차 1일권 구매 시</span>
+            <span class="muted">1인 ${formatJpy(city.allDaysPassPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.allDaysPassTotalJpy)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="transit-day-list">${dayRowsHtml}</div>
+
+      <div class="transit-total-banner">
+        <div class="transit-compare-row">
+          <span>라피트 + ICOCA 기준 총액</span>
+          <strong>1인 ${formatJpy(combined.rapitPlusIcocaPerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.rapitPlusIcocaTotalJpy)} (${formatKrw(combined.rapitPlusIcocaTotalKrw)})</strong>
+        </div>
+        <div class="transit-compare-row">
+          <span>최적 절약안 (공항급행 + 최적패스)</span>
+          <strong>1인 ${formatJpy(combined.bestValuePerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.bestValueTotalJpy)} (${formatKrw(combined.bestValueTotalKrw)})</strong>
+        </div>
+        <div class="small muted">최대 ${travelerCount}인 ${formatJpy(combined.maxSavingsTotalJpy)} (${formatKrw(combined.maxSavingsTotalKrw)}) 절감 가능 · 현재 공항 선택 기준 시내 최적 합계 ${formatJpy(combined.currentPlusOptimalTotalJpy)} (${formatKrw(combined.currentPlusOptimalTotalKrw)})</div>
+      </div>
+    </section>
+  `;
+}
 
   return `
     <section class="list-stack">
@@ -1042,6 +1914,8 @@ function renderFlightTab() {
       }
     </section>
 
+    ${renderTransitPassComparisonCard(getActiveTripData(), state)}
+
     <section class="card">
       <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
         <div>
@@ -1105,6 +1979,8 @@ function renderFlightTab() {
         <strong>⚠️ 병원 방문 · 냉장 보관 · 국내 반입 필수 확인</strong>
         <ul>${noticeList}</ul>
       </div>
+
+      ${clinicChecklistHtml}
 
       <div class="rec-grid">${recClinicCards}</div>
 
@@ -1191,8 +2067,90 @@ function renderChecklistTab() {
     .join('');
   const essentialsHtml = (qg.essentials || []).map((e) => `<li>${escapeHtml(e)}</li>`).join('');
   const clProgress = computeChecklistProgress(TRIP_DATA, state);
+  const travelerCount = Number(state?.settings?.travelerCount || 3);
+  const phraseCardsHtml = (TRIP_DATA.diningPhrases || [])
+    .map((rawPhrase) => {
+      const p = formatDiningPhrase(rawPhrase, travelerCount);
+      if (!p) return '';
+      return `
+        <button type="button" class="phrase-tile" data-action="open-phrase-overlay" data-phrase-id="${escapeHtml(p.id)}">
+          <div class="phrase-tile-head">
+            <span class="badge badge-accent">${escapeHtml(p.category)}</span>
+            <span aria-hidden="true">${escapeHtml(p.icon || '🗣️')}</span>
+          </div>
+          <strong class="phrase-tile-ko">${escapeHtml(p.ko)}</strong>
+          <span class="phrase-tile-jp">${escapeHtml(p.jp.replaceAll('\n', ' '))}</span>
+          <span class="small muted phrase-tile-pron">${escapeHtml(p.pron)}</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  const companions = Array.isArray(state.settings?.companionNames) ? state.settings.companionNames : [];
+  const ratePer100 = Math.round(Number(state.settings?.exchangeRate || 9.2) * 100);
+  const sosContacts = getEmergencySosContacts(TRIP_DATA, state);
+  const sosItemsHtml = sosContacts
+    .map(
+      (c) => `
+      <div class="sos-item" data-sos-id="${escapeHtml(c.id)}">
+        <div class="sos-head">
+          <div class="sos-title-wrap">
+            <span class="badge badge-accent">${escapeHtml(c.category)}</span>
+            <strong>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</strong>
+          </div>
+          ${c.phoneNote ? `<span class="small muted">${escapeHtml(c.phoneNote)}</span>` : ''}
+        </div>
+        ${
+          c.jpAddress
+            ? `<div class="sos-jp-addr" lang="ja">${escapeHtml(c.jpAddress)}</div>`
+            : c.koAddress
+              ? `<div class="small muted">${escapeHtml(c.koAddress)}</div>`
+              : ''
+        }
+        ${c.jpAddress && c.koAddress ? `<div class="small muted">${escapeHtml(c.koAddress)}</div>` : ''}
+        ${c.note ? `<div class="small muted">💡 ${escapeHtml(c.note)}</div>` : ''}
+        <div class="sos-actions">
+          ${
+            c.telHref
+              ? `<a class="btn btn-sm btn-primary sos-call-btn" href="${escapeHtml(c.telHref)}">📞 ${escapeHtml(c.phone)}</a>`
+              : `<span class="badge badge-clinic">📋 예약 확인서 내 번호 확인</span>`
+          }
+          <button
+            type="button"
+            class="btn btn-sm btn-soft"
+            data-action="copy-sos-text"
+            data-copy-text="${escapeHtml(c.copyText)}"
+            data-sos-name="${escapeHtml(c.name)}"
+          >📋 ${c.jpAddress ? '일본어 주소 복사' : '연락처 복사'}</button>
+        </div>
+      </div>
+    `,
+    )
+    .join('');
 
   return `
+    <section class="card phrase-card-section" aria-label="식당 카페 일본어 회화 카드">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">🗣️ 식당·카페 1탭 큰 글씨 일본어 회화</h2>
+          <p class="small muted" style="margin:2px 0 0;">카드를 누르면 직원에게 바로 보여줄 수 있는 전체화면 큰 일본어가 뜹니다.</p>
+        </div>
+        <span class="badge badge-accent">${travelerCount}명 기준</span>
+      </div>
+      <div class="phrase-grid">${phraseCardsHtml}</div>
+    </section>
+
+    <section class="card sos-card" aria-label="현지 긴급 SOS 및 일본어 주소 카드">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">🚨 현지 긴급 SOS · 일본어 주소</h2>
+          <p class="small muted" style="margin:2px 0 0;">긴급 통화(110·119·영사관·호텔) 및 택시 기사님용 일본어 주소 1탭 복사</p>
+        </div>
+        <span class="badge badge-accent">현장 1탭</span>
+      </div>
+      <div class="sos-list">${sosItemsHtml}</div>
+    </section>
+
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <div>
@@ -1220,6 +2178,46 @@ function renderChecklistTab() {
       </div>
     </section>
 
+    <section class="card trip-settings-card" aria-label="여행 기본 설정 및 동행자 이름">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">⚙️ 여행 설정 · 동행자 프리셋</h2>
+          <p class="small muted" style="margin:2px 0 0;">동행자 이름을 저장하면 예산·정산 1탭 선택과 최소 송금 계산에 바로 반영됩니다.</p>
+        </div>
+        ${renderStorageBadge()}
+      </div>
+      <form class="form-grid" data-form="integrated-settings">
+        <label class="field-label">
+          여행 인원 (명)
+          <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${travelerCount}" required />
+        </label>
+        <label class="field-label">
+          100엔당 원화 (KRW)
+          <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
+        </label>
+        <label class="field-label">
+          ${travelerCount}인 총 여행 예산 (JPY)
+          <input type="number" name="totalBudgetJpy" class="input" min="0" step="1000" value="${state.settings.totalBudgetJpy}" required />
+        </label>
+        <label class="field-label">
+          동행자 1
+          <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
+        </label>
+        <label class="field-label">
+          동행자 2
+          <input type="text" name="companion2" class="input" placeholder="예: 민수" value="${escapeHtml(companions[1] || '')}" />
+        </label>
+        <label class="field-label">
+          동행자 3
+          <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
+        </label>
+        <div class="input-row" style="grid-column:1 / -1;justify-content:space-between;">
+          <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 온보딩 다시 보기</button>
+          <button type="submit" class="btn btn-primary">설정 저장</button>
+        </div>
+      </form>
+    </section>
+
     <section class="card">
       <h2 class="section-title">데이터 백업 · 복원 · 초기화</h2>
       <p class="small muted">모든 체크·지출·Plan B·숙소·병원 기록은 이 브라우저에 자동 저장됩니다. 일행 3명이 같은 일정/정산을 나눌 때 JSON으로 내보낼 수 있습니다.</p>
@@ -1234,9 +2232,13 @@ function renderChecklistTab() {
           <input type="file" accept="application/json,.json" id="import-file-input" class="input" />
         </label>
         <textarea name="jsonText" id="import-json-text" class="textarea" placeholder='여기에 백업 JSON을 붙여넣고 "복원 적용"을 누르세요.'></textarea>
-        <div class="input-row" style="justify-content:space-between;">
+        <div class="input-row" style="justify-content:flex-start;">
           <button type="submit" class="btn btn-matcha">복원 적용</button>
-          <button type="button" class="btn btn-danger" data-action="reset-all">기록 전체 초기화</button>
+        </div>
+        <div class="reset-actions-grid" aria-label="기록 선택 초기화">
+          <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="visits">방문 기록만 초기화</button>
+          <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="expenses">지출 내역만 초기화</button>
+          <button type="button" class="btn btn-danger" data-action="open-reset-modal" data-reset-scope="all">전체 초기화</button>
         </div>
       </form>
     </section>
@@ -1400,24 +2402,234 @@ function renderPlanBSheet() {
   planBSheetEl.classList.remove('hidden');
 }
 
-function render() {
-  syncHashToTab(state.activeTab);
-  const activeData = getActiveTripData();
-  const summary = computeSummary(activeData, state);
-  renderHeaderChips(summary);
-  renderNav();
+function renderResetConfirmModal() {
+  if (!resetModalEl || !resetModalTitleEl || !resetModalBodyEl) return;
+  if (!pendingResetScope) {
+    resetModalEl.classList.add('hidden');
+    return;
+  }
+  const summary = getResetImpactSummary(state, pendingResetScope);
+  resetModalTitleEl.textContent = summary.title;
+  resetModalBodyEl.innerHTML = `
+    <div class="modal-summary-box">
+      <strong>⚠️ 삭제·초기화되는 항목</strong>
+      <ul>${summary.deleteItems.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+    </div>
+    <div class="modal-preserve-box">
+      <strong>✓ 유지·안내</strong>
+      <ul>${summary.preserveItems.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+    </div>
+  `;
+  resetModalEl.classList.remove('hidden');
+}
 
-  if (state.activeTab === 'schedule') {
-    mainEl.innerHTML = renderScheduleTab(summary);
-  } else if (state.activeTab === 'budget') {
-    mainEl.innerHTML = renderBudgetTab(summary);
-  } else if (state.activeTab === 'flight') {
-    mainEl.innerHTML = renderFlightTab();
-  } else {
-    mainEl.innerHTML = renderChecklistTab();
+function ensurePhraseOverlayEl() {
+  if (typeof document === 'undefined') return null;
+  let overlayEl = document.getElementById('phrase-overlay');
+  if (!overlayEl) {
+    overlayEl = document.createElement('div');
+    overlayEl.id = 'phrase-overlay';
+    overlayEl.className = 'phrase-overlay hidden';
+    overlayEl.setAttribute('role', 'dialog');
+    overlayEl.setAttribute('aria-modal', 'true');
+    overlayEl.setAttribute('aria-label', '큰 글씨 일본어 회화 카드');
+    document.body.appendChild(overlayEl);
+  }
+  return overlayEl;
+}
+
+function renderPhraseOverlay() {
+  const overlayEl = ensurePhraseOverlayEl();
+  if (!overlayEl) return;
+  if (!activePhraseId) {
+    overlayEl.classList.add('hidden');
+    return;
   }
 
-  renderPlanBSheet();
+  const travelerCount = Number(state?.settings?.travelerCount || 3);
+  const phrases = (TRIP_DATA.diningPhrases || [])
+    .map((item) => formatDiningPhrase(item, travelerCount))
+    .filter(Boolean);
+  const active = phrases.find((p) => p.id === activePhraseId) || phrases[0];
+  if (!active) {
+    overlayEl.classList.add('hidden');
+    return;
+  }
+
+  const chipsHtml = phrases
+    .map((p) => {
+      const isCurrent = p.id === active.id;
+      return `<button type="button" class="btn btn-sm ${isCurrent ? 'btn-primary' : 'btn-ghost'}" data-action="open-phrase-overlay" data-phrase-id="${escapeHtml(p.id)}">${escapeHtml(p.icon || '')} ${escapeHtml(p.ko)}</button>`;
+    })
+    .join('');
+
+  overlayEl.innerHTML = `
+    <div class="phrase-overlay-backdrop" data-action="close-phrase-overlay"></div>
+    <div class="phrase-overlay-panel">
+      <div class="input-row" style="justify-content:space-between;align-items:center;">
+        <div class="input-row" style="gap:6px;">
+          <span class="badge badge-accent">${escapeHtml(active.category)}</span>
+          <strong>${escapeHtml(active.ko)}</strong>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="close-phrase-overlay">✕ 닫기</button>
+      </div>
+      <div class="phrase-overlay-jp" lang="ja">${escapeHtml(active.jp)}</div>
+      <div class="phrase-overlay-pron">발음: ${escapeHtml(active.pron)}</div>
+      ${active.note ? `<p class="small muted" style="margin:0;text-align:center;">💡 ${escapeHtml(active.note)}</p>` : ''}
+      <div class="phrase-overlay-chips" role="group" aria-label="다른 회화 바로 전환">${chipsHtml}</div>
+    </div>
+  `;
+  overlayEl.classList.remove('hidden');
+}
+
+function updateJumpNowFab() {
+  if (!jumpNowFabEl) return;
+  if (state.activeTab !== 'schedule' || planBSheetSpotId || pendingResetScope || activePhraseId) {
+    jumpNowFabEl.classList.add('hidden');
+    return;
+  }
+  const activeData = getActiveTripData();
+  const nowInfo = getNowSpot(activeData, state);
+  const nowCardEl = document.querySelector('.now-card');
+  if (!nowInfo || !nowCardEl) {
+    jumpNowFabEl.classList.add('hidden');
+    return;
+  }
+  const rect = nowCardEl.getBoundingClientRect();
+  jumpNowFabEl.classList.toggle('hidden', rect.bottom >= 64);
+}
+
+function readFallbackStateJson() {
+  try {
+    return exportStateJson(state);
+  } catch {
+    try {
+      return (typeof window !== 'undefined' && window.localStorage?.getItem(STORAGE_KEY)) || '{}';
+    } catch {
+      return '{}';
+    }
+  }
+}
+
+function renderFatalErrorFallback(err) {
+  if (hasFatalRenderError) return;
+  hasFatalRenderError = true;
+  if (countdownIntervalId !== null && typeof window !== 'undefined') {
+    window.clearInterval(countdownIntervalId);
+    countdownIntervalId = null;
+  }
+  if (recentTimeShiftTimer) {
+    clearTimeout(recentTimeShiftTimer);
+    recentTimeShiftTimer = null;
+  }
+
+  const rawErrorText =
+    err instanceof Error
+      ? err.stack || err.message || String(err)
+      : typeof err === 'string'
+        ? err
+        : String(err || '알 수 없는 화면 오류가 발생했습니다.');
+
+  const host =
+    mainEl ||
+    (typeof document !== 'undefined' ? document.getElementById('app-main') || document.body : null);
+  if (!host) return;
+
+  host.innerHTML = `
+    <section class="fatal-error-card" role="alert">
+      <h2>⚠️ 화면 표시 중 오류가 발생했습니다</h2>
+      <p class="small">입력한 여행 기록은 브라우저 저장소에 안전하게 남아 있습니다. 먼저 아래 버튼으로 백업 JSON을 복사한 뒤 안전 새로고침을 실행해 주세요.</p>
+      <pre class="fatal-error-detail">${escapeHtml(rawErrorText)}</pre>
+      <div class="fatal-error-actions">
+        <button type="button" id="fatal-copy-json-btn" class="btn btn-soft">📋 현재 데이터 JSON 복사</button>
+        <button type="button" id="fatal-reload-btn" class="btn btn-primary">🔄 안전 새로고침</button>
+      </div>
+      <p id="fatal-copy-status" class="small muted" role="status"></p>
+    </section>
+  `;
+
+  const copyBtn = document.getElementById('fatal-copy-json-btn');
+  const reloadBtn = document.getElementById('fatal-reload-btn');
+  const statusEl = document.getElementById('fatal-copy-status');
+
+  if (copyBtn) {
+    copyBtn.addEventListener('click', () => {
+      const jsonText = readFallbackStateJson();
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard
+          .writeText(jsonText)
+          .then(() => {
+            if (statusEl) statusEl.textContent = '백업 JSON을 클립보드에 복사했습니다.';
+          })
+          .catch(() => {
+            window.prompt('아래 백업 JSON을 복사해 보관하세요.', jsonText);
+            if (statusEl) statusEl.textContent = '복사 창에서 백업 JSON을 확인해 주세요.';
+          });
+      } else {
+        window.prompt('아래 백업 JSON을 복사해 보관하세요.', jsonText);
+        if (statusEl) statusEl.textContent = '복사 창에서 백업 JSON을 확인해 주세요.';
+      }
+    });
+  }
+
+  if (reloadBtn) {
+    reloadBtn.addEventListener('click', () => {
+      window.location.reload();
+    });
+  }
+}
+
+function render() {
+  if (hasFatalRenderError) return;
+  try {
+    syncHashToTab(state.activeTab, state.activeDayId);
+    const activeData = getActiveTripData();
+    const summary = computeSummary(activeData, state);
+    renderHeaderChips(summary);
+    renderNav();
+
+    const bannerHtml = renderStorageStatusBanner();
+    if (state.activeTab === 'schedule') {
+      mainEl.innerHTML = bannerHtml + renderScheduleTab(summary);
+    } else if (state.activeTab === 'budget') {
+      mainEl.innerHTML = bannerHtml + renderBudgetTab(summary);
+    } else if (state.activeTab === 'flight') {
+      mainEl.innerHTML = bannerHtml + renderFlightTab();
+    } else {
+      mainEl.innerHTML = bannerHtml + renderChecklistTab();
+    }
+
+    renderPlanBSheet();
+    renderResetConfirmModal();
+    renderPhraseOverlay();
+    updateJumpNowFab();
+    recentCompletedSpotId = null;
+    recentPromotedNowSpotId = null;
+  } catch (err) {
+    renderFatalErrorFallback(err);
+  }
+}
+
+function fallbackCopySos(copyText, sosName) {
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = copyText;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    document.body.removeChild(textarea);
+    if (ok) {
+      showToast(`📋 ${sosName} 정보를 복사했습니다.`);
+      return;
+    }
+  } catch {
+    // ignore and fall through to guidance toast
+  }
+  showToast('클립보드 복사를 지원하지 않는 환경입니다. 화면의 주소를 길게 눌러 복사해 주세요.');
 }
 
 document.addEventListener('click', (event) => {
@@ -1435,10 +2647,11 @@ document.addEventListener('click', (event) => {
   const { action } = actionEl.dataset;
 
   if (action === 'copy-page-link') {
+    const dayNum = getDayQueryNumber(state.activeDayId);
     const shareUrl =
       window.location.protocol === 'file:'
-        ? `https://bbororo52.github.io/osaka-2n3d-trip-mate/#${state.activeTab}`
-        : window.location.href;
+        ? `https://bbororo52.github.io/osaka-2n3d-trip-mate/?day=${dayNum}#${state.activeTab}`
+        : `${window.location.origin}${buildAppRelativeUrl(state.activeTab, state.activeDayId)}`;
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard
         .writeText(shareUrl)
@@ -1452,8 +2665,182 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'copy-kakao-notice') {
+    const noticeText = formatKakaoScheduleNotice(getActiveTripData(), state);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard
+        .writeText(noticeText)
+        .then(() => showToast('카톡 일정 공지를 복사했습니다!'))
+        .catch(() => {
+          window.prompt('아래 일정을 복사해 카톡에 붙여넣으세요.', noticeText);
+        });
+    } else {
+      window.prompt('아래 일정을 복사해 카톡에 붙여넣으세요.', noticeText);
+    }
+    return;
+  }
+
+  if (action === 'delete-custom-spot') {
+    const { dayId, spotId } = actionEl.dataset;
+    const activeData = getActiveTripData();
+    const targetDay = activeData.days.find((d) => d.id === dayId);
+    if (planBSheetSpotId === spotId) {
+      planBSheetSpotId = null;
+    }
+    openSpotDrawers.delete(spotId);
+    openSpotDetails.delete(spotId);
+    commitScheduleChangeWithDiff(
+      spotId,
+      removeCustomAddedSpot(state, dayId, spotId, targetDay?.spots || null),
+      '직접 추가한 스팟을 삭제했습니다.',
+    );
+    return;
+  }
+
   if (action === 'go-flight-tab') {
     switchTab('flight');
+    return;
+  }
+
+  if (action === 'go-budget-tab') {
+    switchTab('budget');
+    return;
+  }
+
+  if (action === 'dismiss-quick-guide') {
+    commitState(
+      dismissQuickGuide(state, true),
+      '빠른 안내를 닫았습니다. 체크·설정 탭에서 언제든 다시 열 수 있습니다.',
+    );
+    return;
+  }
+
+  if (action === 'reopen-quick-guide') {
+    commitState(
+      setActiveTab(dismissQuickGuide(state, false), 'schedule'),
+      '일정 탭 상단에 빠른 온보딩을 다시 표시했습니다.',
+    );
+    return;
+  }
+
+  if (action === 'fill-payer-input') {
+    const form = actionEl.closest('form');
+    const payerInput = form?.querySelector('input[name="payer"]');
+    if (payerInput) {
+      payerInput.value = actionEl.dataset.payer || '';
+      payerInput.focus();
+    }
+    return;
+  }
+
+  if (action === 'copy-kakao-settlement') {
+    const noticeText = formatKakaoSettlementNotice(getActiveTripData(), state);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard
+        .writeText(noticeText)
+        .then(() => showToast('카톡 정산 요약을 복사했습니다!'))
+        .catch(() => {
+          window.prompt('아래 정산 요약을 복사해 카톡에 붙여넣으세요.', noticeText);
+        });
+    } else {
+      window.prompt('아래 정산 요약을 복사해 카톡에 붙여넣으세요.', noticeText);
+    }
+    return;
+  }
+
+  if (action === 'copy-sos-text') {
+    const copyText = actionEl.dataset.copyText || '';
+    const sosName = actionEl.dataset.sosName || '긴급 정보';
+    if (!copyText) {
+      showToast('복사할 주소·연락처 정보가 없습니다.');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard
+        .writeText(copyText)
+        .then(() => showToast(`📋 ${sosName} 정보를 복사했습니다.`))
+        .catch(() => fallbackCopySos(copyText, sosName));
+    } else {
+      fallbackCopySos(copyText, sosName);
+    }
+    return;
+  }
+
+  if (action === 'request-gps') {
+    if (typeof navigator === 'undefined' || !navigator.geolocation || typeof navigator.geolocation.getCurrentPosition !== 'function') {
+      gpsState = {
+        status: 'error',
+        coords: null,
+        updatedAt: null,
+        error: '이 브라우저는 GPS 위치 기능을 지원하지 않습니다.',
+      };
+      render();
+      return;
+    }
+    gpsState = { ...gpsState, status: 'loading', error: '' };
+    render();
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        gpsState = {
+          status: 'ready',
+          coords: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+          updatedAt: Date.now(),
+          error: '',
+        };
+        render();
+        showToast('현재 위치 기준 거리와 가장 가까운 일정을 계산했습니다.');
+      },
+      (err) => {
+        const msg =
+          err && err.code === 1
+            ? '위치 권한이 거부되어 거리를 계산할 수 없습니다.'
+            : err && err.code === 3
+              ? '위치 확인 시간이 초과되었습니다. 실외에서 다시 시도해 주세요.'
+              : '현재 위치를 가져올 수 없습니다.';
+        gpsState = { status: 'error', coords: null, updatedAt: null, error: msg };
+        render();
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 },
+    );
+    return;
+  }
+
+  if (action === 'clear-gps') {
+    gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
+    render();
+    return;
+  }
+
+  if (action === 'toggle-past-spots') {
+    const { dayId } = actionEl.dataset;
+    if (dayId) {
+      if (expandedPastDays.has(dayId)) {
+        expandedPastDays.delete(dayId);
+      } else {
+        expandedPastDays.add(dayId);
+      }
+      render();
+    }
+    return;
+  }
+
+  if (action === 'set-view-mode') {
+    isCompactView = actionEl.dataset.mode !== 'detailed';
+    render();
+    return;
+  }
+
+  if (action === 'dismiss-storage-banner') {
+    storageHealth.bannerDismissed = true;
+    render();
+    return;
+  }
+
+  if (action === 'undo-last-action') {
+    if (!lastUndoSnapshot || !lastUndoSnapshot.prevState) return;
+    const prevState = lastUndoSnapshot.prevState;
+    lastUndoSnapshot = null;
+    commitState(prevState, '방금 변경을 되돌렸습니다.');
     return;
   }
 
@@ -1484,6 +2871,9 @@ document.addEventListener('click', (event) => {
     if (dayId !== recentTimeShiftDayId) {
       clearRecentTimeShifts();
     }
+    if (state.completedSpotIds.includes(spotId) || state.skippedSpotIds.includes(spotId)) {
+      expandedPastDays.add(dayId);
+    }
     openSpotDrawers.add(spotId);
     commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId));
     const target = document.getElementById(`spot-card-${spotId}`);
@@ -1496,14 +2886,33 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-complete') {
     const { spotId } = actionEl.dataset;
     const wasDone = state.completedSpotIds.includes(spotId);
-    commitState(toggleSpotComplete(state, spotId), wasDone ? '완료 체크를 해제했습니다.' : '방문 완료! 다음 순서가 자동 갱신됩니다.');
+    const activeData = getActiveTripData();
+    const prevNowId = getNowSpot(activeData, state)?.spot?.id || null;
+    const nextState = toggleSpotComplete(state, spotId);
+    const nextNowId = getNowSpot(activeData, nextState)?.spot?.id || null;
+    if (!wasDone) {
+      recentCompletedSpotId = spotId;
+      if (nextNowId && nextNowId !== prevNowId) {
+        recentPromotedNowSpotId = nextNowId;
+      }
+    }
+    commitState(
+      nextState,
+      wasDone ? '완료 체크를 해제했습니다.' : '방문 완료! 다음 순서가 자동 갱신됩니다.',
+      { undoable: true },
+    );
     return;
   }
 
   if (action === 'toggle-skip') {
     const { spotId } = actionEl.dataset;
     const wasSkipped = state.skippedSpotIds.includes(spotId);
-    commitScheduleChangeWithDiff(spotId, toggleSpotSkip(state, spotId), wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시했습니다.');
+    commitScheduleChangeWithDiff(
+      spotId,
+      toggleSpotSkip(state, spotId),
+      wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시했습니다.',
+      { undoable: true },
+    );
     return;
   }
 
@@ -1535,6 +2944,29 @@ document.addEventListener('click', (event) => {
       spotId,
       selectSpotTransit(state, spotId, transitId || null),
       '이동 수단을 변경해 금액과 시간표를 재계산했습니다.',
+    );
+    return;
+  }
+
+  if (action === 'set-now-spot') {
+    const { spotId } = actionEl.dataset;
+    commitState(setManualNowSpot(state, spotId), '선택한 스팟을 현재 일정(Now)으로 지정했습니다.');
+    return;
+  }
+
+  if (action === 'clear-now-spot') {
+    commitState(clearManualNowSpot(state), '자동 순서 기준 현재 일정으로 복귀했습니다.');
+    return;
+  }
+
+  if (action === 'reset-day-order') {
+    const { dayId } = actionEl.dataset;
+    const targetDay = getActiveTripData().days.find((d) => d.id === dayId);
+    const anchorId = (targetDay ? getDayAllSpots(targetDay, state)[0]?.id : '') || '';
+    commitScheduleChangeWithDiff(
+      anchorId,
+      resetDaySpotOrder(state, dayId),
+      '일정 순서를 기본 추천 순서로 초기화했습니다.',
     );
     return;
   }
@@ -1577,27 +3009,73 @@ document.addEventListener('click', (event) => {
       spotId,
       toggleSpotSkip(state, spotId),
       wasSkipped ? '일정을 복구하고 시각·동선을 재계산했습니다.' : '일정을 뺐습니다. 이후 시각·동선·예산이 자동 조정됩니다.',
+      { undoable: true },
     );
     return;
   }
 
   if (action === 'add-spot-chip') {
     const { spotId, amount } = actionEl.dataset;
+    delete spotExpenseErrors[spotId];
+    delete spotExpenseDrafts[spotId];
     const current = Number(state.spotExpenses[spotId] || 0);
     const nextAmount = current + Number(amount || 0);
-    commitState(setSpotExpense(state, spotId, nextAmount), `지출 ${formatJpy(nextAmount)} 기록됨`);
+    commitState(setSpotExpense(state, spotId, nextAmount), `지출 ${formatJpy(nextAmount)} 기록됨`, { undoable: true });
     return;
   }
 
   if (action === 'use-estimated-expense') {
     const { spotId, amount } = actionEl.dataset;
+    delete spotExpenseErrors[spotId];
+    delete spotExpenseDrafts[spotId];
     const nextAmount = Number(amount || 0);
-    commitState(setSpotExpense(state, spotId, nextAmount), `예상 금액 ${formatJpy(nextAmount)} 반영됨`);
+    commitState(setSpotExpense(state, spotId, nextAmount), `예상 금액 ${formatJpy(nextAmount)} 반영됨`, { undoable: true });
+    return;
+  }
+
+  if (action === 'open-phrase-overlay') {
+    activePhraseId = actionEl.dataset.phraseId || null;
+    renderPhraseOverlay();
+    updateJumpNowFab();
+    return;
+  }
+
+  if (action === 'close-phrase-overlay') {
+    activePhraseId = null;
+    renderPhraseOverlay();
+    updateJumpNowFab();
+    return;
+  }
+
+  if (action === 'edit-extra-expense') {
+    editingExpenseId = actionEl.dataset.expenseId || null;
+    render();
+    return;
+  }
+
+  if (action === 'cancel-edit-expense') {
+    editingExpenseId = null;
+    render();
+    return;
+  }
+
+  if (action === 'toggle-extra-personal') {
+    const expenseId = actionEl.dataset.expenseId;
+    const target = state.extraExpenses.find((item) => item.id === expenseId);
+    const nextIsPersonal = target ? !Boolean(target.isPersonal) : true;
+    commitState(
+      toggleExtraExpensePersonal(state, expenseId),
+      nextIsPersonal ? '1인 개인 지출로 전환해 정산에서 제외했습니다.' : '공용 지출로 전환해 N빵 정산에 포함했습니다.',
+    );
     return;
   }
 
   if (action === 'remove-extra-expense') {
-    commitState(removeExtraExpense(state, actionEl.dataset.expenseId), '추가 지출을 삭제했습니다.');
+    const expenseId = actionEl.dataset.expenseId;
+    if (editingExpenseId === expenseId) {
+      editingExpenseId = null;
+    }
+    commitState(removeExtraExpense(state, expenseId), '추가 지출을 삭제했습니다.');
     return;
   }
 
@@ -1625,6 +3103,39 @@ document.addEventListener('click', (event) => {
     const rec = (TRIP_DATA.recommendedClinics || []).find((item) => item.id === actionEl.dataset.recId);
     if (rec) {
       commitState(applyRecommendedClinic(state, rec), `${rec.name} 정보를 병원 폼에 입력했습니다.`);
+    }
+    return;
+  }
+
+  if (action === 'set-taxfree-rate') {
+    taxFreeRate = Number(actionEl.dataset.rate) === 8 ? 8 : 10;
+    for (const btn of document.querySelectorAll('[data-action="set-taxfree-rate"]')) {
+      const active = Number(btn.dataset.rate) === taxFreeRate;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    const resultEl = document.getElementById('taxfree-result');
+    if (resultEl) {
+      resultEl.innerHTML = renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate);
+    }
+    return;
+  }
+
+  if (action === 'set-taxfree-amount') {
+    const rawAmt = actionEl.dataset.amount ?? '';
+    if (actionEl.dataset.mode === 'add') {
+      const current = Math.max(0, Number(taxFreeAmountInput) || 0);
+      taxFreeAmountInput = String(current + Number(rawAmt || 0));
+    } else {
+      taxFreeAmountInput = String(rawAmt);
+    }
+    const inputEl = document.getElementById('taxfree-amount-input');
+    if (inputEl) {
+      inputEl.value = taxFreeAmountInput;
+    }
+    const resultEl = document.getElementById('taxfree-result');
+    if (resultEl) {
+      resultEl.innerHTML = renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate);
     }
     return;
   }
@@ -1662,18 +3173,83 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (action === 'reset-all') {
-    if (window.confirm('완료 체크, 지출, Plan B, 숙소·병원·예약 입력값을 모두 초기화할까요?')) {
-      clearRecentTimeShifts();
-      openSpotDrawers.clear();
-      openSpotDetails.clear();
-      for (const k of Object.keys(tabScrollPositions)) {
-        delete tabScrollPositions[k];
-      }
-      showSecretEditForm = false;
-      storage.clear();
-      commitState(resetTripState(TRIP_DATA), '모든 여행 기록을 초기화했습니다.');
+  if (action === 'jump-to-now') {
+    const activeData = getActiveTripData();
+    const nowInfo = getNowSpot(activeData, state);
+    if (!nowInfo) {
+      updateJumpNowFab();
+      return;
     }
+    const scrollToTarget = () => {
+      const target = document.getElementById(`spot-card-${nowInfo.spot.id}`) || document.querySelector('.now-card');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    };
+    if (state.activeDayId !== nowInfo.dayId) {
+      clearRecentTimeShifts();
+      commitState(setActiveDay(state, nowInfo.dayId));
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(scrollToTarget);
+      } else {
+        scrollToTarget();
+      }
+    } else {
+      scrollToTarget();
+    }
+    return;
+  }
+
+  if (action === 'open-reset-modal') {
+    pendingResetScope = actionEl.dataset.resetScope || 'all';
+    renderResetConfirmModal();
+    updateJumpNowFab();
+    return;
+  }
+
+  if (action === 'close-reset-modal') {
+    pendingResetScope = null;
+    renderResetConfirmModal();
+    updateJumpNowFab();
+    return;
+  }
+
+  if (action === 'confirm-reset') {
+    const scope = pendingResetScope || 'all';
+    pendingResetScope = null;
+    if (scope === 'visits') {
+      clearRecentTimeShifts();
+      commitState(resetVisitsOnly(state), '방문 완료·건너뜀·수동 Now 기록을 초기화했습니다.');
+      return;
+    }
+    if (scope === 'expenses') {
+      editingExpenseId = null;
+      commitState(resetExpensesOnly(state), '스팟 및 추가 지출 내역을 초기화했습니다.');
+      return;
+    }
+    activeDrag = null;
+    activePhraseId = null;
+    editingExpenseId = null;
+    lastUndoSnapshot = null;
+    expandedPastDays.clear();
+    for (const k of Object.keys(spotExpenseErrors)) delete spotExpenseErrors[k];
+    for (const k of Object.keys(spotExpenseDrafts)) delete spotExpenseDrafts[k];
+    clearRecentTimeShifts();
+    openSpotDrawers.clear();
+    openSpotDetails.clear();
+    for (const k of Object.keys(tabScrollPositions)) {
+      delete tabScrollPositions[k];
+    }
+    showSecretEditForm = false;
+    storage.clear();
+    commitState(resetTripState(TRIP_DATA), '모든 여행 기록을 초기화했습니다.');
+    return;
+  }
+
+  if (action === 'reset-all') {
+    pendingResetScope = 'all';
+    renderResetConfirmModal();
+    updateJumpNowFab();
   }
 });
 
@@ -1685,10 +3261,43 @@ document.addEventListener('submit', (event) => {
   const formType = form.dataset.form;
   const formData = new FormData(form);
 
+  if (formType === 'add-custom-spot') {
+    const { dayId } = form.dataset;
+    const name = String(formData.get('name') || '').trim();
+    if (!name) {
+      showToast('추가할 장소 이름을 입력해 주세요.');
+      return;
+    }
+    const nextState = addCustomAddedSpot(state, dayId, {
+      name,
+      spotType: String(formData.get('spotType') || 'restaurant'),
+      time: String(formData.get('time') || ''),
+      durationMin: Number(formData.get('durationMin') || 45),
+      estimatedJpy: Number(formData.get('estimatedJpy') || 0),
+      mapQuery: String(formData.get('mapQuery') || ''),
+    });
+    commitState(nextState, '새 스팟을 일정에 추가했습니다.');
+    return;
+  }
+
   if (formType === 'spot-expense') {
     const { spotId } = form.dataset;
-    const rawAmount = formData.get('amountJpy');
-    commitState(setSpotExpense(state, spotId, rawAmount), Number(rawAmount) > 0 ? '스팟 지출을 저장했습니다.' : '스팟 지출을 비웠습니다.');
+    const rawAmount = String(formData.get('amountJpy') ?? '');
+    const validation = validateSpotExpenseInput(rawAmount);
+    if (!validation.ok) {
+      spotExpenseErrors[spotId] = validation.error;
+      spotExpenseDrafts[spotId] = rawAmount;
+      render();
+      return;
+    }
+    delete spotExpenseErrors[spotId];
+    delete spotExpenseDrafts[spotId];
+    const nextAmount = validation.valueJpy || 0;
+    commitState(
+      setSpotExpense(state, spotId, nextAmount),
+      validation.isEmpty ? '스팟 지출을 비웠습니다.' : `스팟 지출 ${formatJpy(validation.valueJpy)}을 저장했습니다.`,
+      { undoable: true },
+    );
     return;
   }
 
@@ -1725,26 +3334,53 @@ document.addEventListener('submit', (event) => {
     const payer = String(formData.get('payer') || '').trim();
     const label = String(formData.get('label') || '').trim();
     const amountJpy = formData.get('amountJpy');
+    const isPersonal = Boolean(formData.get('isPersonal'));
     const nextState = addExtraExpense(state, {
       dayId: state.activeDayId || 'day1',
       category: '식비·편의점·간식',
       payer,
       label,
       amountJpy,
+      isPersonal,
     });
-    commitState(nextState, payer ? `${payer} 지출을 합산했습니다.` : '지출 내역을 추가했습니다.');
+    commitState(
+      nextState,
+      isPersonal ? '개인 지출(정산 제외)을 기록했습니다.' : payer ? `${payer} 지출을 합산했습니다.` : '지출 내역을 추가했습니다.',
+    );
     return;
   }
 
   if (formType === 'extra-expense') {
+    const isPersonal = Boolean(formData.get('isPersonal'));
     const nextState = addExtraExpense(state, {
       dayId: String(formData.get('dayId') || 'day1'),
       category: String(formData.get('category') || '기타'),
       payer: String(formData.get('payer') || ''),
       label: String(formData.get('label') || ''),
       amountJpy: formData.get('amountJpy'),
+      isPersonal,
     });
-    commitState(nextState, '지출 내역을 추가했습니다.');
+    commitState(nextState, isPersonal ? '1인 개인 지출(정산 제외)을 추가했습니다.' : '지출 내역을 추가했습니다.');
+    return;
+  }
+
+  if (formType === 'edit-extra-expense') {
+    const { expenseId } = form.dataset;
+    const parsedAmount = Number(formData.get('amountJpy'));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      showToast('금액은 1엔 이상으로 입력해 주세요.');
+      return;
+    }
+    editingExpenseId = null;
+    const nextState = updateExtraExpense(state, expenseId, {
+      dayId: String(formData.get('dayId') || 'day1'),
+      category: String(formData.get('category') || '기타'),
+      payer: String(formData.get('payer') || ''),
+      label: String(formData.get('label') || ''),
+      amountJpy: parsedAmount,
+      isPersonal: Boolean(formData.get('isPersonal')),
+    });
+    commitState(nextState, '지출 내역을 수정했습니다.');
     return;
   }
 
@@ -1754,6 +3390,26 @@ document.addEventListener('submit', (event) => {
     const totalBudgetJpy = Number(formData.get('totalBudgetJpy'));
     const exchangeRate = Number.isFinite(krwPer100) && krwPer100 > 0 ? krwPer100 / 100 : state.settings.exchangeRate;
     commitState(updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount }), '인원·환율·예산 설정을 저장했습니다.');
+    return;
+  }
+
+  if (formType === 'quick-onboarding' || formType === 'integrated-settings') {
+    const travelerCount = Number(formData.get('travelerCount'));
+    const krwPer100 = Number(formData.get('krwPer100'));
+    const totalBudgetJpy = Number(formData.get('totalBudgetJpy'));
+    const exchangeRate = Number.isFinite(krwPer100) && krwPer100 > 0 ? krwPer100 / 100 : state.settings.exchangeRate;
+    const companionNames = [
+      String(formData.get('companion1') || ''),
+      String(formData.get('companion2') || ''),
+      String(formData.get('companion3') || ''),
+    ];
+    let nextState = updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, companionNames });
+    if (formType === 'quick-onboarding') {
+      nextState = dismissQuickGuide(nextState, true);
+      commitState(nextState, '여행 기본 설정을 저장하고 시작합니다!');
+    } else {
+      commitState(nextState, '여행 설정 및 동행자 이름을 저장했습니다.');
+    }
     return;
   }
 
@@ -1830,27 +3486,320 @@ document.addEventListener('change', (event) => {
   }
 });
 
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && planBSheetSpotId) {
-    planBSheetSpotId = null;
-    renderPlanBSheet();
+document.addEventListener('input', (event) => {
+  const expenseForm = event.target?.closest?.('form[data-form="spot-expense"]');
+  if (expenseForm && event.target.name === 'amountJpy') {
+    const { spotId } = expenseForm.dataset;
+    if (spotId) {
+      spotExpenseDrafts[spotId] = String(event.target.value ?? '');
+      if (spotExpenseErrors[spotId]) {
+        delete spotExpenseErrors[spotId];
+        event.target.classList.remove('is-invalid');
+        event.target.setAttribute('aria-invalid', 'false');
+        const errEl = expenseForm.nextElementSibling;
+        if (errEl && errEl.classList.contains('field-error-text')) {
+          errEl.remove();
+        }
+      }
+    }
+    return;
+  }
+
+  if (event.target && event.target.id === 'taxfree-amount-input') {
+    taxFreeAmountInput = String(event.target.value ?? '');
+    const resultEl = document.getElementById('taxfree-result');
+    if (resultEl) {
+      resultEl.innerHTML = renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate);
+    }
   }
 });
 
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    if (activePhraseId) {
+      activePhraseId = null;
+      renderPhraseOverlay();
+      updateJumpNowFab();
+      return;
+    }
+    if (pendingResetScope) {
+      pendingResetScope = null;
+      renderResetConfirmModal();
+      updateJumpNowFab();
+      return;
+    }
+    if (planBSheetSpotId) {
+      planBSheetSpotId = null;
+      renderPlanBSheet();
+      updateJumpNowFab();
+    }
+  }
+});
+
+const initialQueryDay =
+  typeof window !== 'undefined' ? parseDayQueryParam(window.location.search, getActiveTripData().days) : null;
 const initialHashTab = getTabFromHash();
+if (initialQueryDay) {
+  state = setActiveDay(state, initialQueryDay);
+  if (!initialHashTab) {
+    state = setActiveTab(state, 'schedule');
+  }
+}
 if (initialHashTab) {
   state = setActiveTab(state, initialHashTab);
-} else {
-  syncHashToTab(state.activeTab);
+}
+syncHashToTab(state.activeTab, state.activeDayId);
+
+function clearDragVisuals() {
+  if (typeof document === 'undefined') return;
+  for (const el of document.querySelectorAll('.timeline.is-reordering')) {
+    el.classList.remove('is-reordering');
+  }
+  for (const el of document.querySelectorAll('.timeline-item.is-dragging, .timeline-item.is-drop-before, .timeline-item.is-drop-after')) {
+    el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
+  }
+}
+
+function updateDropTargetFromPointer(clientY) {
+  if (!activeDrag) return;
+  const timelineEl = document.querySelector(`.timeline[data-day-id="${activeDrag.dayId}"]`);
+  if (!timelineEl) return;
+  const items = Array.from(timelineEl.querySelectorAll('.timeline-item[data-spot-id]'));
+  for (const item of items) {
+    item.classList.remove('is-drop-before', 'is-drop-after');
+  }
+  if (items.length === 0) return;
+
+  let targetItem = items[items.length - 1];
+  let position = 'after';
+  for (const item of items) {
+    const rect = item.getBoundingClientRect();
+    const midY = rect.top + rect.height / 2;
+    if (clientY < midY) {
+      targetItem = item;
+      position = 'before';
+      break;
+    }
+  }
+  activeDrag.targetSpotId = targetItem.dataset.spotId;
+  activeDrag.position = position;
+  if (activeDrag.targetSpotId !== activeDrag.spotId) {
+    targetItem.classList.add(position === 'before' ? 'is-drop-before' : 'is-drop-after');
+  }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('pointerdown', (event) => {
+    const handle = event.target.closest('.spot-drag-handle[data-drag-handle="true"]');
+    if (!handle) return;
+    if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
+    const spotId = handle.dataset.spotId;
+    const dayId = handle.dataset.dayId;
+    const itemEl = handle.closest('.timeline-item');
+    const timelineEl = handle.closest('.timeline');
+    if (!spotId || !dayId || !itemEl || !timelineEl) return;
+
+    event.preventDefault();
+    clearDragVisuals();
+    activeDrag = {
+      pointerId: event.pointerId,
+      spotId,
+      dayId,
+      targetSpotId: spotId,
+      position: 'before',
+      startY: event.clientY,
+    };
+    timelineEl.classList.add('is-reordering');
+    itemEl.classList.add('is-dragging');
+    if (typeof handle.setPointerCapture === 'function') {
+      try {
+        handle.setPointerCapture(event.pointerId);
+      } catch {
+        // ignore capture error
+      }
+    }
+  });
+
+  document.addEventListener('pointermove', (event) => {
+    if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
+    event.preventDefault();
+    updateDropTargetFromPointer(event.clientY);
+    if (typeof window !== 'undefined') {
+      if (event.clientY < 80) {
+        window.scrollBy(0, -10);
+      } else if (event.clientY > window.innerHeight - 80) {
+        window.scrollBy(0, 10);
+      }
+    }
+  });
+
+  const finishPointerDrag = (event, cancelled = false) => {
+    if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
+    const dragState = activeDrag;
+    activeDrag = null;
+    clearDragVisuals();
+    if (cancelled || !dragState.targetSpotId || dragState.targetSpotId === dragState.spotId) {
+      return;
+    }
+    const activeData = getActiveTripData();
+    const day = activeData.days.find((d) => d.id === dragState.dayId);
+    if (!day) return;
+    const currentOrder = getOrderedDaySpots(day, state).map((s) => s.id);
+    const withoutDragged = currentOrder.filter((id) => id !== dragState.spotId);
+    const targetIdx = withoutDragged.indexOf(dragState.targetSpotId);
+    if (targetIdx === -1) return;
+    const insertIdx = dragState.position === 'after' ? targetIdx + 1 : targetIdx;
+    const nextOrder = [
+      ...withoutDragged.slice(0, insertIdx),
+      dragState.spotId,
+      ...withoutDragged.slice(insertIdx),
+    ];
+    if (nextOrder.every((id, idx) => id === currentOrder[idx])) return;
+
+    commitScheduleChangeWithDiff(
+      dragState.spotId,
+      reorderDaySpots(state, dragState.dayId, nextOrder, getDayAllSpots(day, state)),
+      '일정 순서를 변경하고 시각·이동 경로를 자동 재계산했습니다!',
+    );
+  };
+
+  document.addEventListener('pointerup', (event) => finishPointerDrag(event, false));
+  document.addEventListener('pointercancel', (event) => finishPointerDrag(event, true));
 }
 
 if (typeof window !== 'undefined') {
+  window.addEventListener('error', (event) => {
+    renderFatalErrorFallback(event.error || event.message);
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    renderFatalErrorFallback(event.reason);
+  });
+
+  window.addEventListener('scroll', updateJumpNowFab, { passive: true });
+
   window.addEventListener('hashchange', () => {
     const nextTab = getTabFromHash();
     if (nextTab && nextTab !== state.activeTab) {
       switchTab(nextTab, { syncHash: false });
     }
   });
+
+  window.addEventListener('online', () => {
+    isOffline = false;
+    render();
+    showToast('네트워크가 다시 연결되었습니다.');
+  });
+
+  window.addEventListener('offline', () => {
+    isOffline = true;
+    render();
+    showToast('오프라인 상태입니다. 저장된 일정은 계속 사용할 수 있습니다.');
+  });
+
+  if (
+    window.location.protocol !== 'file:' &&
+    typeof navigator !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    typeof navigator.serviceWorker.register === 'function'
+  ) {
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then(() => {
+        isSwReady = true;
+        render();
+      })
+      .catch(() => {
+        // ignore SW registration failure in unsupported contexts
+      });
+  }
+
+  countdownIntervalId = window.setInterval(() => {
+    if (
+      hasFatalRenderError ||
+      activeDrag ||
+      pendingResetScope ||
+      activePhraseId ||
+      editingExpenseId ||
+      state.activeTab !== 'schedule' ||
+      planBSheetSpotId
+    ) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    const activeTag = activeEl?.tagName;
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
+    if (activeEl && typeof activeEl.closest === 'function' && activeEl.closest('.custom-spot-add-card')) return;
+    render();
+  }, 30000);
+}
+
+if (mainEl && typeof mainEl.addEventListener === 'function') {
+  mainEl.addEventListener(
+    'touchstart',
+    (event) => {
+      if (
+        activeDrag ||
+        planBSheetSpotId ||
+        pendingResetScope ||
+        state.activeTab !== 'schedule' ||
+        event.touches.length !== 1
+      ) {
+        daySwipeState = null;
+        return;
+      }
+      const target = event.target;
+      if (
+        target &&
+        (target.closest('.spot-drag-handle') ||
+          target.closest('.custom-spot-add-card') ||
+          target.closest('input, textarea, select, [data-action="select-transit"]'))
+      ) {
+        daySwipeState = null;
+        return;
+      }
+      const t = event.touches[0];
+      daySwipeState = {
+        startX: t.clientX,
+        startY: t.clientY,
+        startTime: Date.now(),
+      };
+    },
+    { passive: true },
+  );
+
+  mainEl.addEventListener(
+    'touchend',
+    (event) => {
+      if (!daySwipeState || activeDrag || planBSheetSpotId || pendingResetScope || state.activeTab !== 'schedule') {
+        daySwipeState = null;
+        return;
+      }
+      const touch = event.changedTouches?.[0];
+      const start = daySwipeState;
+      daySwipeState = null;
+      if (!touch) return;
+      const dx = touch.clientX - start.startX;
+      const dy = touch.clientY - start.startY;
+      if (Math.abs(dx) >= 60 && Math.abs(dx) > Math.abs(dy) * 1.6 && Date.now() - start.startTime < 700) {
+        const dir = dx < 0 ? 'next' : 'prev';
+        const nextDayId = getAdjacentDayId(getActiveTripData().days, state.activeDayId, dir);
+        if (nextDayId) {
+          clearRecentTimeShifts();
+          commitState(setActiveDay(state, nextDayId));
+        }
+      }
+    },
+    { passive: true },
+  );
+
+  mainEl.addEventListener(
+    'touchcancel',
+    () => {
+      daySwipeState = null;
+    },
+    { passive: true },
+  );
 }
 
 render();
