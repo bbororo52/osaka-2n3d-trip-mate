@@ -80,6 +80,15 @@
         0% { background-position: 200% 0; }
         100% { background-position: -200% 0; }
       }
+      .boot-skel-slow {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-top: 8px;
+        border-top: 1px dashed #eadfd3;
+      }
       @media (prefers-reduced-motion: reduce) {
         .boot-skel-bar { animation: none; }
       }
@@ -91,11 +100,12 @@
       <header class="app-header">
         <div class="header-top">
           <div>
-            <p class="header-eyebrow" id="header-eyebrow">12.8(화) ~ 12.10(목) · 진에어 왕복 · 성인 남자 3명</p>
+            <p class="header-eyebrow" id="header-eyebrow">오사카 2박 3일 · 진에어 왕복 · 동행 가이드</p>
             <h1 class="header-title">오사카 2박 3일 먹방·클리닉 동선</h1>
           </div>
           <div class="header-right">
             <div class="header-actions">
+              <button type="button" class="btn btn-sm btn-soft header-vjw-btn" data-action="open-vjw-modal">🪪 VJW QR</button>
               <button type="button" class="btn btn-sm btn-soft header-phrase-btn" data-action="open-phrase-translator">🗣️ 회화·번역</button>
               <button type="button" class="btn btn-sm btn-soft header-settings-btn" data-action="open-basic-info-sheet">⚙️ 기본정보</button>
               <button type="button" class="btn btn-sm btn-soft share-link-btn" data-action="copy-page-link">🔗 링크 복사</button>
@@ -153,21 +163,97 @@
         </div>
       </main>
       <script>
-        if (window.location.protocol === 'file:') {
+        (function () {
           var appMain = document.getElementById('app-main');
-          if (appMain && (!appMain.innerHTML.trim() || appMain.querySelector('.boot-skeleton'))) {
-            appMain.innerHTML =
-              '<section class="card">' +
-              '<h2 class="section-title">PC에서 파일(file://)로 직접 열면 중간 화면이 비어 보입니다</h2>' +
-              '<p class="small muted">이 웹페이지는 브라우저 보안 정책(CORS)상 로컬 파일(<code>file://</code>)로 직접 열면 모듈 스크립트(<code>src/app.js</code>)가 차단됩니다. 아래 주소 중 하나로 열어 주세요.</p>' +
-              '<div class="input-row" style="margin-top:12px;">' +
-              '<a class="btn btn-primary" href="https://bbororo52.github.io/osaka-2n3d-trip-mate/" target="_blank" rel="noopener noreferrer">🌐 라이브 웹페이지 열기</a>' +
-              '<a class="btn btn-soft" href="http://127.0.0.1:8088/">💻 로컬 서버 (127.0.0.1:8088) 열기</a>' +
-              '</div>' +
-              '<p class="small muted" style="margin-top:10px;">로컬 서버 실행: <code>python -m http.server 8088 --bind 127.0.0.1</code></p>' +
-              '</section>';
+          if (!appMain) return;
+          if (window.location.protocol === 'file:') {
+            if (!appMain.innerHTML.trim() || appMain.querySelector('.boot-skeleton')) {
+              appMain.innerHTML =
+                '<section class="card">' +
+                '<h2 class="section-title">PC에서 파일(file://)로 직접 열면 중간 화면이 비어 보입니다</h2>' +
+                '<p class="small muted">이 웹페이지는 브라우저 보안 정책(CORS)상 로컬 파일(<code>file://</code>)로 직접 열면 모듈 스크립트(<code>src/app.js</code>)가 차단됩니다. 아래 주소 중 하나로 열어 주세요.</p>' +
+                '<div class="input-row" style="margin-top:12px;">' +
+                '<a class="btn btn-primary" href="https://bbororo52.github.io/osaka-2n3d-trip-mate/" target="_blank" rel="noopener noreferrer">🌐 라이브 웹페이지 열기</a>' +
+                '<a class="btn btn-soft" href="http://127.0.0.1:8088/" rel="noopener noreferrer">💻 로컬 서버 (127.0.0.1:8088) 열기</a>' +
+                '</div>' +
+                '<p class="small muted" style="margin-top:10px;">로컬 서버 실행: <code>python -m http.server 8088 --bind 127.0.0.1</code></p>' +
+                '</section>';
+            }
+            return;
           }
-        }
+
+          window.__OSAKA_BOOT_FALLBACK__ = function (reason) {
+            if (window.__OSAKA_APP_BOOTED__) return;
+            var el = document.getElementById('app-main');
+            if (!el || (!el.querySelector('.boot-skeleton') && el.innerHTML.trim())) return;
+            var reasonText =
+              reason === 'script-error'
+                ? '스크립트 모듈을 불러오는 중 오류가 발생했습니다. 네트워크 연결이나 오래된 캐시 영향일 수 있습니다.'
+                : '일정표를 불러오는 데 시간이 오래 걸리고 있습니다. 아래 버튼으로 다시 시도하거나 캐시를 비워 주세요.';
+            el.innerHTML =
+              '<section class="card" role="alert">' +
+              '<h2 class="section-title">화면을 불러오지 못했습니다</h2>' +
+              '<p class="small muted">' +
+              reasonText +
+              '</p>' +
+              '<div class="input-row" style="margin-top:12px;">' +
+              '<button type="button" class="btn btn-primary" onclick="window.location.reload()">🔄 페이지 다시 불러오기</button>' +
+              '<button type="button" class="btn btn-soft" id="boot-clear-cache-btn">🧹 캐시 비우고 재시도</button>' +
+              '</div>' +
+              '</section>';
+            var clearBtn = document.getElementById('boot-clear-cache-btn');
+            if (clearBtn) {
+              clearBtn.addEventListener('click', function () {
+                var tasks = [];
+                if (typeof caches !== 'undefined' && caches.keys) {
+                  tasks.push(
+                    caches.keys().then(function (keys) {
+                      return Promise.all(
+                        keys.map(function (k) {
+                          return caches.delete(k);
+                        }),
+                      );
+                    }),
+                  );
+                }
+                if (navigator && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+                  tasks.push(
+                    navigator.serviceWorker.getRegistrations().then(function (regs) {
+                      return Promise.all(
+                        regs.map(function (r) {
+                          return r.unregister();
+                        }),
+                      );
+                    }),
+                  );
+                }
+                Promise.all(tasks)
+                  .catch(function () {})
+                  .finally(function () {
+                    window.location.reload();
+                  });
+              });
+            }
+          };
+
+          setTimeout(function () {
+            if (window.__OSAKA_APP_BOOTED__) return;
+            var hero = document.querySelector('.boot-skeleton .boot-skel-hero');
+            if (!hero || hero.querySelector('.boot-skel-slow')) return;
+            var slowBox = document.createElement('div');
+            slowBox.className = 'boot-skel-slow';
+            slowBox.innerHTML =
+              '<span class="small muted">네트워크가 느려 불러오는 중입니다...</span>' +
+              '<button type="button" class="btn btn-sm btn-soft" onclick="window.location.reload()">🔄 새로고침</button>';
+            hero.appendChild(slowBox);
+          }, 4000);
+
+          setTimeout(function () {
+            if (!window.__OSAKA_APP_BOOTED__ && typeof window.__OSAKA_BOOT_FALLBACK__ === 'function') {
+              window.__OSAKA_BOOT_FALLBACK__('timeout');
+            }
+          }, 10000);
+        })();
       </script>
     </div>
 
@@ -176,10 +262,11 @@
       class="sheet hidden"
       role="dialog"
       aria-modal="true"
+      aria-hidden="true"
       aria-labelledby="planb-sheet-title"
     >
       <div class="sheet-backdrop" data-action="close-sheet"></div>
-      <div class="sheet-panel">
+      <div class="sheet-panel" tabindex="-1">
         <div class="sheet-handle" aria-hidden="true"></div>
         <div class="sheet-header">
           <div>
@@ -197,10 +284,11 @@
       class="sheet hidden"
       role="dialog"
       aria-modal="true"
+      aria-hidden="true"
       aria-labelledby="basic-info-sheet-title"
     >
       <div class="sheet-backdrop" data-action="close-basic-info-sheet"></div>
-      <div class="sheet-panel">
+      <div class="sheet-panel" tabindex="-1">
         <div class="sheet-handle" aria-hidden="true"></div>
         <div class="sheet-header">
           <div>
@@ -228,10 +316,11 @@
       class="modal hidden"
       role="dialog"
       aria-modal="true"
+      aria-hidden="true"
       aria-labelledby="reset-modal-title"
     >
       <div class="modal-backdrop" data-action="close-reset-modal"></div>
-      <div class="modal-panel">
+      <div class="modal-panel" tabindex="-1">
         <h2 id="reset-modal-title" class="section-title" style="margin:0;">초기화 확인</h2>
         <div id="reset-modal-body" class="list-stack"></div>
         <div class="input-row" style="justify-content:flex-end;margin-top:4px;">
@@ -246,10 +335,11 @@
       class="modal image-viewer-modal hidden"
       role="dialog"
       aria-modal="true"
+      aria-hidden="true"
       aria-labelledby="image-viewer-title"
     >
       <div class="modal-backdrop image-viewer-backdrop" data-action="close-image-viewer"></div>
-      <div class="image-viewer-panel">
+      <div class="image-viewer-panel" tabindex="-1">
         <div class="image-viewer-header">
           <div style="min-width:0;">
             <h2 id="image-viewer-title" class="section-title" style="margin:0;">예약 확인서 이미지</h2>
@@ -269,10 +359,11 @@
       class="modal hidden"
       role="dialog"
       aria-modal="true"
+      aria-hidden="true"
       aria-labelledby="arrival-modal-title"
     >
       <div class="modal-backdrop" data-action="close-arrival-modal"></div>
-      <div class="modal-panel arrival-modal-panel">
+      <div class="modal-panel arrival-modal-panel" tabindex="-1">
         <div class="input-row" style="justify-content:space-between;align-items:center;">
           <h2 id="arrival-modal-title" class="section-title" style="margin:0;">📍 장소 도착 감지</h2>
           <button type="button" class="btn btn-ghost btn-sm" data-action="close-arrival-modal">닫기</button>
@@ -281,8 +372,29 @@
       </div>
     </div>
 
+    <div
+      id="vjw-qr-modal"
+      class="modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="vjw-modal-title"
+    >
+      <div class="modal-backdrop" data-action="close-vjw-modal"></div>
+      <div class="modal-panel vjw-modal-panel" tabindex="-1">
+        <div class="input-row" style="justify-content:space-between;align-items:center;">
+          <div>
+            <h2 id="vjw-modal-title" class="section-title" style="margin:0;">🪪 Visit Japan Web QR 보관함</h2>
+            <p class="small muted" style="margin:2px 0 0;">🔒 내 폰 전용 저장(동행자 미공유) · 입국·세관 QR 1탭 제시</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-vjw-modal">✕ 닫기</button>
+        </div>
+        <div id="vjw-modal-body" class="list-stack"></div>
+      </div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-    <script type="module" src="./src/app.js"></script>
+    <script type="module" src="./src/app.js" onerror="window.__OSAKA_BOOT_FALLBACK__ && window.__OSAKA_BOOT_FALLBACK__('script-error')"></script>
   </body>
 </html>

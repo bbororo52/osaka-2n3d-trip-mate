@@ -170,15 +170,218 @@ export function hasConfiguredClinic(state) {
   );
 }
 
+export const MAX_FLIGHT_ATTACHMENTS = 8;
+
+export const AIRPORT_CITY_MAP = {
+  ICN: { code: 'ICN', name: '인천국제공항', cityLabel: '인천', country: 'KR', destinationKey: 'kr' },
+  GMP: { code: 'GMP', name: '김포국제공항', cityLabel: '서울(김포)', country: 'KR', destinationKey: 'kr' },
+  PUS: { code: 'PUS', name: '김해국제공항', cityLabel: '부산', country: 'KR', destinationKey: 'kr' },
+  CJU: { code: 'CJU', name: '제주국제공항', cityLabel: '제주', country: 'KR', destinationKey: 'kr' },
+  TAE: { code: 'TAE', name: '대구국제공항', cityLabel: '대구', country: 'KR', destinationKey: 'kr' },
+  CJJ: { code: 'CJJ', name: '청주국제공항', cityLabel: '청주', country: 'KR', destinationKey: 'kr' },
+  KIX: {
+    code: 'KIX',
+    name: '간사이 국제공항',
+    cityLabel: '오사카',
+    country: 'JP',
+    destinationKey: 'osaka',
+    hubName: '난카이 난바역',
+    airportTransitHint: '라피트 38분 / 공항급행 45분',
+  },
+  ITM: {
+    code: 'ITM',
+    name: '이타미(오사카) 공항',
+    cityLabel: '오사카',
+    country: 'JP',
+    destinationKey: 'osaka',
+    hubName: '우메다·난바 리무진',
+    airportTransitHint: '공항 리무진버스 25~30분',
+  },
+  NRT: {
+    code: 'NRT',
+    name: '나리타 국제공항',
+    cityLabel: '도쿄',
+    country: 'JP',
+    destinationKey: 'tokyo',
+    hubName: '우에노·도쿄역·신주쿠',
+    airportTransitHint: '스카이라이너 41분 / 나리타 익스프레스 55분',
+  },
+  HND: {
+    code: 'HND',
+    name: '하네다 국제공항',
+    cityLabel: '도쿄',
+    country: 'JP',
+    destinationKey: 'tokyo',
+    hubName: '시나가와·하마마쓰초·신주쿠',
+    airportTransitHint: '모노레일·게이큐선 15~25분',
+  },
+  FUK: {
+    code: 'FUK',
+    name: '후쿠오카 공항',
+    cityLabel: '후쿠오카',
+    country: 'JP',
+    destinationKey: 'fukuoka',
+    hubName: '하카타역·텐진',
+    airportTransitHint: '지하철 공항선 하카타 5분 / 텐진 11분',
+  },
+  CTS: {
+    code: 'CTS',
+    name: '신치토세 공항',
+    cityLabel: '삿포로',
+    country: 'JP',
+    destinationKey: 'sapporo',
+    hubName: 'JR 삿포로역·오도리',
+    airportTransitHint: 'JR 쾌속 에어포트 37분',
+  },
+  OKA: {
+    code: 'OKA',
+    name: '나하 공항',
+    cityLabel: '오키나와',
+    country: 'JP',
+    destinationKey: 'okinawa',
+    hubName: '국제거리(겐초마에·아사히바시)',
+    airportTransitHint: '유이레일 모노레일 12~15분',
+  },
+  NGO: {
+    code: 'NGO',
+    name: '주부 센트레아 공항',
+    cityLabel: '나고야',
+    country: 'JP',
+    destinationKey: 'nagoya',
+    hubName: '메이테쓰 나고야역·사카에',
+    airportTransitHint: '뮤스카이 28분 / 특급 35분',
+  },
+};
+
+export function createEmptyFlightBooking() {
+  return {
+    airline: '',
+    outboundFlightNo: '',
+    inboundFlightNo: '',
+    depAirport: '',
+    arrAirport: '',
+    depCity: '',
+    arrCity: '',
+    outboundDate: '',
+    outboundDepTime: '',
+    outboundArrTime: '',
+    inboundDate: '',
+    inboundDepTime: '',
+    inboundArrTime: '',
+    destinationKey: '',
+  };
+}
+
+function sanitizeAirportCode(raw) {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 3);
+  return clean.length === 3 ? clean : '';
+}
+
+function sanitizeTimeHhMm(raw) {
+  if (typeof raw !== 'string') return '';
+  const m = raw.trim().match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  if (!m) return '';
+  return `${String(Number(m[1])).padStart(2, '0')}:${m[2]}`;
+}
+
+export function sanitizeFlightBooking(raw) {
+  const base = createEmptyFlightBooking();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const depAirport = sanitizeAirportCode(raw.depAirport);
+  const arrAirport = sanitizeAirportCode(raw.arrAirport);
+  const depInfo = AIRPORT_CITY_MAP[depAirport];
+  const arrInfo = AIRPORT_CITY_MAP[arrAirport];
+  const rawDestKey = typeof raw.destinationKey === 'string' ? raw.destinationKey.trim().toLowerCase().slice(0, 24) : '';
+  const destinationKey =
+    (arrInfo && arrInfo.country === 'JP' ? arrInfo.destinationKey : '') ||
+    (['osaka', 'tokyo', 'fukuoka', 'sapporo', 'okinawa', 'nagoya'].includes(rawDestKey) ? rawDestKey : '');
+  const cleanText = (v, maxLen = 40) => (typeof v === 'string' ? v.trim().slice(0, maxLen) : '');
+  return {
+    airline: cleanText(raw.airline, 40),
+    outboundFlightNo: cleanText(raw.outboundFlightNo, 20).toUpperCase().replace(/\s+/g, ' '),
+    inboundFlightNo: cleanText(raw.inboundFlightNo, 20).toUpperCase().replace(/\s+/g, ' '),
+    depAirport,
+    arrAirport,
+    depCity: cleanText(raw.depCity, 24) || depInfo?.cityLabel || '',
+    arrCity: cleanText(raw.arrCity, 24) || arrInfo?.cityLabel || '',
+    outboundDate: isIsoDateString(raw.outboundDate) ? raw.outboundDate.trim() : '',
+    outboundDepTime: sanitizeTimeHhMm(raw.outboundDepTime),
+    outboundArrTime: sanitizeTimeHhMm(raw.outboundArrTime),
+    inboundDate: isIsoDateString(raw.inboundDate) ? raw.inboundDate.trim() : '',
+    inboundDepTime: sanitizeTimeHhMm(raw.inboundDepTime),
+    inboundArrTime: sanitizeTimeHhMm(raw.inboundArrTime),
+    destinationKey,
+  };
+}
+
+export function hasConfiguredFlightBooking(state) {
+  const fb = state?.flightBooking;
+  if (fb && typeof fb === 'object') {
+    if (
+      (typeof fb.arrAirport === 'string' && fb.arrAirport.trim()) ||
+      (typeof fb.outboundFlightNo === 'string' && fb.outboundFlightNo.trim()) ||
+      (typeof fb.inboundFlightNo === 'string' && fb.inboundFlightNo.trim()) ||
+      (typeof fb.airline === 'string' && fb.airline.trim()) ||
+      (typeof fb.outboundArrTime === 'string' && fb.outboundArrTime.trim()) ||
+      (typeof fb.inboundDepTime === 'string' && fb.inboundDepTime.trim()) ||
+      (typeof fb.destinationKey === 'string' && fb.destinationKey.trim())
+    ) {
+      return true;
+    }
+  }
+  const tickets = Array.isArray(state?.flightTickets) ? state.flightTickets : [];
+  if (tickets.some((t) => t && (t.passengerName || t.ticketNo || t.agencyRef || t.airlineRef))) {
+    return true;
+  }
+  const sec = state?.bookingSecrets;
+  return Boolean(sec && (sec.passengerName || sec.agencyRef || sec.ticketNo || sec.airlineRef));
+}
+
+function sanitizeFlightTicketItem(raw, fallbackId = 'ticket-1') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const clean = (v, max = 60) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const id = clean(raw.id, 48).replace(/[^A-Za-z0-9_-]/g, '') || fallbackId;
+  const passengerName = clean(raw.passengerName, 60);
+  const agencyRef = clean(raw.agencyRef, 40);
+  const ticketNo = clean(raw.ticketNo, 30);
+  const airlineRef = clean(raw.airlineRef, 20);
+  const seatNo = clean(raw.seatNo, 20);
+  const memo = clean(raw.memo, 100);
+  if (!passengerName && !agencyRef && !ticketNo && !airlineRef && !seatNo && !memo) return null;
+  return { id, passengerName, agencyRef, ticketNo, airlineRef, seatNo, memo };
+}
+
+function sanitizeFlightTickets(raw, fallbackSecrets = null) {
+  const out = [];
+  const seenIds = new Set();
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length && out.length < 12; i += 1) {
+      const item = sanitizeFlightTicketItem(raw[i], `ticket-${i + 1}`);
+      if (!item || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      out.push(item);
+    }
+  }
+  if (out.length === 0 && fallbackSecrets && typeof fallbackSecrets === 'object') {
+    const promoted = sanitizeFlightTicketItem(fallbackSecrets, 'ticket-1');
+    if (promoted) out.push(promoted);
+  }
+  return out;
+}
+
 export function createEmptyBookingAttachments() {
   return {
-    flight: null,
+    flight: [],
     accommodation: null,
     clinic: null,
   };
 }
 
-function sanitizeBookingAttachmentMeta(raw) {
+function sanitizeBookingAttachmentMeta(
+  raw,
+  { allowDataUrl = true, maxDataUrlLen = 450000, defaultId = '' } = {},
+) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const fileName = typeof raw.fileName === 'string' ? raw.fileName.trim().slice(0, 120) : '';
   const rawMime = typeof raw.mimeType === 'string' ? raw.mimeType.trim().toLowerCase() : '';
@@ -187,15 +390,18 @@ function sanitizeBookingAttachmentMeta(raw) {
   const width = Number.isFinite(Number(raw.width)) && Number(raw.width) >= 0 ? Math.round(Number(raw.width)) : 0;
   const height = Number.isFinite(Number(raw.height)) && Number(raw.height) >= 0 ? Math.round(Number(raw.height)) : 0;
   const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0 ? Math.round(Number(raw.updatedAt)) : 0;
-  const rawDataUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl.trim() : '';
+  const rawDataUrl = allowDataUrl && typeof raw.dataUrl === 'string' ? raw.dataUrl.trim() : '';
   const dataUrl =
     rawDataUrl &&
-    rawDataUrl.length <= 450000 &&
+    rawDataUrl.length <= maxDataUrlLen &&
     /^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(rawDataUrl)
       ? rawDataUrl
       : '';
   if (!fileName && !sizeBytes && !updatedAt && !dataUrl) return null;
+  const rawId = typeof raw.id === 'string' ? raw.id.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48) : '';
+  const id = rawId || defaultId || '';
   return {
+    ...(id ? { id } : {}),
     fileName: fileName || '예약 확인서.jpg',
     mimeType,
     sizeBytes,
@@ -204,6 +410,145 @@ function sanitizeBookingAttachmentMeta(raw) {
     updatedAt,
     ...(dataUrl ? { dataUrl } : {}),
   };
+}
+
+function sanitizeFlightAttachments(raw) {
+  if (Array.isArray(raw)) {
+    const out = [];
+    const seenIds = new Set();
+    for (let i = 0; i < raw.length && out.length < MAX_FLIGHT_ATTACHMENTS; i += 1) {
+      let idCandidate = `flt-${i + 1}`;
+      const rawId = typeof raw[i]?.id === 'string' ? raw[i].id.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48) : '';
+      if (rawId) idCandidate = rawId;
+      while (seenIds.has(idCandidate)) {
+        idCandidate = `${idCandidate}-${out.length + 1}`.slice(0, 48);
+      }
+      const clean = sanitizeBookingAttachmentMeta(raw[i], {
+        maxDataUrlLen: 160000,
+        defaultId: idCandidate,
+      });
+      if (!clean) continue;
+      seenIds.add(clean.id);
+      out.push(clean);
+    }
+    return out;
+  }
+  if (raw && typeof raw === 'object') {
+    const legacySingle = sanitizeBookingAttachmentMeta(raw, {
+      maxDataUrlLen: 450000,
+      defaultId: 'flight-legacy-1',
+    });
+    return legacySingle ? [legacySingle] : [];
+  }
+  return [];
+}
+
+export function getFlightAttachments(state) {
+  return sanitizeFlightAttachments(state?.bookingAttachments?.flight);
+}
+
+export const YEN_DENOMINATIONS = [10000, 5000, 1000, 500, 100, 50, 10, 5, 1];
+export const YEN_COIN_DENOMINATIONS = [500, 100, 50, 10, 5, 1];
+const YEN_BILL_DENOMINATIONS = [10000, 5000, 1000];
+
+export function createEmptyYenWallet() {
+  return {
+    10000: 0,
+    5000: 0,
+    1000: 0,
+    500: 0,
+    100: 0,
+    50: 0,
+    10: 0,
+    5: 0,
+    1: 0,
+  };
+}
+
+export function createEmptyVjwQrMeta() {
+  return {
+    immigration: null,
+    customs: null,
+  };
+}
+
+function sanitizeYenWallet(raw) {
+  const wallet = createEmptyYenWallet();
+  if (!raw || typeof raw !== 'object') return wallet;
+  for (const denom of YEN_DENOMINATIONS) {
+    const val = Number(raw[denom] ?? raw[String(denom)]);
+    wallet[denom] = Number.isFinite(val) && val > 0 ? Math.min(999, Math.round(val)) : 0;
+  }
+  return wallet;
+}
+
+function sanitizeVjwQrMetaSlot(raw) {
+  return sanitizeBookingAttachmentMeta(raw, { allowDataUrl: false });
+}
+
+function sanitizeVjwQrMeta(raw) {
+  return {
+    immigration: sanitizeVjwQrMetaSlot(raw?.immigration),
+    customs: sanitizeVjwQrMetaSlot(raw?.customs),
+  };
+}
+
+function sanitizeLockerMemos(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const location = typeof item.location === 'string' ? item.location.trim().slice(0, 80) : '';
+    const number = typeof item.number === 'string' ? item.number.trim().slice(0, 40) : '';
+    if (!location && !number) continue;
+    const id =
+      typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `lk-${i}-${location || number}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const feeRaw = Number(item.feeJpy);
+    out.push({
+      id,
+      location,
+      number,
+      pin: typeof item.pin === 'string' ? item.pin.trim().slice(0, 30) : '',
+      sizeLabel: typeof item.sizeLabel === 'string' ? item.sizeLabel.trim().slice(0, 30) : '',
+      feeJpy: Number.isFinite(feeRaw) && feeRaw >= 0 ? Math.round(feeRaw) : 0,
+      memo: typeof item.memo === 'string' ? item.memo.trim().slice(0, 200) : '',
+      createdAt: Number.isFinite(Number(item.createdAt)) && Number(item.createdAt) > 0 ? Math.round(Number(item.createdAt)) : 0,
+    });
+  }
+  return out;
+}
+
+function sanitizeShoppingItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, 80) : '';
+    if (!name) continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `sh-${i}-${name}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const unitRaw = Number(item.unitJpy);
+    const qtyRaw = Number(item.qty);
+    out.push({
+      id,
+      store: typeof item.store === 'string' && item.store.trim() ? item.store.trim().slice(0, 40) : '돈키호테',
+      name,
+      unitJpy: Number.isFinite(unitRaw) && unitRaw >= 0 ? Math.round(unitRaw) : 0,
+      qty: Number.isFinite(qtyRaw) && qtyRaw >= 1 ? Math.min(99, Math.round(qtyRaw)) : 1,
+      taxRate: Number(item.taxRate) === 8 ? 8 : 10,
+      owner: typeof item.owner === 'string' ? item.owner.trim().slice(0, 30) : '',
+      memo: typeof item.memo === 'string' ? item.memo.trim().slice(0, 120) : '',
+      purchased: Boolean(item.purchased),
+    });
+  }
+  return out;
 }
 
 function sanitizeOptionalBudgetKrw(raw, fallback = null) {
@@ -261,6 +606,8 @@ export function createInitialState(tripData) {
     },
     accommodation: cloneEmptyAccommodation(),
     clinicBooking: cloneEmptyClinicBooking(),
+    flightBooking: createEmptyFlightBooking(),
+    flightTickets: [],
     bookingSecrets: {
       passengerName: '',
       agencyRef: '',
@@ -268,6 +615,10 @@ export function createInitialState(tripData) {
       airlineRef: '',
     },
     bookingAttachments: createEmptyBookingAttachments(),
+    lockerMemos: [],
+    shoppingItems: [],
+    yenWallet: createEmptyYenWallet(),
+    vjwQrMeta: createEmptyVjwQrMeta(),
     showSensitive: false,
   };
 }
@@ -1212,39 +1563,41 @@ function hydrateDynamicBookingSpot(spot, state) {
   const req = getSpotBookingRequirement(spot);
   if (!req) return spot;
 
+  const isNonOsakaTemplate = Boolean(spot._cityKey && spot._cityKey !== 'osaka');
   const acc = state?.accommodation || {};
   const clinic = state?.clinicBooking || {};
   const accName = (typeof acc.name === 'string' && acc.name.trim()) || '입력한 숙소';
   const accArea = (typeof acc.area === 'string' && acc.area.trim()) || accName;
   const accAddress = (typeof acc.address === 'string' && acc.address.trim()) || accName;
-  const accZoneInfo = inferOsakaZoneFromText(`${accName} ${accArea} ${accAddress}`, spot.zone || 'shinsaibashi-horie');
+  const accZoneInfo = isNonOsakaTemplate
+    ? { zone: spot.zone || 'city-center', coords: spot.coords || null }
+    : inferOsakaZoneFromText(`${accName} ${accArea} ${accAddress}`, spot.zone || 'shinsaibashi-horie');
 
   const clinicName = (typeof clinic.name === 'string' && clinic.name.trim()) || '예약 병원';
   const clinicArea = (typeof clinic.area === 'string' && clinic.area.trim()) || clinicName;
   const clinicAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || clinicName;
-  const clinicZoneInfo = inferOsakaZoneFromText(
-    `${clinicName} ${clinicArea} ${clinicAddress}`,
-    spot.zone || 'shinsaibashi-horie',
-  );
+  const clinicZoneInfo = isNonOsakaTemplate
+    ? { zone: spot.zone || 'city-center', coords: spot.coords || null }
+    : inferOsakaZoneFromText(`${clinicName} ${clinicArea} ${clinicAddress}`, spot.zone || 'shinsaibashi-horie');
 
   if (spot.id === 'd1-checkin') {
     const checkInTime = extractTimeFromBookingText(acc.checkIn, spot.time || '18:00');
-    const zoneChanged = accZoneInfo.zone !== (spot.zone || '');
+    const zoneChanged = !isNonOsakaTemplate && accZoneInfo.zone !== (spot.zone || '');
     const zoneTransit = estimateZoneTransit('dotonbori-namba', accZoneInfo.zone);
     return {
       ...spot,
       time: checkInTime,
       zone: accZoneInfo.zone,
       coords: accZoneInfo.coords || spot.coords,
-      name: `${accName} 체크인 & 객실 냉장고 확인`,
+      name: `${accName} 체크인 & 짐 정리`,
       area: accArea,
       transitFromPrev: zoneChanged
-        ? `난카이 난바역 → ${accArea} (${zoneTransit.text} · 약 ${zoneTransit.minutes}분)`
+        ? `도착 허브 → ${accArea} (${zoneTransit.text} · 약 ${zoneTransit.minutes}분)`
         : spot.transitFromPrev,
       signature: acc.checkIn
-        ? `체크인 ${acc.checkIn} · 객실 냉장고 전원 확인`
-        : `${accName} 체크인 · 객실 냉장고 전원 확인`,
-      tip: acc.memo ? `숙소 메모: ${acc.memo}` : '입실 직후 객실 냉장고 작동 상태를 확인하고 가볍게 이동하세요.',
+        ? `체크인 ${acc.checkIn} · 객실 상태 및 냉장고 확인`
+        : `${accName} 체크인 · 객실 정리`,
+      tip: acc.memo ? `숙소 메모: ${acc.memo}` : '입실 직후 객실 컨디션과 냉장고 작동 상태를 확인하고 가볍게 이동하세요.',
       mapQuery: accAddress,
       details: {
         ...(spot.details || {}),
@@ -1259,7 +1612,7 @@ function hydrateDynamicBookingSpot(spot, state) {
 
   if (spot.id === 'd3-checkout') {
     const checkOutTime = extractTimeFromBookingText(acc.checkOut, spot.time || '09:00');
-    const zoneChanged = accZoneInfo.zone !== (spot.zone || '');
+    const zoneChanged = !isNonOsakaTemplate && accZoneInfo.zone !== (spot.zone || '');
     const toNambaTransit = estimateZoneTransit(accZoneInfo.zone, 'dotonbori-namba');
     return {
       ...spot,
@@ -1269,7 +1622,7 @@ function hydrateDynamicBookingSpot(spot, state) {
       name: `${accName} 체크아웃 · 짐 보관/공항 이동 준비`,
       area: accArea,
       transitFromPrev: zoneChanged
-        ? `${accName} → 난카이 난바역 (${toNambaTransit.text} · 약 ${toNambaTransit.minutes}분)`
+        ? `${accName} → 공항 출발역 (${toNambaTransit.text} · 약 ${toNambaTransit.minutes}분)`
         : spot.transitFromPrev,
       mapQuery: accAddress,
       details: {
@@ -1337,6 +1690,422 @@ function hydrateDynamicBookingSpot(spot, state) {
   return spot;
 }
 
+const OSAKA_ZONE_LABELS = {
+  umeda: '우메다 · 오사카역',
+  'shinsaibashi-horie': '신사이바시 · 난바',
+  'kuromon-namba': '난바 · 구로몬',
+  'dotonbori-namba': '도톤보리 · 난바',
+  shinsekai: '덴노지 · 신세카이',
+  castle: '오사카성 · 모리노미야',
+  airport: '간사이공항 · 린쿠',
+};
+
+const DESTINATION_INFER_RULES = [
+  { key: 'tokyo', cityLabel: '도쿄', airportCode: 'NRT', airportName: '나리타/하네다 공항', re: /\b(?:NRT|HND)\b|도쿄|나리타|하네다|신주쿠|시부야|긴자|아사쿠사|우에노|이케부쿠로|tokyo|narita|haneda|shinjuku|shibuya|ginza/i },
+  { key: 'fukuoka', cityLabel: '후쿠오카', airportCode: 'FUK', airportName: '후쿠오카 공항', re: /\bFUK\b|후쿠오카|하카타|텐진|나카스|모모치|fukuoka|hakata|tenjin/i },
+  { key: 'sapporo', cityLabel: '삿포로', airportCode: 'CTS', airportName: '신치토세 공항', re: /\bCTS\b|삿포로|신치토세|스스키노|오도리|오타루|sapporo|chitose|susukino|otaru/i },
+  { key: 'okinawa', cityLabel: '오키나와', airportCode: 'OKA', airportName: '나하 공항', re: /\bOKA\b|오키나와|나하|국제거리|아메리칸빌리지|okinawa|naha/i },
+  { key: 'nagoya', cityLabel: '나고야', airportCode: 'NGO', airportName: '주부 센트레아 공항', re: /\bNGO\b|나고야|사카에|센트레아|nagoya|sakae|centrair/i },
+  { key: 'osaka', cityLabel: '오사카', airportCode: 'KIX', airportName: '간사이 국제공항', re: /\b(?:KIX|ITM)\b|오사카|간사이|난바|도톤보리|신사이바시|우메다|구로몬|텐노지|osaka|kansai|namba|umeda|shinsaibashi/i },
+];
+
+const CITY_TEMPLATE_PLANS = {
+  tokyo: {
+    cityLabel: '도쿄',
+    defaultAirport: 'NRT',
+    defaultHub: '신주쿠 · 시부야',
+    transitLabel: '스카이라이너 / 나리타 익스프레스',
+    transitMin: 55,
+    airportFarePerPerson: 3000,
+    hubCoords: { lat: 35.6896, lng: 139.7006 },
+    spots: {
+      day1: [
+        { id: 'd1-cruise', time: '19:15', durationMin: 75, area: '신주쿠', name: '신주쿠 가부키초 · 오모이데요코초 야경 산책', signature: '야키토리·하이볼 골목 투어', estimatedJpy: 6000, mapQuery: 'Omoide Yokocho Shinjuku Tokyo', coords: { lat: 35.693, lng: 139.6995 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd1-dinner', time: '20:40', durationMin: 75, area: '신주쿠', name: '신주쿠 대표 이자카야·라멘 저녁', signature: '야키토리 · 츠케멘', estimatedJpy: 7500, mapQuery: 'Shinjuku Izakaya Ramen Tokyo', coords: { lat: 35.6921, lng: 139.7025 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day2: [
+        { id: 'd2-spot1', time: '09:30', durationMin: 90, area: '아사쿠사', name: '센소지 · 나카미세 도리 오전 산책', signature: '가미나리몬·아사쿠사 전통거리', estimatedJpy: 2400, mapQuery: 'Sensoji Temple Asakusa Tokyo', coords: { lat: 35.7148, lng: 139.7967 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-lunch', time: '11:30', durationMin: 70, area: '긴자 · 쓰키지', name: '쓰키지 장외시장 해산물·규동 점심', signature: '카이센동 · 타마고야키', estimatedJpy: 7200, mapQuery: 'Tsukiji Outer Market Tokyo', coords: { lat: 35.6655, lng: 139.7707 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd2-spot2', time: '16:30', durationMin: 90, area: '시부야', name: '시부야 스크램블 · 시부야 스카이 야경', signature: '도쿄 파노라마 야경 명소', estimatedJpy: 7500, mapQuery: 'Shibuya Sky Tokyo', coords: { lat: 35.6585, lng: 139.7022 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-dinner', time: '19:30', durationMin: 80, area: '시부야 · 하라주쿠', name: '시부야 야키니쿠·이자카야 저녁', signature: '와규 야키니쿠 · 생맥주', estimatedJpy: 12000, mapQuery: 'Shibuya Yakiniku Tokyo', coords: { lat: 35.66, lng: 139.699 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day3: [
+        { id: 'd3-market', time: '09:40', durationMin: 60, area: '도쿄역 · 긴자', name: '도쿄역 라멘 스트리트 · 캐릭터 스트리트', signature: '브런치·기념품 마지막 쇼핑', estimatedJpy: 4800, mapQuery: 'Tokyo Station Ramen Street', coords: { lat: 35.6812, lng: 139.7671 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd3-shopping', time: '10:45', durationMin: 40, area: '도쿄역 · 돈키호테', name: '기념품·면세 빠른 쇼핑 마무리', signature: '과자·드럭스토어 면세 정리', estimatedJpy: 6000, mapQuery: 'Tokyo Station Gift Shop', coords: { lat: 35.6814, lng: 139.768 }, category: '쇼핑', costCategory: 'activity', isFoodSpot: false },
+      ],
+    },
+  },
+  fukuoka: {
+    cityLabel: '후쿠오카',
+    defaultAirport: 'FUK',
+    defaultHub: '하카타 · 텐진',
+    transitLabel: '후쿠오카 지하철 공항선',
+    transitMin: 15,
+    airportFarePerPerson: 260,
+    hubCoords: { lat: 33.5897, lng: 130.4207 },
+    spots: {
+      day1: [
+        { id: 'd1-cruise', time: '18:50', durationMin: 70, area: '캐널시티 · 나카스', name: '나카스 야타이(포장마차) 거리 야경 산책', signature: '강변 포장마차 감성', estimatedJpy: 3000, mapQuery: 'Nakasu Yatai Fukuoka', coords: { lat: 33.591, lng: 130.408 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd1-dinner', time: '20:10', durationMin: 75, area: '하카타 · 나카스', name: '하카타 돈코츠 라멘 · 야키토리 저녁', signature: '모츠나베 · 돈코츠 라멘', estimatedJpy: 7800, mapQuery: 'Hakata Ramen Motsunabe Fukuoka', coords: { lat: 33.5902, lng: 130.415 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day2: [
+        { id: 'd2-spot1', time: '09:30', durationMin: 95, area: '오호리 · 텐진', name: '오호리 공원 & 후쿠오카 성터 산책', signature: '호수 공원 모닝 산책', estimatedJpy: 1200, mapQuery: 'Ohori Park Fukuoka', coords: { lat: 33.5861, lng: 130.3764 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-lunch', time: '11:40', durationMin: 65, area: '텐진', name: '텐진 함바그·규카츠 점심', signature: '철판 함바그 정식', estimatedJpy: 6300, mapQuery: 'Tenjin Kiwamiya Hamburg Fukuoka', coords: { lat: 33.5905, lng: 130.3988 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd2-spot2', time: '16:30', durationMin: 80, area: '모모치 해변', name: '후쿠오카 타워 · 모모치 해변 노을', signature: '해변 전망대 선셋', estimatedJpy: 2400, mapQuery: 'Fukuoka Tower Momochi Beach', coords: { lat: 33.5932, lng: 130.3515 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-dinner', time: '19:15', durationMin: 80, area: '하카타', name: '하카타 모츠나베 · 교자 저녁', signature: '곱창전골·명란 계란말이', estimatedJpy: 9600, mapQuery: 'Hakata Motsunabe Fukuoka', coords: { lat: 33.5885, lng: 130.418 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day3: [
+        { id: 'd3-market', time: '09:40', durationMin: 55, area: '하카타역', name: '하카타역 지하 멘타이쥬 · 아점', signature: '명란 덮밥·우동 브런치', estimatedJpy: 5400, mapQuery: 'Hakata Station Breakfast Fukuoka', coords: { lat: 33.5897, lng: 130.4207 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd3-shopping', time: '10:40', durationMin: 40, area: '하카타 한큐 · 아뮤플라자', name: '명란·과자 기념품 면세 쇼핑', signature: '하카타 토리몬·면세 포장', estimatedJpy: 6000, mapQuery: 'AMU PLAZA Hakata Fukuoka', coords: { lat: 33.5899, lng: 130.421 }, category: '쇼핑', costCategory: 'activity', isFoodSpot: false },
+      ],
+    },
+  },
+  sapporo: {
+    cityLabel: '삿포로',
+    defaultAirport: 'CTS',
+    defaultHub: '삿포로역 · 스스키노',
+    transitLabel: 'JR 쾌속 에어포트',
+    transitMin: 40,
+    airportFarePerPerson: 1150,
+    hubCoords: { lat: 43.0554, lng: 141.3534 },
+    spots: {
+      day1: [
+        { id: 'd1-cruise', time: '18:50', durationMin: 60, area: '오도리 · 스스키노', name: '오도리 공원 TV타워 · 스스키노 야경', signature: '니카상 네온사인 야경', estimatedJpy: 3000, mapQuery: 'Susukino Crossing Sapporo', coords: { lat: 43.0555, lng: 141.3533 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd1-dinner', time: '20:00', durationMin: 80, area: '스스키노', name: '삿포로 징기스칸 양고기·스프카레 저녁', signature: '양고기 구이 · 삿포로 생맥주', estimatedJpy: 10500, mapQuery: 'Susukino Jingisukan Sapporo', coords: { lat: 43.054, lng: 141.352 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day2: [
+        { id: 'd2-spot1', time: '09:30', durationMin: 120, area: '오타루 / 시내', name: '삿포로 맥주 박물관 & 붉은벽돌 구청사', signature: '삿포로 대표 명소 투어', estimatedJpy: 3000, mapQuery: 'Sapporo Beer Museum Hokkaido', coords: { lat: 43.0715, lng: 141.3688 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-lunch', time: '12:00', durationMin: 70, area: '니조시장', name: '니조시장 카이센동 · 게 요리 점심', signature: '성게·연어알 해산물 덮밥', estimatedJpy: 9000, mapQuery: 'Nijo Market Sapporo', coords: { lat: 43.0586, lng: 141.3586 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd2-spot2', time: '16:30', durationMin: 80, area: '모이와산 / JR타워', name: '삿포로 JR타워 T38 전망대 야경', signature: '삿포로 설경/시내 야경', estimatedJpy: 2220, mapQuery: 'JR Tower Observatory T38 Sapporo', coords: { lat: 43.0686, lng: 141.3508 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-dinner', time: '19:15', durationMin: 80, area: '스스키노 라멘골목', name: '삿포로 미소 라멘 · 이자카야 저녁', signature: '버터콘 미소라멘 · 가리비 구이', estimatedJpy: 7500, mapQuery: 'Sapporo Ramen Alley Susukino', coords: { lat: 43.0547, lng: 141.354 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day3: [
+        { id: 'd3-market', time: '09:30', durationMin: 55, area: '다누키코지', name: '다누키코지 아케이드 아점 · 카페', signature: '스프카레·베이커리 브런치', estimatedJpy: 4800, mapQuery: 'Tanukikoji Shopping Street Sapporo', coords: { lat: 43.057, lng: 141.3525 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd3-shopping', time: '10:35', durationMin: 45, area: '삿포로역', name: '시로이코이비토 · 르타오 기념품 쇼핑', signature: '면세 간식·유제품 선물', estimatedJpy: 6000, mapQuery: 'Sapporo Station Daimaru', coords: { lat: 43.0684, lng: 141.3505 }, category: '쇼핑', costCategory: 'activity', isFoodSpot: false },
+      ],
+    },
+  },
+  okinawa: {
+    cityLabel: '오키나와',
+    defaultAirport: 'OKA',
+    defaultHub: '나하 국제거리',
+    transitLabel: '유이레일 모노레일',
+    transitMin: 18,
+    airportFarePerPerson: 300,
+    hubCoords: { lat: 26.2145, lng: 127.6845 },
+    spots: {
+      day1: [
+        { id: 'd1-cruise', time: '18:45', durationMin: 70, area: '나하 국제거리', name: '국제거리 돈키호테 · 포장마차촌 산책', signature: '나하 메인 스트리트 야간 산책', estimatedJpy: 3000, mapQuery: 'Kokusai Dori Naha Okinawa', coords: { lat: 26.2155, lng: 127.685 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd1-dinner', time: '20:00', durationMin: 75, area: '국제거리', name: '아구 돼지 샤브샤브 · 오리온 맥주 저녁', signature: '흑돼지 샤브샤브 · 바다포도', estimatedJpy: 10500, mapQuery: 'Kokusai Dori Agu Shabu Okinawa', coords: { lat: 26.216, lng: 127.687 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day2: [
+        { id: 'd2-spot1', time: '09:30', durationMin: 110, area: '슈리 · 세나가섬', name: '우미카지 테라스 · 슈리성 주변 산책', signature: '오키나와 오션뷰 카페', estimatedJpy: 4500, mapQuery: 'Senagajima Umikaji Terrace Okinawa', coords: { lat: 26.1755, lng: 127.6416 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-lunch', time: '12:00', durationMin: 65, area: '나하', name: '오키나와 소바 · 타코라이스 점심', signature: '삼겹살 오키나와 소바', estimatedJpy: 4800, mapQuery: 'Okinawa Soba Naha', coords: { lat: 26.214, lng: 127.68 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd2-spot2', time: '16:30', durationMin: 90, area: '아메리칸빌리지 / 해변', name: '아메리칸 빌리지 · 선셋 비치', signature: '서해안 일몰 산책', estimatedJpy: 3000, mapQuery: 'Mihama American Village Okinawa', coords: { lat: 26.3164, lng: 127.7576 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-dinner', time: '19:15', durationMin: 75, area: '나하', name: '이시가키 소고기 스테이크 · 이자카야', signature: '오키나와 스타일 스테이크', estimatedJpy: 11000, mapQuery: 'Sam Steak Kokusai Dori Okinawa', coords: { lat: 26.215, lng: 127.683 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day3: [
+        { id: 'd3-market', time: '09:30', durationMin: 60, area: '마키시 시장', name: '제1마키시 공설시장 아점 · 포크타마고', signature: '스팸계란 주먹밥·해산물', estimatedJpy: 4200, mapQuery: 'Makishi Public Market Naha', coords: { lat: 26.2138, lng: 127.6887 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd3-shopping', time: '10:35', durationMin: 45, area: '국제거리', name: '자색고구마 타르트 · 흑당 면세 쇼핑', signature: '오카시고텐 기념품 마무리', estimatedJpy: 6000, mapQuery: 'Okashigoten Kokusai Dori', coords: { lat: 26.2152, lng: 127.686 }, category: '쇼핑', costCategory: 'activity', isFoodSpot: false },
+      ],
+    },
+  },
+  nagoya: {
+    cityLabel: '나고야',
+    defaultAirport: 'NGO',
+    defaultHub: '사카에 · 나고야역',
+    transitLabel: '메이테쓰 뮤스카이',
+    transitMin: 30,
+    airportFarePerPerson: 1250,
+    hubCoords: { lat: 35.1709, lng: 136.8815 },
+    spots: {
+      day1: [
+        { id: 'd1-cruise', time: '18:50', durationMin: 65, area: '사카에', name: '오아시스 21 · 미라이 타워 야경 산책', signature: '물빛 유리 지붕 야경', estimatedJpy: 2400, mapQuery: 'Oasis 21 Sakae Nagoya', coords: { lat: 35.1708, lng: 136.9094 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd1-dinner', time: '20:05', durationMin: 75, area: '사카에', name: '테바사키 닭날개 · 미소카츠 저녁', signature: '세카이노야마짱 · 야바톤', estimatedJpy: 7500, mapQuery: 'Sakae Yabaton Yamachan Nagoya', coords: { lat: 35.167, lng: 136.907 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day2: [
+        { id: 'd2-spot1', time: '09:30', durationMin: 95, area: '나고야성', name: '나고야성 · 혼마루 어전 관람', signature: '나고야 대표 역사 명소', estimatedJpy: 1500, mapQuery: 'Nagoya Castle Nagoya', coords: { lat: 35.1856, lng: 136.8997 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-lunch', time: '11:45', durationMin: 70, area: '사카에 · 아쓰타', name: '히츠마부시 장어덮밥 점심', signature: '나고야 명물 장어덮밥', estimatedJpy: 13500, mapQuery: 'Atsuta Horaiken Nagoya', coords: { lat: 35.125, lng: 136.909 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd2-spot2', time: '16:30', durationMin: 75, area: '오스', name: '오스 상점가 · 오스 관음 산책', signature: '빈티지·길거리 간식 거리', estimatedJpy: 3000, mapQuery: 'Osu Shopping Street Nagoya', coords: { lat: 35.1592, lng: 136.9022 }, category: '관광', costCategory: 'activity', isFoodSpot: false },
+        { id: 'd2-dinner', time: '19:15', durationMin: 75, area: '나고야역', name: '미소니코미 우동 · 이자카야 저녁', signature: '진한 적미소 우동·꼬치', estimatedJpy: 7200, mapQuery: 'Nagoya Station Dinner', coords: { lat: 35.1705, lng: 136.8825 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+      ],
+      day3: [
+        { id: 'd3-market', time: '09:30', durationMin: 55, area: '나고야역', name: '나고야 모닝 오구라 토스트 · 키시멘 아점', signature: '팥버터 토스트 + 커피 모닝', estimatedJpy: 3600, mapQuery: 'Nagoya Station Morning Cafe', coords: { lat: 35.171, lng: 136.882 }, category: '먹방', costCategory: 'food', isFoodSpot: true },
+        { id: 'd3-shopping', time: '10:35', durationMin: 45, area: '나고야역', name: '다카시마야 · 에스카 기념품 쇼핑', signature: '새우센베이·과자 면세 정리', estimatedJpy: 6000, mapQuery: 'JR Nagoya Takashimaya', coords: { lat: 35.1712, lng: 136.883 }, category: '쇼핑', costCategory: 'activity', isFoodSpot: false },
+      ],
+    },
+  },
+};
+
+export function resolveTripDestination(state) {
+  const fb = sanitizeFlightBooking(state?.flightBooking);
+  const acc = state?.accommodation || {};
+  const accText = [acc.name, acc.area, acc.address].filter((v) => typeof v === 'string' && v.trim()).join(' ');
+  const arrCode = fb.arrAirport;
+  const arrInfo = arrCode && AIRPORT_CITY_MAP[arrCode]?.country === 'JP' ? AIRPORT_CITY_MAP[arrCode] : null;
+
+  let key = '';
+  let source = 'default';
+  if (arrInfo && arrInfo.destinationKey) {
+    key = arrInfo.destinationKey;
+    source = 'flight';
+  } else if (fb.destinationKey && ['osaka', 'tokyo', 'fukuoka', 'sapporo', 'okinawa', 'nagoya'].includes(fb.destinationKey)) {
+    key = fb.destinationKey;
+    source = 'flight';
+  } else if (fb.arrCity) {
+    const matched = DESTINATION_INFER_RULES.find((r) => r.re.test(fb.arrCity));
+    if (matched) {
+      key = matched.key;
+      source = 'flight';
+    }
+  }
+  if (!key && accText) {
+    const matched = DESTINATION_INFER_RULES.find((r) => r.re.test(accText));
+    if (matched) {
+      key = matched.key;
+      source = 'accommodation';
+    }
+  }
+  if (!key) {
+    key = 'osaka';
+    source = 'default';
+  }
+
+  const rule = DESTINATION_INFER_RULES.find((r) => r.key === key) || DESTINATION_INFER_RULES[DESTINATION_INFER_RULES.length - 1];
+  const airportCode = arrInfo?.code || rule.airportCode;
+  const airportName = arrInfo?.name || rule.airportName;
+  const isOsaka = key === 'osaka';
+  let zoneKey = 'city-center';
+  let zoneLabel = acc.area?.trim() || CITY_TEMPLATE_PLANS[key]?.defaultHub || '시내 중심';
+  if (isOsaka) {
+    const inferred = inferOsakaZoneFromText(accText, 'dotonbori-namba');
+    zoneKey = accText ? inferred.zone : 'dotonbori-namba';
+    zoneLabel = OSAKA_ZONE_LABELS[zoneKey] || '난바 · 도톤보리';
+  }
+
+  return {
+    key,
+    cityLabel: rule.cityLabel,
+    airportCode,
+    airportName,
+    zoneKey,
+    zoneLabel,
+    isOsaka,
+    source,
+  };
+}
+
+function shiftClockMinutes(hhmm, deltaMin, fallback = '11:30') {
+  const baseMin = parseTimeToMinutes(hhmm);
+  if (baseMin === null) return fallback;
+  const total = Math.max(5 * 60, Math.min(23 * 60 + 30, baseMin + deltaMin));
+  return formatMinutesToTime(total);
+}
+
+function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
+  const tpl = CITY_TEMPLATE_PLANS[dest.key] || CITY_TEMPLATE_PLANS.tokyo;
+  const acc = state?.accommodation || {};
+  const hasAcc = hasConfiguredAccommodation(state);
+  const accName = hasAcc ? acc.name.trim() || '입력한 숙소' : `${tpl.cityLabel} 숙소`;
+  const accArea = hasAcc ? acc.area.trim() || accName : tpl.defaultHub;
+  const count = clampTravelerCount(state?.settings?.travelerCount, 3);
+  const out = effectiveFlights.outbound;
+  const inb = effectiveFlights.inbound;
+  const airportMoveDeadline = shiftClockMinutes(inb.depTime, -200, '11:30');
+  const arrivalTime = out.arrTime || '16:35';
+  const checkInDefaultTime = shiftClockMinutes(arrivalTime, 85, '18:00');
+  const airportFareTotal = (tpl.airportFarePerPerson || 1500) * count;
+
+  const makeSpot = (raw, cityKey) => ({
+    durationMin: 60,
+    zone: cityKey,
+    coords: tpl.hubCoords,
+    isFixedTime: false,
+    tip: '',
+    details: { address: raw.area || tpl.defaultHub, hours: raw.time || '' },
+    transitOptions: [],
+    planBs: [],
+    ...raw,
+    _cityKey: cityKey,
+  });
+
+  const d1Spots = [
+    makeSpot(
+      {
+        id: 'd1-airport',
+        time: arrivalTime,
+        durationMin: 70,
+        zone: 'airport',
+        isFixedTime: true,
+        transitCostIncludedInSpot: true,
+        category: '이동',
+        costCategory: 'transit',
+        isFoodSpot: false,
+        name: `${out.arrAirport} (${out.arrCode}) 도착 → ${accArea}`,
+        area: `${out.arrCode} → ${accArea}`,
+        transitFromPrev: `${out.airline} ${out.flightNo} 도착 (${arrivalTime}) · ${tpl.transitLabel} 약 ${tpl.transitMin}분`,
+        signature: `${tpl.transitLabel} ${count}인 편도`,
+        estimatedJpy: airportFareTotal,
+        tip: `입국 수속 및 수하물 수령 후 ${tpl.transitLabel}로 ${accArea} 방면 이동.`,
+        mapQuery: `${out.arrAirport}`,
+        details: {
+          address: `${out.arrAirport} → ${accArea}`,
+          hours: `${out.airline} ${out.flightNo} ${arrivalTime} 도착`,
+          priceBreakdown: `1인 약 ¥${Number(tpl.airportFarePerPerson || 1500).toLocaleString('ko-KR')} (${count}인 ¥${airportFareTotal.toLocaleString('ko-KR')})`,
+        },
+      },
+      dest.key,
+    ),
+    makeSpot(
+      {
+        id: 'd1-checkin',
+        requiresBooking: 'accommodation',
+        time: checkInDefaultTime,
+        durationMin: 40,
+        category: '숙소',
+        costCategory: 'lodging',
+        isFoodSpot: false,
+        name: `${accName} 체크인 & 짐 정리`,
+        area: accArea,
+        transitFromPrev: `${out.arrCode}에서 이동 후 숙소 입실`,
+        signature: `${accName} 체크인`,
+        estimatedJpy: 0,
+        mapQuery: acc.address || accName,
+      },
+      dest.key,
+    ),
+    ...tpl.spots.day1.map((s) => makeSpot(s, dest.key)),
+  ];
+
+  const d2Spots = [
+    makeSpot(tpl.spots.day2[0], dest.key),
+    makeSpot(tpl.spots.day2[1], dest.key),
+    makeSpot(
+      {
+        id: 'd2-clinic',
+        requiresBooking: 'clinic',
+        time: '13:00',
+        durationMin: 60,
+        isFixedTime: true,
+        category: '병원',
+        costCategory: 'clinic',
+        isFoodSpot: false,
+        name: '예약 병원 방문',
+        area: accArea,
+        signature: '예약 방문',
+        estimatedJpy: 0,
+        mapQuery: accArea,
+      },
+      dest.key,
+    ),
+    makeSpot(
+      {
+        id: 'd2-fridge-drop',
+        requiresBooking: 'clinic-accommodation',
+        time: '14:25',
+        durationMin: 35,
+        category: '숙소',
+        costCategory: 'lodging',
+        isFoodSpot: false,
+        name: `${accName} 복귀 · 냉장 보관`,
+        area: accArea,
+        signature: '숙소 복귀 휴식',
+        estimatedJpy: 0,
+        mapQuery: acc.address || accName,
+      },
+      dest.key,
+    ),
+    makeSpot(tpl.spots.day2[2], dest.key),
+    makeSpot(tpl.spots.day2[3], dest.key),
+  ];
+
+  const d3Spots = [
+    makeSpot(
+      {
+        id: 'd3-checkout',
+        requiresBooking: 'accommodation',
+        time: '09:00',
+        durationMin: 20,
+        category: '준비',
+        costCategory: 'transit',
+        isFoodSpot: false,
+        name: `${accName} 체크아웃 · 짐 보관/공항 이동 준비`,
+        area: accArea,
+        transitFromPrev: `${accName} 출발`,
+        signature: '체크아웃 및 수하물 정리',
+        estimatedJpy: 0,
+        mapQuery: acc.address || accName,
+      },
+      dest.key,
+    ),
+    ...tpl.spots.day3.map((s) => makeSpot(s, dest.key)),
+    makeSpot(
+      {
+        id: 'd3-airport-move',
+        time: airportMoveDeadline,
+        durationMin: tpl.transitMin || 50,
+        deadlineTime: airportMoveDeadline,
+        deadlineType: 'airport',
+        zone: 'airport',
+        isFixedTime: true,
+        transitCostIncludedInSpot: true,
+        category: '이동',
+        costCategory: 'transit',
+        isFoodSpot: false,
+        name: `${accArea} → ${inb.depAirport} (${inb.depCode}) 이동 [출국 데드라인]`,
+        area: `${accArea} → ${inb.depCode}`,
+        transitFromPrev: `${tpl.transitLabel} 약 ${tpl.transitMin}분`,
+        signature: `${inb.airline} ${inb.flightNo} (${inb.depTime} 출발) 수속 이동`,
+        estimatedJpy: airportFareTotal,
+        tip: `${inb.airline} ${inb.flightNo}(${inb.depTime} 출발) 탑승 수속을 위해 ${airportMoveDeadline}에는 공항행 열차에 탑승하세요.`,
+        mapQuery: `${inb.depAirport}`,
+        details: {
+          address: `${accArea} → ${inb.depAirport}`,
+          hours: `${airportMoveDeadline} 출발 권장 (${inb.depTime} 항공편)`,
+          priceBreakdown: `1인 약 ¥${Number(tpl.airportFarePerPerson || 1500).toLocaleString('ko-KR')}`,
+        },
+      },
+      dest.key,
+    ),
+  ];
+
+  const dayMeta = [
+    {
+      id: 'day1',
+      shortLabel: 'Day 1',
+      title: `${dest.cityLabel} 도착 & ${hasAcc ? `${accName} 체크인 · ` : ''}${tpl.defaultHub} 야경`,
+      areaSummary: `${out.arrCode} 공항 → ${accArea} · ${tpl.defaultHub}`,
+      theme: `${out.airline} ${out.flightNo} 도착 후 ${accArea} 숙소 중심 첫날 야경·먹방 동선`,
+      spots: d1Spots,
+    },
+    {
+      id: 'day2',
+      shortLabel: 'Day 2',
+      title: `${dest.cityLabel} 핵심 명소 · 대표 먹방 투어`,
+      areaSummary: `${dest.cityLabel} 주요 명소 · ${accArea} · 야경 코스`,
+      theme: `${accArea} 숙소 동선에 맞춰 ${dest.cityLabel} 핵심 스팟과 대표 먹방을 효율적으로 연결`,
+      spots: d2Spots,
+    },
+    {
+      id: 'day3',
+      shortLabel: 'Day 3',
+      title: `${hasAcc ? `${accName} 체크아웃 · ` : ''}${dest.cityLabel} 마무리 → ${inb.depCode} 출국`,
+      areaSummary: `${accArea} → ${inb.depAirport} (${inb.depCode})`,
+      theme: `아침 쇼핑·브런치 후 ${airportMoveDeadline} 공항 출발 데드라인 준수`,
+      spots: d3Spots,
+    },
+  ];
+
+  return dayMeta.map((d, idx) => {
+    const info = resolvedDates[idx];
+    return {
+      ...d,
+      isoDate: info ? info.isoDate : '',
+      dateLabel: info ? info.dateLabel : '날짜 미설정',
+    };
+  });
+}
+
 export function resolveEffectiveTripData(tripData, state) {
   if (!tripData || typeof tripData !== 'object') return tripData;
   const resolvedDates = resolveDayDatesForState(tripData, state);
@@ -1346,47 +2115,159 @@ export function resolveEffectiveTripData(tripData, state) {
   const accName = hasAcc ? state.accommodation.name.trim() || '숙소' : '숙소';
   const clinicName = hasClinic ? state.clinicBooking.name.trim() || '예약 병원' : '';
 
-  const days = (Array.isArray(tripData.days) ? tripData.days : []).map((day) => {
-    const info = dateByDayId.get(day.id);
-    let title = day.title || '';
-    let areaSummary = day.areaSummary || '';
-    let theme = day.theme || '';
+  const dest = resolveTripDestination(state);
+  const fb = sanitizeFlightBooking(state?.flightBooking);
+  const hasFlightRoutePatch = Boolean(
+    fb.arrAirport ||
+      fb.depAirport ||
+      fb.airline ||
+      fb.outboundFlightNo ||
+      fb.inboundFlightNo ||
+      fb.outboundArrTime ||
+      fb.inboundDepTime ||
+      fb.destinationKey,
+  );
 
-    if (day.id === 'day1') {
-      title = hasAcc ? `도착 & ${accName} 체크인 · 도톤보리 크루즈 · 먹방` : '오사카 도착 · 도톤보리 크루즈 · 오코노미야키';
-      areaSummary = hasAcc ? `간사이공항 T1 → ${accName} · 도톤보리 · 먹방` : '간사이공항 T1 → 난바 · 도톤보리 리버 크루즈 · 먹방';
-      theme = hasAcc
-        ? `입국 후 ${accName} 체크인 뒤 도톤보리 야경 크루즈와 대표 먹방 즐기기`
-        : '입국 후 난바·도톤보리 야경 크루즈와 오사카 대표 먹방을 여유롭게 즐기기';
-    } else if (day.id === 'day2') {
-      if (hasClinic && hasAcc) {
-        title = `오사카성 · ${clinicName} · ${accName} 복귀 & 우메다 야경`;
-        areaSummary = `오사카성 → ${clinicName} → ${accName} → 우메다 · 야키니쿠`;
-      } else if (hasClinic) {
-        title = `오사카성 · 점심 · ${clinicName} · 우메다 야경`;
-        areaSummary = `오사카성 → 점심 → ${clinicName} → 우메다 공중정원 · 야키니쿠`;
-      } else {
-        title = '오사카성 천수각 · 신사이바시 점심 · 우메다 스카이빌딩 야경';
-        areaSummary = '오사카성 → 신사이바시 → 우메다 공중정원 · 야키니쿠';
-        theme = '오전 오사카성 산책 후 신사이바시 점심과 우메다 야경 코스로 알차게 이동';
+  const origFlights = tripData.flights || {};
+  const origOut = origFlights.outbound || {};
+  const origIn = origFlights.inbound || {};
+
+  const effDepCode = fb.depAirport || origOut.depCode || 'ICN';
+  const effArrCode = fb.arrAirport || (dest.isOsaka ? origOut.arrCode || 'KIX' : dest.airportCode);
+  const depAirportInfo = AIRPORT_CITY_MAP[effDepCode];
+  const arrAirportInfo = AIRPORT_CITY_MAP[effArrCode];
+  const effAirline = fb.airline || origOut.airline || '진에어';
+  const effOutFlightNo = fb.outboundFlightNo || origOut.flightNo || '';
+  const effInFlightNo = fb.inboundFlightNo || origIn.flightNo || '';
+  const effOutDepTime = fb.outboundDepTime || origOut.depTime || '14:50';
+  const effOutArrTime = fb.outboundArrTime || origOut.arrTime || '16:35';
+  const effInDepTime = fb.inboundDepTime || origIn.depTime || '14:50';
+  const effInArrTime = fb.inboundArrTime || origIn.arrTime || '16:50';
+  const d1DateInfo = dateByDayId.get('day1');
+  const d3DateInfo = dateByDayId.get('day3');
+  const effOutDate = fb.outboundDate
+    ? formatKoreanDateLabel(fb.outboundDate)
+    : d1DateInfo?.isPeriodConfigured
+      ? d1DateInfo.dateLabel
+      : origOut.date || '';
+  const effInDate = fb.inboundDate
+    ? formatKoreanDateLabel(fb.inboundDate)
+    : d3DateInfo?.isPeriodConfigured
+      ? d3DateInfo.dateLabel
+      : origIn.date || '';
+  const effDeadlineTime = shiftClockMinutes(effInDepTime, -200, '11:30');
+  const effArrHub = arrAirportInfo?.hubName || (dest.isOsaka ? '난카이 난바역' : dest.zoneLabel);
+
+  const effectiveFlights = {
+    ...origFlights,
+    outbound: {
+      ...origOut,
+      date: effOutDate,
+      depCode: effDepCode,
+      depAirport: depAirportInfo ? depAirportInfo.name : origOut.depAirport,
+      depTime: effOutDepTime,
+      arrCode: effArrCode,
+      arrAirport: arrAirportInfo ? arrAirportInfo.name : origOut.arrAirport,
+      arrTime: effOutArrTime,
+      airline: effAirline,
+      flightNo: effOutFlightNo,
+    },
+    inbound: {
+      ...origIn,
+      date: effInDate,
+      depCode: effArrCode,
+      depAirport: arrAirportInfo ? arrAirportInfo.name : origIn.depAirport,
+      depTime: effInDepTime,
+      arrCode: effDepCode,
+      arrAirport: depAirportInfo ? depAirportInfo.name : origIn.arrAirport,
+      arrTime: effInArrTime,
+      airline: effAirline,
+      flightNo: effInFlightNo,
+      airportDeadline: `${effDeadlineTime} ${effArrHub} 출발 권장 (출국 ${effInDepTime} 기준)`,
+    },
+  };
+
+  let days;
+  if (!dest.isOsaka) {
+    days = buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights);
+  } else {
+    days = (Array.isArray(tripData.days) ? tripData.days : []).map((day) => {
+      const info = dateByDayId.get(day.id);
+      let title = day.title || '';
+      let areaSummary = day.areaSummary || '';
+      let theme = day.theme || '';
+      let spots = Array.isArray(day.spots) ? day.spots : [];
+
+      if (hasFlightRoutePatch) {
+        spots = spots.map((spot) => {
+          if (spot.id === 'd1-airport') {
+            return {
+              ...spot,
+              time: effOutArrTime,
+              name: `${effectiveFlights.outbound.arrAirport} (${effArrCode}) 도착 → ${hasAcc ? dest.zoneLabel : '난카이 난바역'}`,
+              area: `${effectiveFlights.outbound.arrAirport} → ${hasAcc ? dest.zoneLabel : '난바'}`,
+              transitFromPrev: `${effAirline} ${effOutFlightNo} 도착 (${effOutArrTime}) · ${arrAirportInfo?.airportTransitHint || '라피트 38분 / 공항급행 45분'}`,
+              details: {
+                ...(spot.details || {}),
+                hours: `${effAirline} ${effOutFlightNo} ${effOutArrTime} 도착 예정 · 입국 수속 약 35분`,
+              },
+            };
+          }
+          if (spot.id === 'd3-airport-move') {
+            return {
+              ...spot,
+              time: effDeadlineTime,
+              deadlineTime: effDeadlineTime,
+              name: `${hasAcc ? dest.zoneLabel : '난카이 난바역'} → ${effectiveFlights.inbound.depAirport} (${effArrCode}) 이동 [출국 데드라인]`,
+              area: `${hasAcc ? dest.zoneLabel : '난바'} → ${effectiveFlights.inbound.depAirport}`,
+              tip: `${effAirline} ${effInFlightNo}(${effInDepTime} 출발) 수속 여유를 위해 ${effDeadlineTime} 열차 탑승 권장.`,
+              details: {
+                ...(spot.details || {}),
+                hours: `${effDeadlineTime} 출발 목표 (${effInDepTime} 항공편)`,
+              },
+            };
+          }
+          return spot;
+        });
       }
-    } else if (day.id === 'day3') {
-      title = hasAcc ? `${accName} 체크아웃 · 구로몬시장 · 간사이공항 출국` : '구로몬시장 · 난바 쇼핑 · 간사이공항 출국';
-      areaSummary = hasAcc ? `${accName} → 난카이 난바역 · 구로몬시장 → 간사이공항 T1` : '난카이 난바역 · 구로몬시장 · 쇼핑 → 간사이공항 T1';
-      theme = hasAcc
-        ? `아침 ${accName} 체크아웃 후 구로몬시장을 둘러보고 11:30 공항 열차 데드라인 사수`
-        : '구로몬시장·난바 쇼핑을 마치고 11:30 난카이 난바역 공항 열차 데드라인 사수';
-    }
 
-    return {
-      ...day,
-      isoDate: info ? info.isoDate : '',
-      dateLabel: info ? info.dateLabel : '날짜 미설정',
-      title,
-      areaSummary,
-      theme,
-    };
-  });
+      if (day.id === 'day1') {
+        title = hasAcc ? `도착 & ${accName} 체크인 · 도톤보리 크루즈 · 먹방` : '오사카 도착 · 도톤보리 크루즈 · 오코노미야키';
+        areaSummary = hasAcc ? `${effectiveFlights.outbound.arrAirport} → ${accName} (${dest.zoneLabel}) · 도톤보리 · 먹방` : `${effectiveFlights.outbound.arrAirport} → 난바 · 도톤보리 리버 크루즈 · 먹방`;
+        theme = hasAcc
+          ? `입국 후 ${accName} 체크인 뒤 도톤보리 야경 크루즈와 대표 먹방 즐기기`
+          : '입국 후 난바·도톤보리 야경 크루즈와 오사카 대표 먹방을 여유롭게 즐기기';
+      } else if (day.id === 'day2') {
+        if (hasClinic && hasAcc) {
+          title = `오사카성 · ${clinicName} · ${accName} 복귀 & 우메다 야경`;
+          areaSummary = `오사카성 → ${clinicName} → ${accName} → 우메다 · 야키니쿠`;
+        } else if (hasClinic) {
+          title = `오사카성 · 점심 · ${clinicName} · 우메다 야경`;
+          areaSummary = `오사카성 → 점심 → ${clinicName} → 우메다 공중정원 · 야키니쿠`;
+        } else {
+          title = '오사카성 천수각 · 신사이바시 점심 · 우메다 스카이빌딩 야경';
+          areaSummary = '오사카성 → 신사이바시 → 우메다 공중정원 · 야키니쿠';
+          theme = '오전 오사카성 산책 후 신사이바시 점심과 우메다 야경 코스로 알차게 이동';
+        }
+      } else if (day.id === 'day3') {
+        title = hasAcc ? `${accName} 체크아웃 · 구로몬시장 · ${effectiveFlights.inbound.depAirport} 출국` : `구로몬시장 · 난바 쇼핑 · ${effectiveFlights.inbound.depAirport} 출국`;
+        areaSummary = hasAcc ? `${accName} → 난카이 난바역 · 구로몬시장 → ${effectiveFlights.inbound.depAirport}` : `난카이 난바역 · 구로몬시장 · 쇼핑 → ${effectiveFlights.inbound.depAirport}`;
+        theme = hasAcc
+          ? `아침 ${accName} 체크아웃 후 구로몬시장을 둘러보고 ${effDeadlineTime} 공항 열차 데드라인 사수`
+          : `구로몬시장·난바 쇼핑을 마치고 ${effDeadlineTime} 공항 열차 데드라인 사수`;
+      }
+
+      return {
+        ...day,
+        isoDate: info ? info.isoDate : '',
+        dateLabel: info ? info.dateLabel : '날짜 미설정',
+        title,
+        areaSummary,
+        theme,
+        spots,
+      };
+    });
+  }
 
   const periodLabel = formatHeaderPeriodLabel(state?.tripPeriod, days.length || 3);
   return {
@@ -1394,7 +2275,10 @@ export function resolveEffectiveTripData(tripData, state) {
     meta: {
       ...(tripData.meta || {}),
       dateRange: periodLabel,
+      title: `${dest.cityLabel} 2박 3일 먹방·여행 동선`,
     },
+    destination: dest,
+    flights: effectiveFlights,
     days,
   };
 }
@@ -3058,27 +3942,218 @@ export function applyRecommendedClinic(state, rec) {
   });
 }
 
+function mirrorTicket0ToSecrets(tickets, prevSecrets) {
+  const first = Array.isArray(tickets) && tickets.length > 0 ? tickets[0] : null;
+  if (!first) {
+    return {
+      passengerName: '',
+      agencyRef: '',
+      ticketNo: '',
+      airlineRef: '',
+    };
+  }
+  return {
+    passengerName: first.passengerName || prevSecrets?.passengerName || '',
+    agencyRef: first.agencyRef || prevSecrets?.agencyRef || '',
+    ticketNo: first.ticketNo || prevSecrets?.ticketNo || '',
+    airlineRef: first.airlineRef || prevSecrets?.airlineRef || '',
+  };
+}
+
 export function updateBookingSecrets(state, patch = {}) {
-  const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : state.bookingSecrets[key]);
+  const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : state?.bookingSecrets?.[key] || '');
+  const nextSecrets = {
+    passengerName: sanitize('passengerName'),
+    agencyRef: sanitize('agencyRef'),
+    ticketNo: sanitize('ticketNo'),
+    airlineRef: sanitize('airlineRef'),
+  };
+  const prevTickets = Array.isArray(state?.flightTickets) ? [...state.flightTickets] : [];
+  let nextTickets;
+  if (prevTickets.length === 0) {
+    const promoted = sanitizeFlightTicketItem(nextSecrets, 'ticket-1');
+    nextTickets = promoted ? [promoted] : [];
+  } else {
+    const updatedFirst = sanitizeFlightTicketItem({ ...prevTickets[0], ...nextSecrets }, prevTickets[0].id || 'ticket-1');
+    nextTickets = updatedFirst ? [updatedFirst, ...prevTickets.slice(1)] : prevTickets.slice(1);
+  }
   return {
     ...state,
-    bookingSecrets: {
-      passengerName: sanitize('passengerName'),
-      agencyRef: sanitize('agencyRef'),
-      ticketNo: sanitize('ticketNo'),
-      airlineRef: sanitize('airlineRef'),
+    bookingSecrets: nextSecrets,
+    flightTickets: nextTickets,
+  };
+}
+
+export function updateFlightBooking(state, patch = {}) {
+  const prev = sanitizeFlightBooking(state?.flightBooking);
+  const next = sanitizeFlightBooking({
+    ...prev,
+    ...(patch && typeof patch === 'object' ? patch : {}),
+  });
+  let nextState = {
+    ...state,
+    flightBooking: next,
+  };
+  if (isIsoDateString(next.outboundDate)) {
+    nextState = updateTripPeriod(nextState, {
+      startDate: next.outboundDate,
+      endDate: isIsoDateString(next.inboundDate) ? next.inboundDate : state?.tripPeriod?.endDate || '',
+    });
+  }
+  return nextState;
+}
+
+export function upsertFlightTicket(state, ticketInput = {}) {
+  if (!ticketInput || typeof ticketInput !== 'object') return state;
+  const prevTickets = sanitizeFlightTickets(state?.flightTickets, state?.bookingSecrets);
+  const rawId = typeof ticketInput.id === 'string' ? ticketInput.id.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48) : '';
+  const cleanCandidate = sanitizeFlightTicketItem(ticketInput, rawId || `ticket-${Date.now().toString(36)}`);
+  if (!cleanCandidate) return state;
+
+  let matchIdx = rawId ? prevTickets.findIndex((t) => t.id === rawId) : -1;
+  if (matchIdx < 0 && cleanCandidate.ticketNo) {
+    matchIdx = prevTickets.findIndex((t) => t.ticketNo && t.ticketNo === cleanCandidate.ticketNo);
+  }
+  if (matchIdx < 0 && cleanCandidate.passengerName) {
+    matchIdx = prevTickets.findIndex(
+      (t) => t.passengerName && t.passengerName.toUpperCase() === cleanCandidate.passengerName.toUpperCase(),
+    );
+  }
+
+  let nextTickets;
+  if (matchIdx >= 0) {
+    const existing = prevTickets[matchIdx];
+    const merged = sanitizeFlightTicketItem(
+      {
+        ...existing,
+        passengerName: cleanCandidate.passengerName || existing.passengerName,
+        agencyRef: cleanCandidate.agencyRef || existing.agencyRef,
+        ticketNo: cleanCandidate.ticketNo || existing.ticketNo,
+        airlineRef: cleanCandidate.airlineRef || existing.airlineRef,
+        seatNo: cleanCandidate.seatNo || existing.seatNo,
+        memo: cleanCandidate.memo || existing.memo,
+      },
+      existing.id,
+    );
+    nextTickets = prevTickets.map((t, i) => (i === matchIdx && merged ? merged : t));
+  } else {
+    if (prevTickets.length >= 12) return state;
+    let newId = rawId || `ticket-${prevTickets.length + 1}`;
+    const usedIds = new Set(prevTickets.map((t) => t.id));
+    let seq = prevTickets.length + 1;
+    while (usedIds.has(newId)) {
+      seq += 1;
+      newId = `ticket-${seq}`;
+    }
+    nextTickets = [...prevTickets, { ...cleanCandidate, id: newId }];
+  }
+
+  return {
+    ...state,
+    flightTickets: nextTickets,
+    bookingSecrets: mirrorTicket0ToSecrets(nextTickets, state?.bookingSecrets),
+  };
+}
+
+export function removeFlightTicket(state, ticketId) {
+  const prevTickets = sanitizeFlightTickets(state?.flightTickets, state?.bookingSecrets);
+  const nextTickets = prevTickets.filter((t) => t.id !== ticketId);
+  return {
+    ...state,
+    flightTickets: nextTickets,
+    bookingSecrets: mirrorTicket0ToSecrets(nextTickets, {}),
+  };
+}
+
+function createNextFlightAttachmentId(list) {
+  const used = new Set((Array.isArray(list) ? list : []).map((x) => x?.id).filter(Boolean));
+  let idx = (Array.isArray(list) ? list.length : 0) + 1;
+  let cand = `flt-${Date.now().toString(36)}-${idx}`;
+  while (used.has(cand)) {
+    idx += 1;
+    cand = `flt-${Date.now().toString(36)}-${idx}`;
+  }
+  return cand;
+}
+
+export function addFlightAttachmentMeta(state, meta) {
+  const prev = getFlightAttachments(state);
+  if (prev.length >= MAX_FLIGHT_ATTACHMENTS) return state;
+  const id = (typeof meta?.id === 'string' && meta.id.trim()) || createNextFlightAttachmentId(prev);
+  const cleanMeta = sanitizeBookingAttachmentMeta(
+    { ...(meta && typeof meta === 'object' ? meta : {}), id },
+    { maxDataUrlLen: 160000, defaultId: id },
+  );
+  if (!cleanMeta) return state;
+  const prevAtt = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    bookingAttachments: {
+      flight: sanitizeFlightAttachments([...prev, cleanMeta]),
+      accommodation: sanitizeBookingAttachmentMeta(prevAtt.accommodation),
+      clinic: sanitizeBookingAttachmentMeta(prevAtt.clinic),
+    },
+  };
+}
+
+export function replaceFlightAttachmentMeta(state, attachmentId, meta) {
+  const prev = getFlightAttachments(state);
+  const idx = prev.findIndex((item) => item.id === attachmentId);
+  if (idx < 0) return addFlightAttachmentMeta(state, meta);
+  const cleanMeta = sanitizeBookingAttachmentMeta(
+    { ...(meta && typeof meta === 'object' ? meta : {}), id: attachmentId },
+    { maxDataUrlLen: 160000, defaultId: attachmentId },
+  );
+  if (!cleanMeta) return state;
+  const nextList = prev.map((item, i) => (i === idx ? cleanMeta : item));
+  const prevAtt = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    bookingAttachments: {
+      flight: sanitizeFlightAttachments(nextList),
+      accommodation: sanitizeBookingAttachmentMeta(prevAtt.accommodation),
+      clinic: sanitizeBookingAttachmentMeta(prevAtt.clinic),
+    },
+  };
+}
+
+export function removeFlightAttachmentMeta(state, attachmentId) {
+  const prev = getFlightAttachments(state);
+  const nextList = prev.filter((item) => item.id !== attachmentId);
+  const prevAtt = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    bookingAttachments: {
+      flight: sanitizeFlightAttachments(nextList),
+      accommodation: sanitizeBookingAttachmentMeta(prevAtt.accommodation),
+      clinic: sanitizeBookingAttachmentMeta(prevAtt.clinic),
     },
   };
 }
 
 export function setBookingAttachmentMeta(state, slot, meta) {
   if (!ATTACHMENT_SLOTS.includes(slot)) return state;
-  const cleanMeta = sanitizeBookingAttachmentMeta(meta);
   const prev = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  if (slot === 'flight') {
+    const nextFlight = Array.isArray(meta)
+      ? sanitizeFlightAttachments(meta)
+      : meta
+        ? sanitizeFlightAttachments([meta])
+        : [];
+    return {
+      ...state,
+      bookingAttachments: {
+        flight: nextFlight,
+        accommodation: sanitizeBookingAttachmentMeta(prev.accommodation),
+        clinic: sanitizeBookingAttachmentMeta(prev.clinic),
+      },
+    };
+  }
+  const cleanMeta = sanitizeBookingAttachmentMeta(meta);
   return {
     ...state,
     bookingAttachments: {
-      flight: slot === 'flight' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.flight),
+      flight: sanitizeFlightAttachments(prev.flight),
       accommodation: slot === 'accommodation' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.accommodation),
       clinic: slot === 'clinic' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.clinic),
     },
@@ -3091,7 +4166,7 @@ export function clearBookingAttachmentMeta(state, slot) {
   return {
     ...state,
     bookingAttachments: {
-      flight: slot === 'flight' ? null : sanitizeBookingAttachmentMeta(prev.flight),
+      flight: slot === 'flight' ? [] : sanitizeFlightAttachments(prev.flight),
       accommodation: slot === 'accommodation' ? null : sanitizeBookingAttachmentMeta(prev.accommodation),
       clinic: slot === 'clinic' ? null : sanitizeBookingAttachmentMeta(prev.clinic),
     },
@@ -3104,42 +4179,86 @@ function normalizeParsedPassengerName(raw) {
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\b(?:MR|MS|MRS|MISS|MSTR)\b\.?/gi, ' ')
     .replace(/[^A-Za-z/\s-]/g, ' ')
+    .replace(/(?:^|\s)-+(?=\s|$)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
   if (cleaned.includes('/')) {
     cleaned = cleaned.replace(/\s*\/\s*/, '/').trim();
-    const parts = cleaned.split('/');
+    const parts = cleaned.split('/').map((p) => p.replace(/^-+|-+$/g, '').replace(/\s+/g, ' ').trim());
     if (parts.length >= 2 && parts[0].length >= 2 && parts[1].length >= 2) {
-      return `${parts[0].toUpperCase()}/${parts[1].replace(/\s+/g, ' ').trim().toUpperCase()}`.slice(0, 50);
+      return `${parts[0].toUpperCase()}/${parts[1].toUpperCase()}`.slice(0, 50);
     }
   }
-  const words = cleaned.split(/\s+/).filter((w) => w.length >= 2);
+  const words = cleaned
+    .split(/\s+/)
+    .map((w) => w.replace(/^-+|-+$/g, ''))
+    .filter((w) => w.length >= 2);
   if (words.length >= 2 && words.length <= 4) {
     return words.join(' ').toUpperCase().slice(0, 50);
   }
   return '';
 }
 
+const AIRLINE_NAME_RULES = [
+  { name: '진에어', codes: ['LJ'], re: /진에어|jin\s*air|\bLJ\s*-?\s*\d{2,4}\b/i },
+  { name: '대한항공', codes: ['KE'], re: /대한항공|korean\s*air|\bKE\s*-?\s*\d{2,4}\b/i },
+  { name: '아시아나항공', codes: ['OZ'], re: /아시아나|asiana|\bOZ\s*-?\s*\d{2,4}\b/i },
+  { name: '제주항공', codes: ['7C'], re: /제주항공|jeju\s*air|\b7C\s*-?\s*\d{2,4}\b/i },
+  { name: '티웨이항공', codes: ['TW'], re: /티웨이|t'?way|\bTW\s*-?\s*\d{2,4}\b/i },
+  { name: '에어부산', codes: ['BX'], re: /에어부산|air\s*busan|\bBX\s*-?\s*\d{2,4}\b/i },
+  { name: '에어서울', codes: ['RS'], re: /에어서울|air\s*seoul|\bRS\s*-?\s*\d{2,4}\b/i },
+  { name: '이스타항공', codes: ['ZE'], re: /이스타|eastar|\bZE\s*-?\s*\d{2,4}\b/i },
+  { name: '에어프레미아', codes: ['YP'], re: /에어프레미아|air\s*premia|\bYP\s*-?\s*\d{2,4}\b/i },
+  { name: '피치항공', codes: ['MM'], re: /피치|peach|\bMM\s*-?\s*\d{2,4}\b/i },
+  { name: 'ANA', codes: ['NH'], re: /\bANA\b|전일본공수|\bNH\s*-?\s*\d{2,4}\b/i },
+  { name: 'JAL', codes: ['JL'], re: /\bJAL\b|일본항공|\bJL\s*-?\s*\d{2,4}\b/i },
+];
+
+const KR_AIRPORT_KEYWORDS = [
+  { code: 'ICN', re: /\bICN\b|인천(?:\s*국제)?\s*공항|incheon/i },
+  { code: 'GMP', re: /\bGMP\b|김포(?:\s*국제)?\s*공항|gimpo/i },
+  { code: 'PUS', re: /\bPUS\b|김해(?:\s*국제)?\s*공항|부산|gimhae/i },
+  { code: 'CJU', re: /\bCJU\b|제주(?:\s*국제)?\s*공항|jeju/i },
+  { code: 'TAE', re: /\bTAE\b|대구(?:\s*국제)?\s*공항|daegu/i },
+  { code: 'CJJ', re: /\bCJJ\b|청주(?:\s*국제)?\s*공항|cheongju/i },
+];
+
+const JP_AIRPORT_KEYWORDS = [
+  { code: 'KIX', re: /\bKIX\b|간사이(?:\s*국제)?\s*공항|kansai|오사카/i },
+  { code: 'ITM', re: /\bITM\b|이타미(?:\s*국제)?\s*공항|itami/i },
+  { code: 'NRT', re: /\bNRT\b|나리타(?:\s*국제)?\s*공항|narita/i },
+  { code: 'HND', re: /\bHND\b|하네다(?:\s*국제)?\s*공항|haneda/i },
+  { code: 'FUK', re: /\bFUK\b|후쿠오카(?:\s*국제)?\s*공항|fukuoka/i },
+  { code: 'CTS', re: /\bCTS\b|신치토세(?:\s*국제)?\s*공항|치토세|삿포로|chitose|sapporo/i },
+  { code: 'OKA', re: /\bOKA\b|나하(?:\s*국제)?\s*공항|오키나와|naha|okinawa/i },
+  { code: 'NGO', re: /\bNGO\b|주부(?:\s*센트레아)?\s*공항|센트레아|나고야|nagoya|centrair/i },
+];
+
+const PAX_STOP_SLASH_RE = /^(?:STATUS|FLIGHT|CHECK|PLEASE|TICKET|BOOKING|AIRLINE|OUTBOUND|INBOUND|AM|PM)$/i;
+
 export function parseFlightBookingText(rawText) {
   const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n') : '';
   const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
 
-  let ticketNo = '';
-  const labeledTicketMatch = text.match(
-    /(?:티켓\s*번호|항공권\s*번호|e[-\s]?ticket(?:\s*no\.?)?|ticket\s*no\.?|etkt)\s*[:：#-]?\s*([0-9][0-9\-\s]{11,16}[0-9])/i,
-  );
-  if (labeledTicketMatch) {
-    const digits = labeledTicketMatch[1].replace(/\D/g, '');
-    if (digits.length === 13) ticketNo = digits;
-  }
-  if (!ticketNo) {
-    const fallbackTicketMatch = text.match(/(?<!\d)(\d{3}[-\s]?\d{10})(?!\d)/);
-    if (fallbackTicketMatch) {
-      const digits = fallbackTicketMatch[1].replace(/\D/g, '');
-      if (digits.length === 13) ticketNo = digits;
+  // 모든 13자리 티켓번호 수집
+  const ticketNos = [];
+  const seenTickets = new Set();
+  const pushTicket = (digits) => {
+    if (digits && digits.length === 13 && !seenTickets.has(digits)) {
+      seenTickets.add(digits);
+      ticketNos.push(digits);
     }
+  };
+  for (const m of text.matchAll(
+    /(?:티켓\s*번호|항공권\s*번호|e[-\s]?ticket(?:\s*no\.?)?|ticket\s*no\.?|etkt)\s*[:：#-]?\s*([0-9][0-9\-\s]{11,16}[0-9])/gi,
+  )) {
+    pushTicket(m[1].replace(/\D/g, ''));
   }
+  for (const m of text.matchAll(/(?<!\d)(\d{3}[-\s]?\d{10})(?!\d)/g)) {
+    pushTicket(m[1].replace(/\D/g, ''));
+  }
+  let ticketNo = ticketNos[0] || '';
 
   let airlineRef = '';
   const labeledAirlineMatch = text.match(
@@ -3208,7 +4327,6 @@ export function parseFlightBookingText(rawText) {
           const cand = normalizeAgencyCandidate(m[1]);
           if (cand) return cand;
         }
-        // 라벨-값이 줄바꿈된 경우 다음 1~2줄의 단독 코드 줄에서만 예약번호 후보를 탐색한다.
         for (let offset = 1; offset <= 2 && i + offset < lines.length; offset += 1) {
           const nextLine = lines[i + offset];
           if (!nextLine) continue;
@@ -3237,24 +4355,43 @@ export function parseFlightBookingText(rawText) {
     }
   }
 
-  let passengerName = '';
+  // 복수 탑승객 추출
+  const passengerNames = [];
+  const seenNames = new Set();
+  const pushPaxName = (cand) => {
+    if (!cand || seenNames.has(cand)) return;
+    seenNames.add(cand);
+    passengerNames.push(cand);
+  };
   for (const line of lines) {
     const m = line.match(
       /(?:대표\s*)?(?:탑승객(?:\s*명|\s*영문명)?|승객명?|성명|passenger(?:\s*name)?|pax|name)\s*[:：-]?\s*([^\n]+)/i,
     );
     if (m) {
       const normalized = normalizeParsedPassengerName(m[1]);
-      if (normalized) {
-        passengerName = normalized;
-        break;
-      }
+      if (normalized) pushPaxName(normalized);
     }
   }
-  if (!passengerName) {
-    const slashMatch = text.match(/\b([A-Z]{2,20}\/[A-Z]{2,20})(?:\s+(?:MR|MS|MRS|MISS))?\b/);
-    if (slashMatch) {
-      passengerName = normalizeParsedPassengerName(slashMatch[1]);
-    }
+  for (const m of text.matchAll(/\b([A-Z]{2,20}\/[A-Z]{2,20})(?:\s+(?:MR|MS|MRS|MISS|MSTR))?\b/g)) {
+    const [a, b] = m[1].split('/');
+    if (PAX_STOP_SLASH_RE.test(a) || PAX_STOP_SLASH_RE.test(b)) continue;
+    const normalized = normalizeParsedPassengerName(m[1]);
+    if (normalized) pushPaxName(normalized);
+  }
+  const passengerName = passengerNames[0] || '';
+
+  const paxCount = Math.max(passengerNames.length, ticketNos.length);
+  const passengers = [];
+  for (let i = 0; i < paxCount; i += 1) {
+    const pName = passengerNames[i] || '';
+    const pTicket = ticketNos[i] || '';
+    if (!pName && !pTicket) continue;
+    passengers.push({
+      passengerName: pName,
+      ticketNo: pTicket,
+      agencyRef,
+      airlineRef,
+    });
   }
 
   let flightCostKrw = 0;
@@ -3292,6 +4429,87 @@ export function parseFlightBookingText(rawText) {
     endDate = addDaysToIsoDate(startDate, 2);
   }
 
+  // 공항코드·도시·편명·항공사·출도착 시각 추출
+  let depAirport = '';
+  let arrAirport = '';
+  const routeArrowMatch = text.match(
+    /\b(ICN|GMP|PUS|CJU|TAE|CJJ|KIX|ITM|NRT|HND|FUK|CTS|OKA|NGO)\b\s*(?:->|→|↔|-|~|to)\s*\b(KIX|ITM|NRT|HND|FUK|CTS|OKA|NGO|ICN|GMP|PUS|CJU|TAE|CJJ)\b/i,
+  );
+  if (routeArrowMatch) {
+    const c1 = routeArrowMatch[1].toUpperCase();
+    const c2 = routeArrowMatch[2].toUpperCase();
+    if (AIRPORT_CITY_MAP[c1]?.country === 'KR' && AIRPORT_CITY_MAP[c2]?.country === 'JP') {
+      depAirport = c1;
+      arrAirport = c2;
+    } else if (AIRPORT_CITY_MAP[c1]?.country === 'JP' && AIRPORT_CITY_MAP[c2]?.country === 'KR') {
+      arrAirport = c1;
+      depAirport = c2;
+    }
+  }
+  if (!depAirport) {
+    const krHit = KR_AIRPORT_KEYWORDS.find((k) => k.re.test(text));
+    if (krHit) depAirport = krHit.code;
+  }
+  if (!arrAirport) {
+    const jpHit = JP_AIRPORT_KEYWORDS.find((k) => k.re.test(text));
+    if (jpHit) arrAirport = jpHit.code;
+  }
+  if (!arrAirport) {
+    const jpCityHit = DESTINATION_INFER_RULES.find((r) => r.re.test(text));
+    if (jpCityHit) arrAirport = jpCityHit.airportCode;
+  }
+
+  const flightNos = [];
+  const seenFnos = new Set();
+  for (const m of text.matchAll(/\b(LJ|KE|OZ|7C|TW|BX|RS|ZE|MM|NH|JL|YP)\s*-?\s*(\d{2,4})\b/gi)) {
+    const formatted = `${m[1].toUpperCase()} ${m[2]}`;
+    if (!seenFnos.has(formatted)) {
+      seenFnos.add(formatted);
+      flightNos.push(formatted);
+    }
+  }
+  const outboundFlightNo = flightNos[0] || '';
+  const inboundFlightNo = flightNos[1] || '';
+
+  let airline = '';
+  const airlineHit = AIRLINE_NAME_RULES.find((r) => r.re.test(text));
+  if (airlineHit) airline = airlineHit.name;
+
+  const extractTimesFromLine = (lineStr) => {
+    const out = [];
+    for (const m of String(lineStr || '').matchAll(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g)) {
+      out.push(`${String(Number(m[1])).padStart(2, '0')}:${m[2]}`);
+    }
+    return out;
+  };
+  let outboundDepTime = '';
+  let outboundArrTime = '';
+  let inboundDepTime = '';
+  let inboundArrTime = '';
+  for (const line of lines) {
+    if (/(?:출국|가는\s*편|outbound|departure)/i.test(line)) {
+      const ts = extractTimesFromLine(line);
+      if (ts.length >= 2) {
+        if (!outboundDepTime) outboundDepTime = ts[0];
+        if (!outboundArrTime) outboundArrTime = ts[1];
+      } else if (ts.length === 1 && !outboundDepTime) {
+        outboundDepTime = ts[0];
+      }
+    } else if (/(?:귀국|오는\s*편|inbound|return)/i.test(line)) {
+      const ts = extractTimesFromLine(line);
+      if (ts.length >= 2) {
+        if (!inboundDepTime) inboundDepTime = ts[0];
+        if (!inboundArrTime) inboundArrTime = ts[1];
+      } else if (ts.length === 1 && !inboundDepTime) {
+        inboundDepTime = ts[0];
+      }
+    }
+  }
+
+  const arrInfo = arrAirport ? AIRPORT_CITY_MAP[arrAirport] : null;
+  const depInfo = depAirport ? AIRPORT_CITY_MAP[depAirport] : null;
+  const destinationKey = arrInfo?.destinationKey || '';
+
   const matchedFields = [];
   if (passengerName) matchedFields.push('passengerName');
   if (agencyRef) matchedFields.push('agencyRef');
@@ -3300,6 +4518,15 @@ export function parseFlightBookingText(rawText) {
   if (flightCostKrw > 0) matchedFields.push('flightCostKrw');
   if (startDate) matchedFields.push('startDate');
   if (endDate) matchedFields.push('endDate');
+  if (depAirport) matchedFields.push('depAirport');
+  if (arrAirport) matchedFields.push('arrAirport');
+  if (airline) matchedFields.push('airline');
+  if (outboundFlightNo) matchedFields.push('outboundFlightNo');
+  if (inboundFlightNo) matchedFields.push('inboundFlightNo');
+  if (outboundDepTime) matchedFields.push('outboundDepTime');
+  if (outboundArrTime) matchedFields.push('outboundArrTime');
+  if (inboundDepTime) matchedFields.push('inboundDepTime');
+  if (inboundArrTime) matchedFields.push('inboundArrTime');
 
   return {
     passengerName,
@@ -3309,8 +4536,114 @@ export function parseFlightBookingText(rawText) {
     flightCostKrw,
     startDate,
     endDate,
+    depAirport,
+    arrAirport,
+    depCity: depInfo?.cityLabel || '',
+    arrCity: arrInfo?.cityLabel || '',
+    destinationKey,
+    airline,
+    outboundFlightNo,
+    inboundFlightNo,
+    outboundDepTime,
+    outboundArrTime,
+    inboundDepTime,
+    inboundArrTime,
+    passengers,
     matchedFields,
   };
+}
+
+export function mergeParsedFlightBookings(parsedList = []) {
+  const valid = (Array.isArray(parsedList) ? parsedList : []).filter((p) => p && typeof p === 'object');
+  const merged = {
+    passengerName: '',
+    agencyRef: '',
+    ticketNo: '',
+    airlineRef: '',
+    flightCostKrw: 0,
+    startDate: '',
+    endDate: '',
+    depAirport: '',
+    arrAirport: '',
+    depCity: '',
+    arrCity: '',
+    destinationKey: '',
+    airline: '',
+    outboundFlightNo: '',
+    inboundFlightNo: '',
+    outboundDepTime: '',
+    outboundArrTime: '',
+    inboundDepTime: '',
+    inboundArrTime: '',
+    passengers: [],
+    matchedFields: [],
+  };
+
+  const strKeys = [
+    'passengerName',
+    'agencyRef',
+    'ticketNo',
+    'airlineRef',
+    'startDate',
+    'endDate',
+    'depAirport',
+    'arrAirport',
+    'depCity',
+    'arrCity',
+    'destinationKey',
+    'airline',
+    'outboundFlightNo',
+    'inboundFlightNo',
+    'outboundDepTime',
+    'outboundArrTime',
+    'inboundDepTime',
+    'inboundArrTime',
+  ];
+
+  const paxMap = new Map();
+  for (const item of valid) {
+    for (const k of strKeys) {
+      if (!merged[k] && typeof item[k] === 'string' && item[k].trim()) {
+        merged[k] = item[k].trim();
+      }
+    }
+    if (!merged.flightCostKrw && Number(item.flightCostKrw) > 0) {
+      merged.flightCostKrw = Math.round(Number(item.flightCostKrw));
+    }
+    const itemPax = Array.isArray(item.passengers) && item.passengers.length > 0
+      ? item.passengers
+      : item.passengerName || item.ticketNo
+        ? [{ passengerName: item.passengerName || '', ticketNo: item.ticketNo || '', agencyRef: item.agencyRef || '', airlineRef: item.airlineRef || '' }]
+        : [];
+    for (const p of itemPax) {
+      const nameKey = (p.passengerName || '').toUpperCase();
+      const tktKey = p.ticketNo || '';
+      const key = tktKey || nameKey;
+      if (!key) continue;
+      if (paxMap.has(key)) {
+        const prev = paxMap.get(key);
+        paxMap.set(key, {
+          passengerName: prev.passengerName || p.passengerName || '',
+          ticketNo: prev.ticketNo || p.ticketNo || '',
+          agencyRef: prev.agencyRef || p.agencyRef || item.agencyRef || '',
+          airlineRef: prev.airlineRef || p.airlineRef || item.airlineRef || '',
+        });
+      } else {
+        paxMap.set(key, {
+          passengerName: p.passengerName || '',
+          ticketNo: p.ticketNo || '',
+          agencyRef: p.agencyRef || item.agencyRef || '',
+          airlineRef: p.airlineRef || item.airlineRef || '',
+        });
+      }
+    }
+  }
+  merged.passengers = [...paxMap.values()];
+  for (const k of strKeys) {
+    if (merged[k]) merged.matchedFields.push(k);
+  }
+  if (merged.flightCostKrw > 0) merged.matchedFields.push('flightCostKrw');
+  return merged;
 }
 
 export function parseAccommodationBookingText(rawText) {
@@ -3572,6 +4905,48 @@ export function applyParsedFlightBooking(state, parsed = {}) {
     }
   }
   let nextState = Object.keys(secretsPatch).length > 0 ? updateBookingSecrets(state, secretsPatch) : state;
+
+  const flightPatch = {};
+  for (const key of [
+    'airline',
+    'outboundFlightNo',
+    'inboundFlightNo',
+    'depAirport',
+    'arrAirport',
+    'depCity',
+    'arrCity',
+    'destinationKey',
+    'outboundDepTime',
+    'outboundArrTime',
+    'inboundDepTime',
+    'inboundArrTime',
+  ]) {
+    if (typeof parsed[key] === 'string' && parsed[key].trim()) {
+      flightPatch[key] = parsed[key].trim();
+    }
+  }
+  if (typeof parsed.startDate === 'string' && isIsoDateString(parsed.startDate)) {
+    flightPatch.outboundDate = parsed.startDate;
+  }
+  if (typeof parsed.endDate === 'string' && isIsoDateString(parsed.endDate)) {
+    flightPatch.inboundDate = parsed.endDate;
+  }
+  if (Object.keys(flightPatch).length > 0) {
+    nextState = updateFlightBooking(nextState, flightPatch);
+  }
+
+  if (Array.isArray(parsed.passengers) && parsed.passengers.length > 0) {
+    for (const pax of parsed.passengers) {
+      if (!pax || typeof pax !== 'object') continue;
+      nextState = upsertFlightTicket(nextState, {
+        passengerName: pax.passengerName || '',
+        ticketNo: pax.ticketNo || '',
+        agencyRef: pax.agencyRef || parsed.agencyRef || '',
+        airlineRef: pax.airlineRef || parsed.airlineRef || '',
+      });
+    }
+  }
+
   const cost = Number(parsed.flightCostKrw);
   if (Number.isFinite(cost) && cost > 0) {
     nextState = updateSettings(nextState, { flightCostKrw: Math.round(cost) });
@@ -3683,19 +5058,34 @@ export function computeChecklistProgress(tripData, state) {
   };
 }
 
+function stripParentheticalText(str) {
+  if (typeof str !== 'string') return '';
+  return str
+    .replace(/\([^)]*\)|（[^）]*）/g, '')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]{2,}/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
 export function formatDiningPhrase(phrase, travelerCount = 3) {
   if (!phrase || typeof phrase !== 'object') return null;
   const count = clampTravelerCount(travelerCount, 3);
   if (!phrase.isPartyCount) {
-    return { ...phrase };
+    return {
+      ...phrase,
+      ko: stripParentheticalText(phrase.ko || ''),
+      jp: stripParentheticalText(phrase.jp || ''),
+      pron: stripParentheticalText(phrase.pron || ''),
+    };
   }
   const pronMap = {
-    1: '히토리데스 (이치메이데스)',
-    2: '후타리데스 (니메이데스)',
-    3: '산닌데스 (산메이데스)',
-    4: '요닌데스 (욘메이데스)',
-    5: '고닌데스 (고메이데스)',
-    6: '로쿠닌데스 (로쿠메이데스)',
+    1: '히토리데스',
+    2: '후타리데스',
+    3: '산닌데스',
+    4: '요닌데스',
+    5: '고닌데스',
+    6: '로쿠닌데스',
   };
   return {
     ...phrase,
@@ -4471,6 +5861,8 @@ function normalizeState(raw, tripData) {
         Number.isFinite(clinicEstimated) && clinicEstimated >= 0 ? Math.round(clinicEstimated) : 0,
       memo: rawClinicMemo,
     },
+    flightBooking: sanitizeFlightBooking(raw.flightBooking),
+    flightTickets: sanitizeFlightTickets(raw.flightTickets, raw.bookingSecrets),
     bookingSecrets: {
       passengerName: typeof raw.bookingSecrets?.passengerName === 'string' ? raw.bookingSecrets.passengerName.trim() : '',
       agencyRef: typeof raw.bookingSecrets?.agencyRef === 'string' ? raw.bookingSecrets.agencyRef.trim() : '',
@@ -4478,10 +5870,14 @@ function normalizeState(raw, tripData) {
       airlineRef: typeof raw.bookingSecrets?.airlineRef === 'string' ? raw.bookingSecrets.airlineRef.trim() : '',
     },
     bookingAttachments: {
-      flight: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.flight),
+      flight: sanitizeFlightAttachments(raw.bookingAttachments?.flight),
       accommodation: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.accommodation),
       clinic: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.clinic),
     },
+    lockerMemos: sanitizeLockerMemos(raw.lockerMemos),
+    shoppingItems: sanitizeShoppingItems(raw.shoppingItems),
+    yenWallet: sanitizeYenWallet(raw.yenWallet),
+    vjwQrMeta: sanitizeVjwQrMeta(raw.vjwQrMeta),
     showSensitive: false,
   };
 }
@@ -5534,6 +6930,7 @@ export const OVERLAY_HISTORY_STATE_KEY = '__tripOverlayGuard';
 
 export function getOpenOverlayLayerCount({
   imageViewerSlot = null,
+  vjwModalOpen = false,
   pendingArrivalSpot = null,
   activePhraseId = null,
   pendingResetScope = null,
@@ -5549,6 +6946,7 @@ export function getOpenOverlayLayerCount({
         : Math.max(0, Math.round(Number(openSpotDetailsCount || 0)));
   return (
     (imageViewerSlot ? 1 : 0) +
+    (vjwModalOpen ? 1 : 0) +
     (pendingArrivalSpot ? 1 : 0) +
     (activePhraseId ? 1 : 0) +
     (pendingResetScope ? 1 : 0) +
@@ -5560,6 +6958,7 @@ export function getOpenOverlayLayerCount({
 
 export function resolveNextOverlayToClose({
   imageViewerSlot = null,
+  vjwModalOpen = false,
   pendingArrivalSpot = null,
   activePhraseId = null,
   pendingResetScope = null,
@@ -5569,6 +6968,9 @@ export function resolveNextOverlayToClose({
 } = {}) {
   if (imageViewerSlot) {
     return { layer: 'image-viewer', targetId: imageViewerSlot };
+  }
+  if (vjwModalOpen) {
+    return { layer: 'vjw-modal', targetId: 'vjw' };
   }
   if (pendingArrivalSpot) {
     return { layer: 'arrival-modal', targetId: pendingArrivalSpot.spotId || 'arrival' };
@@ -5828,6 +7230,8 @@ export function stripSensitiveForSync(state, tripData) {
   return {
     ...normalized,
     checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
+    vjwQrMeta: createEmptyVjwQrMeta(),
+    yenWallet: createEmptyYenWallet(),
     showSensitive: false,
   };
 }
@@ -5842,6 +7246,8 @@ export function mergeRemoteSyncState(localState, remoteState, tripData) {
       ...normalizedRemote.checkedItems.filter((id) => !personalIds.has(id)),
       ...localChecked.filter((id) => personalIds.has(id)),
     ],
+    vjwQrMeta: sanitizeVjwQrMeta(localState?.vjwQrMeta),
+    yenWallet: sanitizeYenWallet(localState?.yenWallet),
     showSensitive: Boolean(localState?.showSensitive),
     activeTab: localState?.activeTab || normalizedRemote.activeTab,
     activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,
@@ -6353,7 +7759,13 @@ export function extractSafeBackupJson({
 
   if (looksLikeTripState) {
     try {
-      const exported = exportStateJson(state);
+      const sanitizedState = {
+        ...state,
+        vjwQrMeta: createEmptyVjwQrMeta(),
+        yenWallet: createEmptyYenWallet(),
+        showSensitive: false,
+      };
+      const exported = exportStateJson(sanitizedState);
       if (typeof exported === 'string' && exported.trim()) {
         return { json: exported, source: 'state', filename };
       }
@@ -6467,6 +7879,7 @@ const SPOT_TIMETABLE_IDS_MAP = {
 };
 
 export function getTrainTimetablesForSpot(spotId, tripData, baseMinutes = 9 * 60, count = 3) {
+  if (tripData?.destination && tripData.destination.isOsaka === false) return [];
   const allTables = Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : [];
   if (allTables.length === 0) return [];
   const targetIds = SPOT_TIMETABLE_IDS_MAP[spotId];
@@ -6719,5 +8132,480 @@ export async function translateTextWithFallback({
     ok: false,
     reason: 'network-error',
     message: '실시간 번역 서버에 연결하지 못했습니다. 아래 파파고·구글 번역 바로가기를 이용해 주세요.',
+  };
+}
+
+export function addLockerMemo(state, { location = '', number = '', pin = '', sizeLabel = '', feeJpy = 0, memo = '' } = {}) {
+  const cleanLocation = typeof location === 'string' ? location.trim().slice(0, 80) : '';
+  const cleanNumber = typeof number === 'string' ? number.trim().slice(0, 40) : '';
+  if (!cleanLocation && !cleanNumber) return state;
+  const cleanFee = Number.isFinite(Number(feeJpy)) && Number(feeJpy) >= 0 ? Math.round(Number(feeJpy)) : 0;
+  const entry = {
+    id: `lk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    location: cleanLocation,
+    number: cleanNumber,
+    pin: typeof pin === 'string' ? pin.trim().slice(0, 30) : '',
+    sizeLabel: typeof sizeLabel === 'string' ? sizeLabel.trim().slice(0, 30) : '',
+    feeJpy: cleanFee,
+    memo: typeof memo === 'string' ? memo.trim().slice(0, 200) : '',
+    createdAt: Date.now(),
+  };
+  const prev = Array.isArray(state?.lockerMemos) ? state.lockerMemos : [];
+  return {
+    ...state,
+    lockerMemos: [entry, ...prev],
+  };
+}
+
+export function removeLockerMemo(state, memoId) {
+  if (!memoId) return state;
+  const prev = Array.isArray(state?.lockerMemos) ? state.lockerMemos : [];
+  return {
+    ...state,
+    lockerMemos: prev.filter((item) => item && item.id !== memoId),
+  };
+}
+
+export function addShoppingItem(state, { store = '돈키호테', name = '', unitJpy = 0, qty = 1, taxRate = 10, owner = '', memo = '' } = {}) {
+  const cleanName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+  if (!cleanName) return state;
+  const cleanStore = typeof store === 'string' && store.trim() ? store.trim().slice(0, 40) : '돈키호테';
+  const cleanUnit = Number.isFinite(Number(unitJpy)) && Number(unitJpy) >= 0 ? Math.round(Number(unitJpy)) : 0;
+  const cleanQty = Number.isFinite(Number(qty)) && Number(qty) >= 1 ? Math.min(99, Math.round(Number(qty))) : 1;
+  const entry = {
+    id: `sh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    store: cleanStore,
+    name: cleanName,
+    unitJpy: cleanUnit,
+    qty: cleanQty,
+    taxRate: Number(taxRate) === 8 ? 8 : 10,
+    owner: typeof owner === 'string' ? owner.trim().slice(0, 30) : '',
+    memo: typeof memo === 'string' ? memo.trim().slice(0, 120) : '',
+    purchased: false,
+  };
+  const prev = Array.isArray(state?.shoppingItems) ? state.shoppingItems : [];
+  return {
+    ...state,
+    shoppingItems: [...prev, entry],
+  };
+}
+
+export function toggleShoppingItemPurchased(state, itemId) {
+  if (!itemId) return state;
+  const prev = Array.isArray(state?.shoppingItems) ? state.shoppingItems : [];
+  return {
+    ...state,
+    shoppingItems: prev.map((item) => (item && item.id === itemId ? { ...item, purchased: !item.purchased } : item)),
+  };
+}
+
+export function removeShoppingItem(state, itemId) {
+  if (!itemId) return state;
+  const prev = Array.isArray(state?.shoppingItems) ? state.shoppingItems : [];
+  return {
+    ...state,
+    shoppingItems: prev.filter((item) => item && item.id !== itemId),
+  };
+}
+
+export function computeShoppingTaxFreeSummary(shoppingItems, exchangeRate = 9.2) {
+  const fx = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const list = sanitizeShoppingItems(shoppingItems);
+  const storeMap = new Map();
+
+  for (const item of list) {
+    const storeKey = item.store || '돈키호테';
+    if (!storeMap.has(storeKey)) {
+      storeMap.set(storeKey, {
+        store: storeKey,
+        items: [],
+        totalTaxIncludedJpy: 0,
+        purchasedTaxIncludedJpy: 0,
+        tax8Jpy: 0,
+        tax10Jpy: 0,
+      });
+    }
+    const bucket = storeMap.get(storeKey);
+    const lineTotal = item.unitJpy * item.qty;
+    bucket.items.push({ ...item, lineTotalJpy: lineTotal });
+    bucket.totalTaxIncludedJpy += lineTotal;
+    if (item.purchased) {
+      bucket.purchasedTaxIncludedJpy += lineTotal;
+    }
+    if (item.taxRate === 8) {
+      bucket.tax8Jpy += lineTotal;
+    } else {
+      bucket.tax10Jpy += lineTotal;
+    }
+  }
+
+  let grandTotalJpy = 0;
+  let grandPurchasedJpy = 0;
+  let eligibleStoresCount = 0;
+  let totalSavedTaxJpy = 0;
+
+  const stores = Array.from(storeMap.values()).map((bucket) => {
+    const dominantRate = bucket.tax8Jpy > 0 && bucket.tax10Jpy === 0 ? 8 : 10;
+    const taxFree = calculateTaxFreeShopping({
+      amountJpy: bucket.totalTaxIncludedJpy,
+      taxRate: dominantRate,
+      exchangeRate: fx,
+    });
+    grandTotalJpy += bucket.totalTaxIncludedJpy;
+    grandPurchasedJpy += bucket.purchasedTaxIncludedJpy;
+    if (taxFree.isEligible) {
+      eligibleStoresCount += 1;
+      totalSavedTaxJpy += taxFree.savedTaxJpy;
+    }
+    return {
+      store: bucket.store,
+      items: bucket.items,
+      itemCount: bucket.items.length,
+      purchasedCount: bucket.items.filter((i) => i.purchased).length,
+      totalTaxIncludedJpy: bucket.totalTaxIncludedJpy,
+      totalTaxIncludedKrw: Math.round(bucket.totalTaxIncludedJpy * fx),
+      purchasedTaxIncludedJpy: bucket.purchasedTaxIncludedJpy,
+      taxFree,
+    };
+  });
+
+  return {
+    stores,
+    totalItemCount: list.length,
+    grandTotalJpy,
+    grandTotalKrw: Math.round(grandTotalJpy * fx),
+    grandPurchasedJpy,
+    eligibleStoresCount,
+    totalSavedTaxJpy,
+    totalSavedTaxKrw: Math.round(totalSavedTaxJpy * fx),
+  };
+}
+
+export function setVjwQrMeta(state, slot, meta) {
+  if (slot !== 'immigration' && slot !== 'customs') return state;
+  const cleanMeta = sanitizeVjwQrMetaSlot(meta);
+  const prev = sanitizeVjwQrMeta(state?.vjwQrMeta);
+  return {
+    ...state,
+    vjwQrMeta: {
+      ...prev,
+      [slot]: cleanMeta,
+    },
+  };
+}
+
+export function clearVjwQrMeta(state, slot) {
+  if (slot !== 'immigration' && slot !== 'customs') return state;
+  const prev = sanitizeVjwQrMeta(state?.vjwQrMeta);
+  return {
+    ...state,
+    vjwQrMeta: {
+      ...prev,
+      [slot]: null,
+    },
+  };
+}
+
+export function updateYenWallet(state, patch = {}) {
+  const base = sanitizeYenWallet(state?.yenWallet);
+  const next = { ...base };
+  for (const denom of YEN_DENOMINATIONS) {
+    if (denom in patch || String(denom) in patch) {
+      const val = Number(patch[denom] ?? patch[String(denom)]);
+      next[denom] = Number.isFinite(val) && val > 0 ? Math.min(999, Math.round(val)) : 0;
+    }
+  }
+  return {
+    ...state,
+    yenWallet: next,
+  };
+}
+
+function breakDownYenAmount(amountJpy) {
+  let rem = Math.max(0, Math.round(Number(amountJpy) || 0));
+  const breakdown = createEmptyYenWallet();
+  let coinCount = 0;
+  for (const denom of YEN_DENOMINATIONS) {
+    if (rem <= 0) break;
+    const cnt = Math.floor(rem / denom);
+    if (cnt > 0) {
+      breakdown[denom] = cnt;
+      rem -= cnt * denom;
+      if (denom < 1000) coinCount += cnt;
+    }
+  }
+  return { breakdown, coinCount };
+}
+
+export function computeOptimalYenPayment(holdings, targetJpy) {
+  const target = Number(targetJpy);
+  if (!Number.isFinite(target) || target <= 0 || Math.round(target) !== target) {
+    return {
+      ok: false,
+      reason: 'invalid-target',
+      message: '결제할 엔화 금액을 1엔 이상 정수로 입력해 주세요.',
+    };
+  }
+
+  const wallet = sanitizeYenWallet(holdings);
+  let totalHeldJpy = 0;
+  let totalCoinSum = 0;
+  let totalCoinCountHeld = 0;
+  let totalBillUnitsHeld = 0;
+  for (const denom of YEN_DENOMINATIONS) {
+    const cnt = wallet[denom];
+    totalHeldJpy += denom * cnt;
+    if (denom < 1000) {
+      totalCoinSum += denom * cnt;
+      totalCoinCountHeld += cnt;
+    } else {
+      totalBillUnitsHeld += (denom / 1000) * cnt;
+    }
+  }
+
+  if (totalHeldJpy < target) {
+    return {
+      ok: false,
+      reason: 'insufficient',
+      targetJpy: target,
+      totalHeldJpy,
+      shortageJpy: target - totalHeldJpy,
+      message: `보유 엔화(${totalHeldJpy.toLocaleString('ko-KR')}엔)가 ${ (target - totalHeldJpy).toLocaleString('ko-KR') }엔 부족합니다.`,
+    };
+  }
+
+  // 1) 동전 bounded DP (이진 분할 청크별 2D 선택 기록으로 역추적 덮어쓰기 방지)
+  const coinCap = Math.min(totalCoinSum, target + 5000);
+  const dpCoinCnt = new Int32Array(coinCap + 1).fill(-1);
+  dpCoinCnt[0] = 0;
+
+  const coinChunks = [];
+  for (const denom of YEN_COIN_DENOMINATIONS) {
+    let rem = Math.min(wallet[denom], Math.floor(coinCap / denom));
+    let mult = 1;
+    while (rem > 0) {
+      const take = Math.min(mult, rem);
+      const weight = denom * take;
+      if (weight <= coinCap) {
+        coinChunks.push({ denom, mult: take, weight });
+      }
+      rem -= take;
+      mult *= 2;
+    }
+  }
+
+  const coinTook = coinChunks.map(() => new Uint8Array(coinCap + 1));
+  for (let idx = 0; idx < coinChunks.length; idx += 1) {
+    const { mult, weight } = coinChunks[idx];
+    const tookRow = coinTook[idx];
+    for (let s = coinCap; s >= weight; s -= 1) {
+      const prevCnt = dpCoinCnt[s - weight];
+      if (prevCnt >= 0 && prevCnt + mult > dpCoinCnt[s]) {
+        dpCoinCnt[s] = prevCnt + mult;
+        tookRow[s] = 1;
+      }
+    }
+  }
+
+  // 2) 지폐 [10, 5, 1] 천엔 단위 DP + 청크별 2D 선택 기록 + 필요 단위 이상 최소 도달 지폐합 테이블
+  const maxBillNeed = Math.ceil(target / 1000) + 10;
+  const billCap = totalBillUnitsHeld <= 200 ? totalBillUnitsHeld : Math.min(totalBillUnitsHeld, maxBillNeed);
+  const billReach = new Uint8Array(billCap + 1);
+  billReach[0] = 1;
+
+  const billChunks = [];
+  for (const denom of YEN_BILL_DENOMINATIONS) {
+    const unit = denom / 1000;
+    let rem = Math.min(wallet[denom], Math.floor(billCap / unit));
+    let mult = 1;
+    while (rem > 0) {
+      const take = Math.min(mult, rem);
+      const weight = unit * take;
+      if (weight <= billCap) {
+        billChunks.push({ denom, mult: take, weight });
+      }
+      rem -= take;
+      mult *= 2;
+    }
+  }
+
+  const billTook = billChunks.map(() => new Uint8Array(billCap + 1));
+  for (let idx = 0; idx < billChunks.length; idx += 1) {
+    const { weight } = billChunks[idx];
+    const tookRow = billTook[idx];
+    for (let u = billCap; u >= weight; u -= 1) {
+      if (billReach[u - weight] && !billReach[u]) {
+        billReach[u] = 1;
+        tookRow[u] = 1;
+      }
+    }
+  }
+
+  const nextReachBill = new Int32Array(billCap + 1).fill(-1);
+  let lastValid = -1;
+  for (let u = billCap; u >= 0; u -= 1) {
+    if (billReach[u]) lastValid = u;
+    nextReachBill[u] = lastValid;
+  }
+
+  // 3) 전역 최적 조합 탐색: (거스름돈 동전 수 -> 결제 후 남는 동전 수 -> 총 지불액)
+  let best = null;
+  for (let coinSum = 0; coinSum <= coinCap; coinSum += 1) {
+    const usedCoinCount = dpCoinCnt[coinSum];
+    if (usedCoinCount < 0) continue;
+    const neededFromBills = Math.max(0, target - coinSum);
+    const needUnits = Math.ceil(neededFromBills / 1000);
+    if (needUnits > billCap) continue;
+    const billUnits = nextReachBill[needUnits];
+    if (billUnits < 0) continue;
+
+    const paidJpy = billUnits * 1000 + coinSum;
+    const changeJpy = paidJpy - target;
+    const { breakdown: changeBreakdown, coinCount: changeCoinCount } = breakDownYenAmount(changeJpy);
+    const remainingCoinCount = totalCoinCountHeld - usedCoinCount;
+
+    if (
+      !best ||
+      changeCoinCount < best.changeCoinCount ||
+      (changeCoinCount === best.changeCoinCount &&
+        (remainingCoinCount < best.remainingCoinCount ||
+          (remainingCoinCount === best.remainingCoinCount && paidJpy < best.paidJpy)))
+    ) {
+      best = {
+        coinSum,
+        billUnits,
+        usedCoinCount,
+        paidJpy,
+        changeJpy,
+        changeBreakdown,
+        changeCoinCount,
+        remainingCoinCount,
+      };
+    }
+  }
+
+  if (!best) {
+    return {
+      ok: false,
+      reason: 'insufficient',
+      targetJpy: target,
+      totalHeldJpy,
+      shortageJpy: Math.max(0, target - totalHeldJpy),
+      message: '지불 가능한 지폐·동전 조합을 찾지 못했습니다.',
+    };
+  }
+
+  const used = createEmptyYenWallet();
+  let curCoinSum = best.coinSum;
+  for (let idx = coinChunks.length - 1; idx >= 0 && curCoinSum > 0; idx -= 1) {
+    const chunk = coinChunks[idx];
+    if (curCoinSum >= chunk.weight && coinTook[idx][curCoinSum]) {
+      used[chunk.denom] += chunk.mult;
+      curCoinSum -= chunk.weight;
+    }
+  }
+
+  let curBillU = best.billUnits;
+  for (let idx = billChunks.length - 1; idx >= 0 && curBillU > 0; idx -= 1) {
+    const chunk = billChunks[idx];
+    if (curBillU >= chunk.weight && billTook[idx][curBillU]) {
+      used[chunk.denom] += chunk.mult;
+      curBillU -= chunk.weight;
+    }
+  }
+
+  const afterWallet = createEmptyYenWallet();
+  for (const denom of YEN_DENOMINATIONS) {
+    afterWallet[denom] = Math.max(0, wallet[denom] - used[denom] + best.changeBreakdown[denom]);
+  }
+
+  return {
+    ok: true,
+    targetJpy: target,
+    paidJpy: best.paidJpy,
+    changeJpy: best.changeJpy,
+    used,
+    changeBreakdown: best.changeBreakdown,
+    usedCoinCount: best.usedCoinCount,
+    changeCoinCount: best.changeCoinCount,
+    remainingCoinCount: best.remainingCoinCount,
+    afterWallet,
+  };
+}
+
+export function applyYenPaymentToWallet(state, paymentResult) {
+  if (!paymentResult || !paymentResult.ok || !paymentResult.afterWallet) return state;
+  return {
+    ...state,
+    yenWallet: sanitizeYenWallet(paymentResult.afterWallet),
+  };
+}
+
+const WEATHER_RAIN_CODES = new Set([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 85, 86, 95, 96, 99]);
+
+export function resolveDecemberWeatherAdvice(weatherData, tripData, { forceRain = false } = {}) {
+  const guide = tripData?.decemberWeatherGuide || {};
+  const avg = guide.averageDecember || {
+    tempMinC: 4,
+    tempMaxC: 12,
+    rainProb: 25,
+    precipitationMm: 0,
+    label: '12월 평년(맑음~구름)',
+    isLive: false,
+  };
+  const outfits = guide.outfits || {};
+  const indoorAlternatives = Array.isArray(guide.indoorAlternatives) ? guide.indoorAlternatives : [];
+
+  const hasLive = Boolean(
+    weatherData &&
+      typeof weatherData === 'object' &&
+      Number.isFinite(Number(weatherData.tempMaxC)) &&
+      Number.isFinite(Number(weatherData.tempMinC)),
+  );
+  const tempMinC = hasLive ? Math.round(Number(weatherData.tempMinC)) : Number(avg.tempMinC);
+  const tempMaxC = hasLive ? Math.round(Number(weatherData.tempMaxC)) : Number(avg.tempMaxC);
+  const rainProb = hasLive && Number.isFinite(Number(weatherData.rainProb))
+    ? Math.max(0, Math.min(100, Math.round(Number(weatherData.rainProb))))
+    : Number(avg.rainProb || 0);
+  const precipitationMm = hasLive && Number.isFinite(Number(weatherData.precipitationMm))
+    ? Math.max(0, Number(weatherData.precipitationMm))
+    : Number(avg.precipitationMm || 0);
+  const weatherCode = hasLive && Number.isFinite(Number(weatherData.weatherCode)) ? Number(weatherData.weatherCode) : null;
+
+  const isRainy = Boolean(
+    forceRain ||
+      rainProb >= 50 ||
+      precipitationMm > 0 ||
+      (weatherCode !== null && WEATHER_RAIN_CODES.has(weatherCode)),
+  );
+
+  let outfitKey = 'typical';
+  if (isRainy) {
+    outfitKey = 'rain';
+  } else if (tempMaxC >= 13) {
+    outfitKey = 'mild';
+  } else if (tempMaxC <= 8 || tempMinC <= 2) {
+    outfitKey = 'cold';
+  }
+
+  const baseOutfit = outfits[outfitKey] || outfits.typical || { label: '', summary: '', items: [] };
+  const label = forceRain
+    ? '우천 시뮬레이션 (비 예보 가정)'
+    : hasLive && typeof weatherData.label === 'string' && weatherData.label.trim()
+      ? weatherData.label.trim()
+      : avg.label;
+
+  return {
+    isLive: hasLive,
+    isRainy,
+    forceRain: Boolean(forceRain),
+    tempMinC,
+    tempMaxC,
+    rainProb,
+    precipitationMm,
+    label,
+    outfitKey,
+    outfit: baseOutfit,
+    indoorAlternatives,
   };
 }

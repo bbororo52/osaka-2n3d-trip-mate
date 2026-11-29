@@ -101,6 +101,8 @@ a {
   justify-content: flex-end;
 }
 
+.header-vjw-btn,
+.header-phrase-btn,
 .header-settings-btn,
 .share-link-btn {
   white-space: nowrap;
@@ -227,7 +229,8 @@ a {
 }
 
 .btn:active {
-  transform: scale(0.98);
+  transform: scale(0.97);
+  filter: brightness(0.96);
 }
 
 .btn-sm {
@@ -839,6 +842,19 @@ a {
   background: var(--matcha);
   border-color: var(--matcha);
   color: #ffffff;
+  animation: checkBoxPop 0.22s ease-out;
+}
+
+@keyframes checkBoxPop {
+  0% {
+    transform: scale(0.76);
+  }
+  65% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
 }
 
 .check-item.is-checked .check-title {
@@ -2348,6 +2364,181 @@ body.is-drag-scroll-locked {
   overflow-wrap: anywhere;
 }
 
+/* Field helpers: VJW QR, December Weather, Locker Memos, Shopping & Yen Wallet */
+.header-vjw-btn {
+  border-color: rgba(15, 118, 110, 0.38);
+  background: #f0fdfa;
+  color: #0f766e;
+}
+
+.vjw-modal-panel {
+  max-width: 520px;
+}
+
+.vjw-slot-tabs {
+  display: flex;
+  gap: 8px;
+}
+
+.vjw-slot-tabs .btn {
+  flex: 1;
+}
+
+.vjw-qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border);
+  background: #ffffff;
+  min-height: 190px;
+  text-align: center;
+}
+
+.vjw-qr-preview-img {
+  max-width: 100%;
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  cursor: zoom-in;
+}
+
+.weather-guide-card {
+  border-color: rgba(37, 99, 235, 0.22);
+}
+
+.weather-outfit-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  margin-bottom: 10px;
+}
+
+.weather-outfit-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  font-size: 0.86rem;
+}
+
+.weather-alt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.weather-alt-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.locker-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-soft, #fafaf9);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shopping-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.shopping-store-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shopping-item-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--border);
+}
+
+.shopping-item-row.is-purchased .shopping-item-name {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.yen-wallet-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+
+@media (max-width: 420px) {
+  .yen-wallet-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.yen-denom-cell {
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-soft, #fafaf9);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.yen-denom-stepper {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.yen-denom-stepper .input {
+  text-align: center;
+  padding: 6px 4px;
+  min-width: 0;
+}
+
+.yen-result-box {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.yen-result-box.is-error {
+  background: #fff1f2;
+  border-color: #fecdd3;
+}
+
+.yen-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* Slim Clinic 3-stage checklist */
 .clinic-checklist-box {
   margin-bottom: 14px;
@@ -2722,7 +2913,7 @@ body.is-drag-scroll-locked {
 }
 
 .companion-chip {
-  min-height: 40px;
+  min-height: 44px;
   border-radius: 999px;
 }
 
@@ -3744,6 +3935,285 @@ body.is-drag-scroll-locked {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* Stage 7: Boot Reveal, Tactile Active States, 360px Header, Empty/First-Run & Async Bars */
+.app-main.is-boot-reveal {
+  animation: appBootReveal 0.2s ease-out;
+}
+
+@keyframes appBootReveal {
+  0% {
+    opacity: 0.6;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.nav-btn,
+.day-tab,
+.check-item,
+.transit-chip,
+.taxfree-rate-chip,
+.phrase-filter-chip,
+.profile-pill,
+.card-accordion-summary,
+.spot-summary-trigger {
+  transition: transform 0.1s ease, background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.nav-btn:active,
+.day-tab:active,
+.check-item:active,
+.transit-chip:active,
+.taxfree-rate-chip:active,
+.phrase-filter-chip:active,
+.profile-pill:active,
+.card-accordion-summary:active,
+.spot-summary-trigger:active {
+  transform: scale(0.98);
+}
+
+.transit-chip,
+.taxfree-rate-chip,
+.phrase-filter-chip,
+.profile-pill {
+  min-height: 40px;
+}
+
+.btn:focus-visible,
+.nav-btn:focus-visible,
+.day-tab:focus-visible,
+.check-item:focus-visible,
+.transit-chip:focus-visible,
+.taxfree-rate-chip:focus-visible,
+.phrase-filter-chip:focus-visible,
+.profile-pill:focus-visible,
+summary:focus-visible,
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.first-run-cta-bar {
+  background: linear-gradient(135deg, #fff8f3 0%, #ffffff 78%);
+  border: 1.5px solid #f4b6a3;
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--shadow-sm);
+}
+
+.first-run-cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.first-run-cta-actions .btn {
+  flex: 1 1 130px;
+}
+
+.empty-state-box {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px dashed #d8c8b8;
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.empty-state-box.is-compact {
+  padding: 12px;
+  gap: 7px;
+}
+
+.empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.async-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  font-size: 0.84rem;
+}
+
+.async-status-bar.is-loading {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.async-status-bar.is-error {
+  background: var(--danger-soft);
+  border-color: #fecaca;
+  color: var(--danger);
+}
+
+.async-status-bar.is-ready {
+  background: #f0fdf4;
+  border-color: #b7e1cd;
+  color: #166534;
+}
+
+.vjw-qr-stage.is-empty {
+  border: 1.5px dashed #d6c5b3;
+  background: #fcfaf7;
+}
+
+@media (max-width: 480px) {
+  .header-right {
+    width: 100%;
+    align-items: stretch;
+  }
+
+  .header-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    width: 100%;
+    justify-content: stretch;
+  }
+
+  .header-actions .btn {
+    min-height: 44px;
+    padding: 6px 8px;
+    font-size: 0.82rem;
+    justify-content: center;
+  }
+
+  .header-chips {
+    justify-content: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-main.is-boot-reveal,
+  .nav-btn,
+  .day-tab,
+  .check-item,
+  .check-box,
+  .check-item.is-checked .check-box,
+  .transit-chip,
+  .taxfree-rate-chip,
+  .phrase-filter-chip,
+  .profile-pill,
+  .card-accordion-summary,
+  .spot-summary-trigger {
+    animation: none !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .btn:active,
+  .nav-btn:active,
+  .day-tab:active,
+  .check-item:active,
+  .transit-chip:active,
+  .taxfree-rate-chip:active,
+  .phrase-filter-chip:active,
+  .profile-pill:active,
+  .card-accordion-summary:active,
+  .spot-summary-trigger:active {
+    transform: none !important;
+  }
+}
+
+/* Stage 8: Flight Start Wizard, Multi-Flight Attachments, Companion Tickets & Destination Banner */
+.flight-start-wizard {
+  gap: 10px;
+}
+
+.wizard-step-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wizard-passenger-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 6px;
+  align-items: center;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.flight-attachment-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flight-attachment-card {
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.flight-ticket-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flight-ticket-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flight-ticket-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.destination-banner {
+  border-color: rgba(217, 78, 40, 0.3);
+  background: linear-gradient(135deg, #fffaf5 0%, #ffffff 78%);
+}
+
+.image-viewer-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  width: 100%;
+}
+
+.image-viewer-stage {
+  flex-direction: column;
 }
 
 

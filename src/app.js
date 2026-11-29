@@ -1,17 +1,24 @@
 import { FOOD_CATEGORIES, TRIP_DATA, getTripDataForPreset } from './data/tripData.js';
 import {
+  AIRPORT_CITY_MAP,
   DEFAULT_PROFILE_ID,
+  MAX_FLIGHT_ATTACHMENTS,
   OVERLAY_HISTORY_STATE_KEY,
   STORAGE_KEY,
   SYNC_ENDPOINT_STORAGE_KEY,
   SYNC_ROOM_STORAGE_KEY,
+  YEN_DENOMINATIONS,
   addCustomAddedSpot,
   addExtraExpense,
+  addFlightAttachmentMeta,
+  addLockerMemo,
+  addShoppingItem,
   applyParsedAccommodationBooking,
   applyParsedClinicBooking,
   applyParsedFlightBooking,
   applyRecommendedAccommodation,
   applyRecommendedClinic,
+  applyYenPaymentToWallet,
   buildExternalTranslateLinks,
   buildGoogleMapsUrl,
   calculateDistanceMeters,
@@ -19,15 +26,18 @@ import {
   clearBookingAttachmentMeta,
   clearManualNowSpot,
   clearSpotCompletedAt,
+  clearVjwQrMeta,
   completeSpotAtTime,
   computeBudgetConversion,
   computeChecklistProgress,
   computeClinicChecklistProgress,
   computeFormattedNumericCursor,
+  computeOptimalYenPayment,
   computeOverlayHistoryTransition,
   computePreservedScrollY,
   computeScheduleTimeDiffs,
   computeSettlementTransfers,
+  computeShoppingTaxFreeSummary,
   computeSummary,
   computeTransitPassComparison,
   computeTripBalanceReport,
@@ -60,6 +70,7 @@ import {
   getDayAllSpots,
   getDayExecutionSummary,
   getEmergencySosContacts,
+  getFlightAttachments,
   getNearbyFoodCategories,
   getNearbyFoodOptions,
   getNextTrainDepartures,
@@ -74,12 +85,14 @@ import {
   getUpcomingKeyDeadlines,
   hasConfiguredAccommodation,
   hasConfiguredClinic,
+  hasConfiguredFlightBooking,
   hasConfiguredTripPeriod,
   hasSharedSyncChanges,
   importStateJson,
   isIgnorableBrowserError,
   isSpeechRecognitionSupported,
   maskSensitiveValue,
+  mergeParsedFlightBookings,
   mergeRemoteSyncState,
   parseAccommodationBookingText,
   parseClinicBookingText,
@@ -93,18 +106,25 @@ import {
   prefersReducedMotion,
   removeCustomAddedSpot,
   removeExtraExpense,
+  removeFlightAttachmentMeta,
+  removeFlightTicket,
+  removeLockerMemo,
+  removeShoppingItem,
   reorderDaySpots,
+  replaceFlightAttachmentMeta,
   resetDaySpotOrder,
   resetDayTimeOffset,
   resetExpensesOnly,
   resetTripState,
   resetVisitsOnly,
   resolveCustomSpotMapQuery,
+  resolveDecemberWeatherAdvice,
   resolveEffectiveTripData,
   resolveNextOverlayToClose,
   resolveOfflineMapCopyPayload,
   resolveSpotView,
   resolveTranslateEndpoint,
+  resolveTripDestination,
   sanitizeSyncEndpointUrl,
   sanitizeSyncRoomCode,
   selectPlanB,
@@ -116,6 +136,7 @@ import {
   setManualNowSpot,
   setSpotExpense,
   setSpotNote,
+  setVjwQrMeta,
   shiftDayTimeOffset,
   shouldInterceptOfflineMapClick,
   speakText,
@@ -123,6 +144,7 @@ import {
   toggleChecklistItem,
   isPersonalChecklistItem,
   toggleExtraExpensePersonal,
+  toggleShoppingItemPurchased,
   toggleShowSensitive,
   toggleSpotComplete,
   toggleSpotSkip,
@@ -132,8 +154,11 @@ import {
   updateBookingSecrets,
   updateClinicBooking,
   updateExtraExpense,
+  updateFlightBooking,
   updateSettings,
   updateTripPeriod,
+  updateYenWallet,
+  upsertFlightTicket,
   validateSpotExpenseInput,
 } from './core/tripStore.js';
 
@@ -164,10 +189,25 @@ let recentPromotedNowSpotId = null;
 let basicInfoSheetOpen = false;
 let planBSheetSpotId = null;
 let imageViewerSlot = null;
+let imageViewerAttachmentId = null;
 let imageViewerZoomed = false;
+let wizardPassengerExtraRows = 0;
+let keepFlightWizardOpen = false;
 const ATTACHMENT_SLOTS = ['flight', 'accommodation', 'clinic'];
+const VJW_SLOTS = ['immigration', 'customs'];
+const ALL_LOCAL_BLOB_SLOTS = [...ATTACHMENT_SLOTS, 'vjw-immigration', 'vjw-customs'];
 const attachmentPreviewUrls = { flight: '', accommodation: '', clinic: '' };
 const attachmentBlobs = { flight: null, accommodation: null, clinic: null };
+const flightAttachmentPreviewUrls = new Map();
+const flightAttachmentBlobs = new Map();
+const vjwPreviewUrls = { immigration: '', customs: '' };
+const vjwBlobs = { immigration: null, customs: null };
+let vjwModalOpen = false;
+let activeVjwSlot = 'immigration';
+let weatherUiState = { status: 'idle', liveData: null, forceRain: false, errorMessage: '' };
+const revealedLockerPins = new Set();
+let yenPayTargetInput = '';
+let yenPayResult = null;
 let attachmentHydrateToken = 0;
 let tesseractLoaderPromise = null;
 const ocrUiState = {
@@ -214,6 +254,7 @@ const pendingOpenDetailsKeys = new Set();
 let lastRenderedTab = null;
 let pendingScrollAnchorSelector = null;
 let pendingFocusSelector = null;
+const overlayOpenerMap = new Map();
 let skipNextScrollRestore = false;
 let recentFeedbackSpotId = null;
 let recentFeedbackType = null;
@@ -350,6 +391,8 @@ const imageViewerZoomBtnEl = document.getElementById('image-viewer-zoom-btn');
 const arrivalModalEl = document.getElementById('arrival-confirm-modal');
 const arrivalModalTitleEl = document.getElementById('arrival-modal-title');
 const arrivalModalBodyEl = document.getElementById('arrival-modal-body');
+const vjwModalEl = document.getElementById('vjw-qr-modal');
+const vjwModalBodyEl = document.getElementById('vjw-modal-body');
 const toastEl = document.getElementById('toast');
 
 function getTabFromHash() {
@@ -453,6 +496,7 @@ function triggerUiFeedback(actionType, { spotId = null, label = '', dayId = null
 function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
   const nextCount = getOpenOverlayLayerCount({
     imageViewerSlot,
+    vjwModalOpen,
     pendingArrivalSpot,
     activePhraseId: activePhraseId || (activeCustomOverlay ? 'custom-translate' : null),
     pendingResetScope,
@@ -542,7 +586,42 @@ function applyRemoteSyncedState(remote) {
   state = merged;
   lastUndoSnapshot = null;
   const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
-  for (const slot of ATTACHMENT_SLOTS) {
+  const prevFlights = Array.isArray(prevAttachments.flight) ? prevAttachments.flight : prevAttachments.flight ? [prevAttachments.flight] : [];
+  const nextFlights = getFlightAttachments(state);
+  const nextById = new Map(nextFlights.map((item) => [item.id, item]));
+  let flightChanged = prevFlights.length !== nextFlights.length;
+  for (const prevItem of prevFlights) {
+    const nextItem = prevItem?.id ? nextById.get(prevItem.id) : null;
+    const itemChanged =
+      !nextItem ||
+      prevItem.updatedAt !== nextItem.updatedAt ||
+      prevItem.fileName !== nextItem.fileName ||
+      prevItem.sizeBytes !== nextItem.sizeBytes ||
+      prevItem.dataUrl !== nextItem.dataUrl;
+    if (itemChanged) {
+      flightChanged = true;
+      if (prevItem?.id) {
+        clearFlightAttachmentPreviewMemory(prevItem.id);
+        attachmentStore.remove(activeProfileId, toFlightStorageSlot(prevItem.id)).catch(() => {});
+      }
+      attachmentStore.remove(activeProfileId, 'flight').catch(() => {});
+      if (imageViewerSlot === 'flight' && imageViewerAttachmentId === prevItem?.id) {
+        imageViewerAttachmentId = nextFlights[0]?.id || null;
+        if (!imageViewerAttachmentId) imageViewerSlot = null;
+      }
+    }
+  }
+  if (flightChanged) {
+    clearAttachmentPreviewMemory('flight');
+    if (nextFlights.length === 0) {
+      attachmentStore.remove(activeProfileId, 'flight').catch(() => {});
+      if (imageViewerSlot === 'flight') {
+        imageViewerSlot = null;
+        imageViewerAttachmentId = null;
+      }
+    }
+  }
+  for (const slot of ['accommodation', 'clinic']) {
     const prevMeta = prevAttachments[slot] || null;
     const nextMeta = state?.bookingAttachments?.[slot] || null;
     const changed =
@@ -768,7 +847,7 @@ function createLocalAttachmentStore() {
           memoryFallback.delete(memKey);
         }
       }
-      await Promise.all(ATTACHMENT_SLOTS.map((slot) => this.remove(profileId, slot)));
+      await Promise.all(ALL_LOCAL_BLOB_SLOTS.map((slot) => this.remove(profileId, slot)));
       const db = await openDb();
       if (!db) return;
       await new Promise((resolve) => {
@@ -809,7 +888,7 @@ function createLocalAttachmentStore() {
         if (idx <= 0) return true;
         const pid = key.slice(0, idx);
         const slot = key.slice(idx + 1);
-        return !validSet.has(pid) || !ATTACHMENT_SLOTS.includes(slot);
+        return !validSet.has(pid) || (!ALL_LOCAL_BLOB_SLOTS.includes(slot) && !slot.startsWith('flight:'));
       };
       for (const memKey of [...memoryFallback.keys()]) {
         if (isOrphanKey(memKey)) memoryFallback.delete(memKey);
@@ -868,34 +947,130 @@ function setAttachmentPreviewBlob(slot, blob) {
   }
 }
 
+function toFlightStorageSlot(attachmentId) {
+  return attachmentId ? `flight:${attachmentId}` : 'flight';
+}
+
+function setFlightAttachmentPreviewBlob(attachmentId, blob) {
+  if (!attachmentId) return;
+  const prevUrl = flightAttachmentPreviewUrls.get(attachmentId);
+  if (prevUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(prevUrl);
+    } catch {
+      // ignore revoke error
+    }
+  }
+  flightAttachmentPreviewUrls.delete(attachmentId);
+  if (!blob) {
+    flightAttachmentBlobs.delete(attachmentId);
+    return;
+  }
+  flightAttachmentBlobs.set(attachmentId, blob);
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    try {
+      flightAttachmentPreviewUrls.set(attachmentId, URL.createObjectURL(blob));
+    } catch {
+      flightAttachmentPreviewUrls.delete(attachmentId);
+    }
+  }
+}
+
+function clearFlightAttachmentPreviewMemory(targetId = null) {
+  const ids = targetId ? [targetId] : [...new Set([...flightAttachmentPreviewUrls.keys(), ...flightAttachmentBlobs.keys()])];
+  for (const id of ids) {
+    setFlightAttachmentPreviewBlob(id, null);
+  }
+}
+
 function clearAttachmentPreviewMemory(targetSlot = null) {
   const slots = targetSlot ? [targetSlot] : ATTACHMENT_SLOTS;
   for (const slot of slots) {
     setAttachmentPreviewBlob(slot, null);
+    if (slot === 'flight' && !targetSlot) {
+      clearFlightAttachmentPreviewMemory();
+    }
     ocrUiState[slot] = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+  }
+}
+
+function toVjwStorageSlot(vjwSlot) {
+  return vjwSlot === 'customs' ? 'vjw-customs' : 'vjw-immigration';
+}
+
+function setVjwQrPreviewBlob(vjwSlot, blob) {
+  if (!VJW_SLOTS.includes(vjwSlot)) return;
+  if (vjwPreviewUrls[vjwSlot] && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(vjwPreviewUrls[vjwSlot]);
+    } catch {
+      // ignore revoke error
+    }
+  }
+  vjwPreviewUrls[vjwSlot] = '';
+  vjwBlobs[vjwSlot] = blob || null;
+  if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    try {
+      vjwPreviewUrls[vjwSlot] = URL.createObjectURL(blob);
+    } catch {
+      vjwPreviewUrls[vjwSlot] = '';
+    }
+  }
+}
+
+function clearVjwQrPreviewMemory(targetSlot = null) {
+  const slots = targetSlot ? [targetSlot] : VJW_SLOTS;
+  for (const slot of slots) {
+    setVjwQrPreviewBlob(slot, null);
   }
 }
 
 async function hydrateActiveProfileAttachments() {
   const token = ++attachmentHydrateToken;
   const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
-  const blobs = await Promise.all(
-    ATTACHMENT_SLOTS.map((slot) => attachmentStore.get(activeProfileId, slot)),
-  );
+  const flightList = getFlightAttachments(state);
+  const [singleBlobs, flightIndexedBlobs, legacyFlightBlob, vjwLoadedBlobs] = await Promise.all([
+    Promise.all(['accommodation', 'clinic'].map((slot) => attachmentStore.get(activeProfileId, slot))),
+    Promise.all(flightList.map((item) => attachmentStore.get(activeProfileId, toFlightStorageSlot(item.id)))),
+    attachmentStore.get(activeProfileId, 'flight'),
+    Promise.all(VJW_SLOTS.map((slot) => attachmentStore.get(activeProfileId, toVjwStorageSlot(slot)))),
+  ]);
   if (token !== attachmentHydrateToken) return;
-  for (let i = 0; i < ATTACHMENT_SLOTS.length; i += 1) {
-    const slot = ATTACHMENT_SLOTS[i];
+
+  for (let i = 0; i < flightList.length; i += 1) {
+    const item = flightList[i];
+    const resolvedBlob = flightIndexedBlobs[i] || (i === 0 ? legacyFlightBlob : null);
+    setFlightAttachmentPreviewBlob(item.id, resolvedBlob || null);
+  }
+  if (flightList.length === 0 && legacyFlightBlob) {
+    attachmentStore.remove(activeProfileId, 'flight').catch(() => {});
+  }
+
+  for (let i = 0; i < 2; i += 1) {
+    const slot = i === 0 ? 'accommodation' : 'clinic';
     const meta = state?.bookingAttachments?.[slot] || null;
-    if (!meta && blobs[i]) {
+    if (!meta && singleBlobs[i]) {
       attachmentStore.remove(activeProfileId, slot).catch(() => {});
       setAttachmentPreviewBlob(slot, null);
     } else {
-      setAttachmentPreviewBlob(slot, blobs[i]);
+      setAttachmentPreviewBlob(slot, singleBlobs[i]);
+    }
+  }
+  for (let i = 0; i < VJW_SLOTS.length; i += 1) {
+    const vjwSlot = VJW_SLOTS[i];
+    const meta = state?.vjwQrMeta?.[vjwSlot] || null;
+    if (!meta && vjwLoadedBlobs[i]) {
+      attachmentStore.remove(activeProfileId, toVjwStorageSlot(vjwSlot)).catch(() => {});
+      setVjwQrPreviewBlob(vjwSlot, null);
+    } else {
+      setVjwQrPreviewBlob(vjwSlot, vjwLoadedBlobs[i]);
     }
   }
   if (!hasFatalRenderError) {
-    if (state?.activeTab === 'flight' || imageViewerSlot) {
+    if (state?.activeTab === 'flight' || state?.activeTab === 'schedule' || imageViewerSlot) {
       render();
+    } else if (vjwModalOpen) {
+      renderVjwQrModal();
     }
   }
 }
@@ -1048,8 +1223,11 @@ function loadTesseractGlobal() {
   return tesseractLoaderPromise;
 }
 
-async function createSyncAttachmentDataUrl(blob) {
+async function createSyncAttachmentDataUrl(blob, { isMultiFlight = false } = {}) {
   if (!blob || typeof document === 'undefined' || typeof FileReader === 'undefined') return '';
+  const maxLen = isMultiFlight ? 145000 : 420000;
+  const maxEdge = isMultiFlight ? 760 : 860;
+  const directLimit = isMultiFlight ? 95 * 1024 : 240 * 1024;
   const readAsDataUrl = (targetBlob) =>
     new Promise((resolve) => {
       try {
@@ -1062,9 +1240,9 @@ async function createSyncAttachmentDataUrl(blob) {
       }
     });
 
-  if (blob.size <= 240 * 1024) {
+  if (blob.size <= directLimit) {
     const direct = await readAsDataUrl(blob);
-    if (direct && direct.length <= 420000) return direct;
+    if (direct && direct.length <= maxLen) return direct;
   }
 
   let source = null;
@@ -1075,7 +1253,6 @@ async function createSyncAttachmentDataUrl(blob) {
     if (!source) {
       return await readAsDataUrl(blob);
     }
-    const maxEdge = 860;
     const scale = Math.min(1, maxEdge / Math.max(source.width || 1, source.height || 1));
     const width = Math.max(1, Math.round((source.width || 1) * scale));
     const height = Math.max(1, Math.round((source.height || 1) * scale));
@@ -1087,9 +1264,9 @@ async function createSyncAttachmentDataUrl(blob) {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(source, 0, 0, width, height);
-    for (const q of [0.68, 0.5, 0.36]) {
+    for (const q of [0.65, 0.5, 0.36]) {
       const candidate = canvas.toDataURL('image/jpeg', q);
-      if (candidate && candidate.length <= 420000) {
+      if (candidate && candidate.length <= maxLen) {
         return candidate;
       }
     }
@@ -1109,14 +1286,30 @@ async function createSyncAttachmentDataUrl(blob) {
 
 function updateOcrStatusDom(slot, message, isError = false) {
   if (typeof document === 'undefined') return;
-  const el = document.querySelector(`[data-ocr-status="${slot}"]`);
-  if (!el) return;
-  el.textContent = message;
-  el.classList.toggle('is-error', Boolean(isError));
+  const els = document.querySelectorAll(`[data-ocr-status="${slot}"]`);
+  for (const el of els) {
+    el.textContent = message;
+    el.classList.remove('hidden');
+    el.classList.toggle('is-error', Boolean(isError));
+    el.classList.toggle('is-loading', !isError && Boolean(message));
+  }
 }
 
-async function runBookingImageOcr(slot) {
-  if (!ATTACHMENT_SLOTS.includes(slot)) return;
+async function resolveBlobForAttachmentItem(slot, attachmentId = null) {
+  if (slot === 'flight') {
+    const list = getFlightAttachments(state);
+    const target = attachmentId ? list.find((it) => it.id === attachmentId) : list[0];
+    if (!target) return null;
+    let blob = flightAttachmentBlobs.get(target.id) || (list[0]?.id === target.id ? attachmentBlobs.flight : null);
+    if (!blob && target.dataUrl && typeof fetch === 'function') {
+      try {
+        blob = await (await fetch(target.dataUrl)).blob();
+      } catch {
+        blob = null;
+      }
+    }
+    return blob;
+  }
   let blob = attachmentBlobs[slot];
   if (!blob) {
     const sharedDataUrl = state?.bookingAttachments?.[slot]?.dataUrl;
@@ -1128,7 +1321,30 @@ async function runBookingImageOcr(slot) {
       }
     }
   }
-  if (!blob) {
+  return blob;
+}
+
+async function runBookingImageOcr(slot, targetIds = null) {
+  if (!ATTACHMENT_SLOTS.includes(slot)) return;
+
+  const flightList = slot === 'flight' ? getFlightAttachments(state) : [];
+  const requestedIds =
+    slot === 'flight'
+      ? Array.isArray(targetIds) && targetIds.length > 0
+        ? targetIds
+        : typeof targetIds === 'string' && targetIds
+          ? [targetIds]
+          : flightList.length > 0
+            ? [flightList[0].id]
+            : []
+      : [null];
+
+  const blobsToScan = [];
+  for (const id of requestedIds) {
+    const b = await resolveBlobForAttachmentItem(slot, id);
+    if (b) blobsToScan.push({ id, blob: b });
+  }
+  if (blobsToScan.length === 0) {
     showToast('먼저 예약 확인서 이미지를 첨부해 주세요.');
     return;
   }
@@ -1149,7 +1365,10 @@ async function runBookingImageOcr(slot) {
   ocrUiState[slot] = {
     status: 'running',
     progress: 5,
-    message: '🔍 이미지 자동 인식 엔진을 준비하는 중...',
+    message:
+      blobsToScan.length > 1
+        ? `🔍 항공권 이미지 ${blobsToScan.length}장 인식 준비 중...`
+        : '🔍 이미지 자동 인식 엔진을 준비하는 중...',
     parsed: null,
     rawText: '',
   };
@@ -1158,10 +1377,15 @@ async function runBookingImageOcr(slot) {
   let worker = null;
   try {
     const Tesseract = await loadTesseractGlobal();
+    let currentIndex = 0;
+    const totalCount = blobsToScan.length;
     const logger = (info) => {
       if (!info || ocrUiState[slot].status !== 'running') return;
       const pct = Math.max(5, Math.min(99, Math.round((Number(info.progress) || 0) * 100)));
-      const msg = `🔍 이미지 글자 인식 중... ${pct}%`;
+      const msg =
+        totalCount > 1
+          ? `🔍 항공권 이미지 인식 중 (${currentIndex + 1}/${totalCount})... ${pct}%`
+          : `🔍 이미지 글자 인식 중... ${pct}%`;
       ocrUiState[slot].progress = pct;
       ocrUiState[slot].message = msg;
       updateOcrStatusDom(slot, msg, false);
@@ -1178,31 +1402,57 @@ async function runBookingImageOcr(slot) {
       }
     }
 
-    const result = await worker.recognize(blob);
-    const rawText = String(result?.data?.text || '');
-    const parsed =
-      slot === 'flight'
-        ? parseFlightBookingText(rawText)
-        : slot === 'accommodation'
-          ? parseAccommodationBookingText(rawText)
-          : parseClinicBookingText(rawText);
-
-    if (parsed.matchedFields.length > 0) {
-      ocrUiState[slot] = {
-        status: 'done',
-        progress: 100,
-        message: `✓ ${parsed.matchedFields.length}개 예약 항목을 찾았습니다. 확인 후 아래 버튼으로 자동 입력하세요.`,
-        parsed,
-        rawText,
-      };
+    if (slot === 'flight') {
+      const parsedItems = [];
+      const rawTexts = [];
+      for (let i = 0; i < blobsToScan.length; i += 1) {
+        currentIndex = i;
+        const res = await worker.recognize(blobsToScan[i].blob);
+        const text = String(res?.data?.text || '');
+        rawTexts.push(text);
+        parsedItems.push(parseFlightBookingText(text));
+      }
+      const merged = mergeParsedFlightBookings(parsedItems);
+      const rawText = rawTexts.join('\n---\n');
+      if (merged.matchedFields.length > 0) {
+        const paxSuffix = merged.passengers?.length > 1 ? ` · 탑승객 ${merged.passengers.length}명` : '';
+        ocrUiState.flight = {
+          status: 'done',
+          progress: 100,
+          message: `✓ ${merged.matchedFields.length}개 항목${paxSuffix}을 찾았습니다. 확인 후 아래 버튼으로 자동 입력하세요.`,
+          parsed: merged,
+          rawText,
+        };
+      } else {
+        ocrUiState.flight = {
+          status: 'empty',
+          progress: 100,
+          message: '이미지에서 예약 항목을 찾지 못했습니다. 이미지를 크게 보며 직접 입력하거나 아래 문자·메일 붙여넣기를 이용해 주세요.',
+          parsed: merged,
+          rawText,
+        };
+      }
     } else {
-      ocrUiState[slot] = {
-        status: 'empty',
-        progress: 100,
-        message: '이미지에서 예약 항목을 찾지 못했습니다. 이미지를 크게 보며 직접 입력하거나 아래 문자·메일 붙여넣기를 이용해 주세요.',
-        parsed,
-        rawText,
-      };
+      const result = await worker.recognize(blobsToScan[0].blob);
+      const rawText = String(result?.data?.text || '');
+      const parsed = slot === 'accommodation' ? parseAccommodationBookingText(rawText) : parseClinicBookingText(rawText);
+      if (parsed.matchedFields.length > 0) {
+        ocrUiState[slot] = {
+          status: 'done',
+          progress: 100,
+          message: `✓ ${parsed.matchedFields.length}개 예약 항목을 찾았습니다. 확인 후 아래 버튼으로 자동 입력하세요.`,
+          parsed,
+          rawText,
+        };
+      } else {
+        ocrUiState[slot] = {
+          status: 'empty',
+          progress: 100,
+          message: '이미지에서 예약 항목을 찾지 못했습니다. 이미지를 크게 보며 직접 입력하거나 아래 문자·메일 붙여넣기를 이용해 주세요.',
+          parsed,
+          rawText,
+        };
+      }
     }
   } catch (err) {
     ocrUiState[slot] = {
@@ -1231,9 +1481,17 @@ function resetTransientUiForProfileSwitch() {
   basicInfoSheetOpen = false;
   planBSheetSpotId = null;
   imageViewerSlot = null;
+  imageViewerAttachmentId = null;
   imageViewerZoomed = false;
+  wizardPassengerExtraRows = 0;
+  keepFlightWizardOpen = false;
   pendingArrivalSpot = null;
   clearAttachmentPreviewMemory();
+  clearVjwQrPreviewMemory();
+  vjwModalOpen = false;
+  revealedLockerPins.clear();
+  yenPayResult = null;
+  yenPayTargetInput = '';
   activePhraseId = null;
   activeCustomOverlay = null;
   stopSpeech();
@@ -1250,6 +1508,7 @@ function resetTransientUiForProfileSwitch() {
   activeDrag = null;
   setDragScrollLock(false);
   pendingFocusSelector = null;
+  overlayOpenerMap.clear();
   showSecretEditForm = false;
   openSpotDrawers.clear();
   openSpotDetails.clear();
@@ -1307,24 +1566,25 @@ function renderProfileBar() {
     : '';
 
   const syncBarHtml = (() => {
+    const syncCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
     if (!activeSyncRoomCode) {
       return `
-        <div class="sync-bar" aria-label="동행자 3명 실시간 동기화">
+        <div class="sync-bar" aria-label="동행자 ${syncCount}명 실시간 동기화">
           <div class="sync-status-wrap">
-            <span class="sync-status-pill">👥 3명 동행 화면 공유</span>
-            <span class="small muted">한 명이 바꾸면 나머지 2명도 똑같이 보입니다</span>
+            <span class="sync-status-pill">👥 ${syncCount}명 동행 화면 공유</span>
+            <span class="small muted">한 명이 수정하면 동행자 화면에도 바로 반영됩니다</span>
           </div>
           <div class="sync-bar-actions">
-            <button type="button" class="btn btn-sm btn-primary" data-action="start-team-sync">🔗 3명 공동 동기화 시작</button>
+            <button type="button" class="btn btn-sm btn-primary" data-action="start-team-sync">🔗 ${syncCount}명 공동 동기화 시작</button>
           </div>
         </div>
       `;
     }
     const statusLabelMap = {
-      synced: '🟢 3명 자동 동기화 중',
+      synced: `🟢 ${syncCount}명 자동 동기화 중`,
       syncing: '🔄 동기화 중...',
       offline: '📴 오프라인 대기 중',
-      unsupported: 'ℹ️ Cloudflare Workers 주소에서 실시간 반영',
+      unsupported: 'ℹ️ 공유 서버 연결 시 동행자 실시간 반영',
       error: '⚠️ 재연결 대기 중',
       idle: '🔄 연결 준비 중...',
     };
@@ -1338,16 +1598,22 @@ function renderProfileBar() {
             : '';
     const statusText = statusLabelMap[syncUiState.status] || '🔄 연결 중';
     const roomShort = activeSyncRoomCode.slice(-6).toUpperCase();
+    const isSyncingNow = syncUiState.status === 'syncing';
+    const syncNowLabel = isSyncingNow
+      ? '⏳ 맞추는 중...'
+      : syncUiState.status === 'error' || syncUiState.status === 'offline'
+        ? '↻ 다시 연결'
+        : '↻ 지금 맞춤';
     return `
-      <div class="sync-bar" aria-label="동행자 3명 실시간 동기화 상태">
+      <div class="sync-bar" aria-label="동행자 ${syncCount}명 실시간 동기화 상태">
         <div class="sync-status-wrap">
           <span class="sync-status-pill ${pillClass}">${escapeHtml(statusText)}</span>
-          <span class="small muted">방 ${escapeHtml(roomShort)} · 개인 준비물 제외</span>
+          <span class="small muted">방 ${escapeHtml(roomShort)} · 개인 준비물 제외 (VJW·지갑은 내 폰 전용)</span>
           ${syncUiState.message && syncUiState.status !== 'synced' ? `<span class="small muted">(${escapeHtml(syncUiState.message)})</span>` : ''}
         </div>
         <div class="sync-bar-actions">
           <button type="button" class="btn btn-sm btn-soft" data-action="copy-sync-link">🔗 공유 링크 복사</button>
-          <button type="button" class="btn btn-sm btn-ghost" data-action="sync-now">↻ 지금 맞춤</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="sync-now" ${isSyncingNow ? 'disabled' : ''}>${escapeHtml(syncNowLabel)}</button>
           <button type="button" class="btn btn-sm btn-ghost" data-action="leave-team-sync">해제</button>
         </div>
       </div>
@@ -1433,18 +1699,28 @@ function findSpotById(spotId) {
 }
 
 function renderHeaderChips(summary) {
+  const activeData = getActiveTripData();
+  const dest = activeData?.destination || resolveTripDestination(state);
+  const effectiveAirline = activeData?.flights?.outbound?.airline || '진에어';
   if (headerEyebrowEl) {
     const periodText = formatHeaderPeriodLabel(state.tripPeriod);
-    headerEyebrowEl.textContent = `${periodText} · 진에어 왕복 · ${summary.travelerCount}명`;
+    headerEyebrowEl.textContent = `${periodText} · ${effectiveAirline} 왕복 · ${summary.travelerCount}명`;
   }
-  const remainClass = summary.isOverBudget ? 'stat-chip warn' : 'stat-chip';
-  const remainLabel = summary.hasExplicitBudgetKrw
-    ? summary.isOverBudget
-      ? `${summary.travelerCount}인 초과 ${formatKrw(Math.abs(summary.remainingBudgetKrw))}`
-      : `${summary.travelerCount}인 잔액 ${formatKrw(summary.remainingBudgetKrw)} (1인 ${formatKrw(summary.perPerson.remainingKrw)})`
-    : summary.isOverBudget
-      ? `${summary.travelerCount}인 초과 ${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
-      : `${summary.travelerCount}인 잔액 ${formatJpy(summary.remainingBudgetJpy)} (1인 ${formatJpy(summary.perPerson.remainingJpy)})`;
+  const headerTitleEl = typeof document !== 'undefined' ? document.querySelector('.header-title') : null;
+  if (headerTitleEl) {
+    headerTitleEl.textContent = dest.isOsaka ? '오사카 2박 3일 먹방·클리닉 동선' : `${dest.cityLabel} 2박 3일 먹방·여행 동선`;
+  }
+  const isBudgetUnconfigured = summary.totalBudgetJpy <= 0 && !summary.hasExplicitBudgetKrw;
+  const remainClass = !isBudgetUnconfigured && summary.isOverBudget ? 'stat-chip warn' : 'stat-chip';
+  const remainLabel = isBudgetUnconfigured
+    ? '예산 미입력'
+    : summary.hasExplicitBudgetKrw
+      ? summary.isOverBudget
+        ? `${summary.travelerCount}인 초과 ${formatKrw(Math.abs(summary.remainingBudgetKrw))}`
+        : `${summary.travelerCount}인 잔액 ${formatKrw(summary.remainingBudgetKrw)} (1인 ${formatKrw(summary.perPerson.remainingKrw)})`
+      : summary.isOverBudget
+        ? `${summary.travelerCount}인 초과 ${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
+        : `${summary.travelerCount}인 잔액 ${formatJpy(summary.remainingBudgetJpy)} (1인 ${formatJpy(summary.perPerson.remainingJpy)})`;
   const networkChip = isOffline
     ? '<span class="stat-chip is-offline-badge" role="status">📴 오프라인 · 지도 클릭 시 주소 복사</span>'
     : isSwReady
@@ -1586,7 +1862,7 @@ function renderInAppBrowserBanner() {
     return '';
   }
   const externalBtnHtml = inAppBrowserInfo.externalOpenUrl
-    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(inAppBrowserInfo.externalOpenUrl)}">🌐 외부 브라우저로 열기</a>`
+    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(inAppBrowserInfo.externalOpenUrl)}" rel="noopener noreferrer">🌐 외부 브라우저로 열기</a>`
     : '';
   return `
     <section class="inapp-browser-banner" role="region" aria-label="외부 브라우저 이용 안내">
@@ -1777,6 +2053,140 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   `;
 }
 
+async function fetchOsakaLiveWeather() {
+  if (isOffline) {
+    weatherUiState = {
+      ...weatherUiState,
+      status: 'error',
+      errorMessage: '오프라인 상태여서 12월 평년 기온 기준으로 표시합니다.',
+    };
+    render();
+    return;
+  }
+  weatherUiState = { ...weatherUiState, status: 'loading', errorMessage: '' };
+  render();
+
+  const coords = getActiveTripData()?.decemberWeatherGuide?.coords || { lat: 34.6937, lng: 135.5023 };
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(coords.lat)}&longitude=${encodeURIComponent(coords.lng)}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,weather_code&timezone=Asia%2FTokyo&forecast_days=3`;
+  try {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timerId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
+    if (timerId) clearTimeout(timerId);
+    if (!res.ok) throw new Error('HTTP error');
+    const data = await res.json();
+    const daily = data?.daily || {};
+    const tempMaxC = Number(daily.temperature_2m_max?.[0]);
+    const tempMinC = Number(daily.temperature_2m_min?.[0]);
+    const rainProb = Number(daily.precipitation_probability_max?.[0]);
+    const precipitationMm = Number(daily.precipitation_sum?.[0]);
+    const weatherCode = Number(daily.weather_code?.[0]);
+    if (!Number.isFinite(tempMaxC) || !Number.isFinite(tempMinC)) {
+      throw new Error('Missing daily data');
+    }
+    weatherUiState = {
+      ...weatherUiState,
+      status: 'ready',
+      liveData: {
+        tempMinC,
+        tempMaxC,
+        rainProb: Number.isFinite(rainProb) ? rainProb : 0,
+        precipitationMm: Number.isFinite(precipitationMm) ? precipitationMm : 0,
+        weatherCode: Number.isFinite(weatherCode) ? weatherCode : null,
+        label: 'Open-Meteo 오사카 오늘 예보',
+        updatedAt: Date.now(),
+      },
+      errorMessage: '',
+    };
+  } catch {
+    weatherUiState = {
+      ...weatherUiState,
+      status: 'error',
+      errorMessage: '실시간 예보를 불러오지 못해 12월 평년 데이터로 안내합니다.',
+    };
+  }
+  render();
+}
+
+function renderWeatherGuideCard(activeData) {
+  const advice = resolveDecemberWeatherAdvice(weatherUiState.liveData, activeData, {
+    forceRain: weatherUiState.forceRain,
+  });
+  const badgeText = advice.isRainy
+    ? `${advice.tempMinC}~${advice.tempMaxC}°C · ☔ 비 대비`
+    : `${advice.tempMinC}~${advice.tempMaxC}°C · 강수 ${advice.rainProb}%`;
+  const outfitItemsHtml = (advice.outfit?.items || []).map((item) => `<li>${escapeHtml(item)}</li>`).join('');
+  const altsHtml = (advice.indoorAlternatives || [])
+    .map((alt) => {
+      const altMapUrl = buildGoogleMapsUrl(alt.mapQuery || alt.name);
+      return `
+        <div class="weather-alt-item" data-indoor-alt-id="${escapeHtml(alt.id)}">
+          <div class="input-row" style="justify-content:space-between;align-items:center;">
+            <strong>🏛️ ${escapeHtml(alt.name)}</strong>
+            <span class="badge badge-amber">${escapeHtml(alt.area)}</span>
+          </div>
+          <p class="small muted" style="margin:0;">${escapeHtml(alt.tip)}</p>
+          <div class="input-row">
+            <a class="btn btn-sm btn-soft" href="${escapeHtml(altMapUrl)}" ${renderMapLinkAttributes({ name: alt.name, mapQuery: alt.mapQuery, area: alt.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
+            <button type="button" class="btn btn-sm btn-primary" data-action="apply-indoor-alt" data-alt-id="${escapeHtml(alt.id)}">🌧️ 일정에 바로 적용</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const weatherUpdatedLabel =
+    weatherUiState.liveData?.updatedAt && weatherUiState.status === 'ready'
+      ? (() => {
+          const d = new Date(weatherUiState.liveData.updatedAt);
+          return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} 기준`;
+        })()
+      : '';
+  const weatherStatusClass =
+    weatherUiState.status === 'loading'
+      ? 'is-loading'
+      : weatherUiState.status === 'error'
+        ? 'is-error'
+        : weatherUiState.status === 'ready'
+          ? 'is-ready'
+          : '';
+  const weatherStatusText =
+    weatherUiState.status === 'loading'
+      ? '⏳ 실시간 오사카 날씨를 불러오는 중입니다...'
+      : weatherUiState.status === 'error'
+        ? `⚠️ ${weatherUiState.errorMessage || '실시간 예보를 불러오지 못해 12월 평년 데이터로 안내합니다.'}`
+        : `${advice.label}${weatherUpdatedLabel ? ` (${weatherUpdatedLabel})` : ''}`;
+
+  return `
+    <details class="card card-accordion weather-guide-card" data-details-key="sched-weather" aria-label="12월 오사카 날씨·옷차림 및 실내 대체 코스">
+      <summary class="card-accordion-summary">
+        <span>${advice.isRainy ? '☔' : '🧥'} 12월 오사카 날씨 · 옷차림 · 실내 코스</span>
+        <span class="badge ${advice.isRainy ? 'badge-amber' : 'badge-accent'}">${escapeHtml(badgeText)}</span>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="async-status-bar ${weatherStatusClass}" style="margin-bottom:8px;" role="status" aria-live="polite">
+          <span>${escapeHtml(weatherStatusText)}</span>
+          <div class="input-row">
+            <button type="button" class="btn btn-sm btn-soft" data-action="refresh-weather" ${weatherUiState.status === 'loading' ? 'disabled' : ''}>
+              ${weatherUiState.status === 'loading' ? '⏳ 조회 중...' : weatherUiState.status === 'error' ? '↻ 다시 시도' : '↻ 실시간 조회'}
+            </button>
+            <button type="button" class="btn btn-sm ${weatherUiState.forceRain ? 'btn-primary' : 'btn-ghost'}" data-action="toggle-rain-mode" aria-pressed="${String(weatherUiState.forceRain)}">
+              ☔ 비 예보 시뮬레이션
+            </button>
+          </div>
+        </div>
+        <div class="weather-outfit-box">
+          <strong>${escapeHtml(advice.outfit?.label || '12월 옷차림')}</strong>
+          <p class="small muted" style="margin:4px 0 0;">${escapeHtml(advice.outfit?.summary || '')}</p>
+          ${outfitItemsHtml ? `<ul class="weather-outfit-list">${outfitItemsHtml}</ul>` : ''}
+        </div>
+        <h3 class="small" style="margin:0 0 8px;">🌧️ 비·강풍 시 추천 실내 대체 코스 (1탭 일정 전환)</h3>
+        <div class="weather-alt-list">${altsHtml}</div>
+      </div>
+    </details>
+  `;
+}
+
 function renderScheduleTab(summary) {
   const nowMs = Date.now();
   const activeData = getActiveTripData();
@@ -1836,20 +2246,41 @@ function renderScheduleTab(summary) {
       `
       : '';
 
-  const day3DeadlineBanner =
-    currentDay.id === 'day3'
-      ? `
-        <section class="day3-deadline-hero" aria-label="출국 역산 데드라인 안내">
-          <strong>⏰ Day 3 출국 데드라인 · 11:30 난카이 난바역 출발 필수</strong>
-          <div class="small">14:50 간사이공항 T1 출발(진에어 LJ0330) 기준 12:20 공항 도착 목표입니다. 11:15까지 코인라커·보냉백(기내 휴대)을 정리하고 난카이 난바역으로 출발하세요.</div>
-          ${airportTransitHtml}
-          <div class="input-row">
-            <a class="btn btn-sm btn-primary" href="${escapeHtml(buildGoogleMapsUrl('Nankai Namba Station Osaka'))}" ${renderMapLinkAttributes({ name: '난카이 난바역 (南海なんば駅)', address: '大阪府大阪市中央区難波5-1-60', mapQuery: 'Nankai Namba Station Osaka', area: '난바' })} target="_blank" rel="noopener noreferrer">📍 난카이 난바역 길찾기</a>
-            <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">✈️ 항공·수하물 확인</button>
-          </div>
-        </section>
-      `
-      : '';
+  const day3DeadlineBanner = (() => {
+    if (currentDay.id !== 'day3') return '';
+    const dest = activeData?.destination || resolveTripDestination(state);
+    const inb = activeData?.flights?.inbound || TRIP_DATA.flights.inbound;
+    const deadlineTime = airportMoveResolved?.deadlineTime || airportMoveResolved?.effectiveTime || '11:30';
+    const depHub = dest.isOsaka ? '난카이 난바역' : dest.zoneLabel || '도심 출발역';
+    const depAirportLabel = inb?.depAirport || dest.airportName || '출발 공항';
+    const inbFlightSummary = [inb?.airline, inb?.flightNo].filter(Boolean).join(' ');
+    const mapQuery = dest.isOsaka ? 'Nankai Namba Station Osaka' : depAirportLabel;
+    const mapBtnLabel = dest.isOsaka ? '📍 난카이 난바역 길찾기' : `📍 ${depAirportLabel} 길찾기`;
+    const mapLinkAttrs = dest.isOsaka
+      ? renderMapLinkAttributes({
+          name: '난카이 난바역 (南海なんば駅)',
+          address: '大阪府大阪市中央区難波5-1-60',
+          mapQuery: 'Nankai Namba Station Osaka',
+          area: '난바',
+        })
+      : renderMapLinkAttributes({
+          name: depAirportLabel,
+          mapQuery,
+          area: dest.cityLabel,
+        });
+
+    return `
+      <section class="day3-deadline-hero" aria-label="출국 역산 데드라인 안내">
+        <strong>⏰ Day 3 출국 데드라인 · ${escapeHtml(deadlineTime)} ${escapeHtml(depHub)} 출발 필수</strong>
+        <div class="small">${escapeHtml(inb?.depTime || '14:50')} ${escapeHtml(depAirportLabel)} 출발${inbFlightSummary ? `(${escapeHtml(inbFlightSummary)})` : ''} 기준입니다. 출발 15분 전까지 코인라커·수하물을 정리하고 ${escapeHtml(depHub)}에서 공항으로 이동하세요.</div>
+        ${airportTransitHtml}
+        <div class="input-row">
+          <a class="btn btn-sm btn-primary" href="${escapeHtml(buildGoogleMapsUrl(mapQuery))}" ${mapLinkAttrs} target="_blank" rel="noopener noreferrer">${escapeHtml(mapBtnLabel)}</a>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">✈️ 항공·수하물 확인</button>
+        </div>
+      </section>
+    `;
+  })();
 
   const timeShiftBarHtml = `
     <section class="time-shift-bar" aria-label="남은 일정 시각 일괄 조정">
@@ -2424,8 +2855,183 @@ function renderQuickOnboardingCard(summaryData) {
   if (dayEval.offsetMin !== 0) activeToolBadges.push(`시각 ${dayEval.offsetLabel}`);
   if (dayEval.isCustomOrder) activeToolBadges.push('순서 변경됨');
 
+  const needsFlightStartWizard =
+    !state.quickGuideDismissed && (!hasConfiguredFlightBooking(state) || keepFlightWizardOpen);
+  const needsFirstRunGuide =
+    !state.quickGuideDismissed &&
+    (!hasConfiguredTripPeriod(state) || !hasConfiguredAccommodation(state) || !hasConfiguredClinic(state));
+
+  const renderAirportSelectOptions = (countryFilter, selectedCode) =>
+    Object.values(AIRPORT_CITY_MAP)
+      .filter((a) => a.country === countryFilter)
+      .map(
+        (a) =>
+          `<option value="${escapeHtml(a.code)}" ${selectedCode === a.code ? 'selected' : ''}>${escapeHtml(a.cityLabel)} (${escapeHtml(a.code)} · ${escapeHtml(a.name)})</option>`,
+      )
+      .join('');
+
+  const renderWizardFlightStartHtml = () => {
+    const fb = state?.flightBooking || {};
+    const acc = state?.accommodation || {};
+    const tickets = Array.isArray(state?.flightTickets) ? state.flightTickets : [];
+    const travelerGoal = Math.max(1, Number(state?.settings?.travelerCount || 3));
+    const rowCount = Math.min(12, Math.max(travelerGoal, tickets.length, 1) + wizardPassengerExtraRows);
+    const flightAtts = getFlightAttachments(state);
+    const flightOcr = ocrUiState.flight || { status: 'idle', progress: 0, message: '', parsed: null };
+    const paxRowsHtml = Array.from({ length: rowCount }, (_, i) => {
+      const t = tickets[i] || {};
+      return `
+        <div class="wizard-passenger-row">
+          <span class="badge">${i + 1}번 탑승객</span>
+          <input type="text" name="paxName_${i}" class="input" placeholder="영문명 (예: HONG/GILDONG)" value="${escapeHtml(t.passengerName || '')}" />
+          <input type="text" name="paxAgency_${i}" class="input" placeholder="예약번호 (선택)" value="${escapeHtml(t.agencyRef || '')}" />
+          <input type="text" name="paxTicket_${i}" class="input" placeholder="항공권 번호 13자리 (선택)" value="${escapeHtml(t.ticketNo || '')}" />
+          <input type="text" name="paxAirlineRef_${i}" class="input" placeholder="항공사 PNR (선택)" value="${escapeHtml(t.airlineRef || '')}" />
+        </div>
+      `;
+    }).join('');
+
+    const wizOcrStatusHtml =
+      flightOcr.status !== 'idle' && flightOcr.message
+        ? `<div class="async-status-bar ${flightOcr.status === 'running' ? 'is-loading' : flightOcr.status === 'error' ? 'is-error' : flightOcr.status === 'done' ? 'is-ready' : ''}" data-ocr-status="flight" role="status" aria-live="polite"><span>${escapeHtml(flightOcr.message)}</span></div>`
+        : '<div class="async-status-bar hidden" data-ocr-status="flight" role="status" aria-live="polite"></div>';
+
+    return `
+      <section class="card flight-start-wizard first-run-cta-bar" data-section-key="flight-start-wizard" aria-label="첫 시작 항공기·숙소 입력 위저드">
+        <div class="input-row" style="justify-content:space-between;align-items:flex-start;gap:8px;">
+          <div>
+            <h2 class="section-title" style="margin:0;">✈️ 1단계: 항공기 정보부터 시작 · 목적지 자동 계획</h2>
+            <p class="small muted" style="margin:2px 0 0;">항공권 이미지를 여러 장 올려 자동 인식하거나 직접 입력하세요. 동행인 전원 항공권과 도착 공항·숙소를 바탕으로 일정이 자동 잡힙니다.</p>
+          </div>
+          <span class="badge badge-accent">${flightAtts.length}/${MAX_FLIGHT_ATTACHMENTS}장</span>
+        </div>
+
+        <div class="wizard-step-box">
+          <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
+            <strong class="small">📷 항공권 이미지로 자동 인식 (여러 장 한 번에 가능)</strong>
+            <div class="input-row">
+              <label class="btn btn-sm btn-primary" style="cursor:pointer;">
+                ➕ 항공권 이미지 추가
+                <input type="file" multiple accept="image/*" data-attachment-input="flight" data-attachment-mode="add" style="display:none;" />
+              </label>
+              ${
+                flightAtts.length > 0
+                  ? `<button type="button" class="btn btn-sm btn-soft" data-action="run-all-flight-ocr" ${flightOcr.status === 'running' ? 'disabled' : ''}>✨ 전체 자동 인식 (${flightAtts.length}장)</button>`
+                  : ''
+              }
+            </div>
+          </div>
+          ${
+            flightAtts.length > 0
+              ? `<div class="small muted">첨부됨: ${flightAtts.map((it) => escapeHtml(it.fileName)).join(', ')}</div>`
+              : ''
+          }
+          ${wizOcrStatusHtml}
+          ${renderOcrParsedPreviewHtml('flight', flightOcr.parsed)}
+        </div>
+
+        <form class="list-stack" data-form="wizard-flight-setup">
+          <div class="wizard-step-box">
+            <strong class="small">🛫 직접 입력 · 출도착 공항 및 항공편</strong>
+            <div class="form-grid">
+              <label class="field-label">
+                출발 공항 (한국)
+                <select name="depAirport" class="select">
+                  <option value="">선택</option>
+                  ${renderAirportSelectOptions('KR', fb.depAirport || 'ICN')}
+                </select>
+              </label>
+              <label class="field-label">
+                도착 공항 (목적지 자동 인식)
+                <select name="arrAirport" class="select">
+                  <option value="">선택 (미선택 시 오사카)</option>
+                  ${renderAirportSelectOptions('JP', fb.arrAirport || 'KIX')}
+                </select>
+              </label>
+              <label class="field-label">
+                항공사
+                <input type="text" name="airline" class="input" placeholder="예: 진에어, 대한항공" value="${escapeHtml(fb.airline || '')}" />
+              </label>
+              <label class="field-label">
+                가는 편명 / 오는 편명
+                <div class="input-row">
+                  <input type="text" name="outboundFlightNo" class="input" placeholder="가는편 (LJ 0367)" value="${escapeHtml(fb.outboundFlightNo || '')}" />
+                  <input type="text" name="inboundFlightNo" class="input" placeholder="오는편 (LJ 0330)" value="${escapeHtml(fb.inboundFlightNo || '')}" />
+                </div>
+              </label>
+              <label class="field-label">
+                출국일 · 도착 시각
+                <div class="input-row">
+                  <input type="date" name="outboundDate" class="input" value="${escapeHtml(fb.outboundDate || state.tripPeriod?.startDate || '')}" />
+                  <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || '16:35')}" />
+                </div>
+              </label>
+              <label class="field-label">
+                귀국일 · 출발 시각
+                <div class="input-row">
+                  <input type="date" name="inboundDate" class="input" value="${escapeHtml(fb.inboundDate || state.tripPeriod?.endDate || '')}" />
+                  <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || '14:50')}" />
+                </div>
+              </label>
+            </div>
+            <div class="input-row" style="justify-content:space-between;align-items:center;margin-top:4px;">
+              <strong class="small">👥 동행인 전원 항공권 정보 (${rowCount}명)</strong>
+              <button type="button" class="btn btn-sm btn-ghost" data-action="add-wizard-passenger-row">+ 동행인 칸 추가</button>
+            </div>
+            <div class="list-stack">${paxRowsHtml}</div>
+          </div>
+
+          <div class="wizard-step-box">
+            <strong class="small">🏨 2단계: 숙소 입력 (목적지·세부 권역 자동 배치)</strong>
+            <div class="form-grid">
+              <label class="field-label">
+                숙소명
+                <input type="text" name="accName" class="input" placeholder="예: 헨나 호텔 오사카 난바 또는 신주쿠 호텔" value="${escapeHtml(acc.name || '')}" />
+              </label>
+              <label class="field-label">
+                권역 / 주소 (역 이름 포함 권장)
+                <input type="text" name="accAddress" class="input" placeholder="예: 난바, 우메다, 신주쿠, 하카타" value="${escapeHtml(acc.address || acc.area || '')}" />
+              </label>
+              <label class="field-label">
+                체크인 시각 (선택)
+                <input type="text" name="accCheckIn" class="input" placeholder="예: 15:00" value="${escapeHtml(acc.checkIn || '')}" />
+              </label>
+              <label class="field-label">
+                체크아웃 시각 (선택)
+                <input type="text" name="accCheckOut" class="input" placeholder="예: 11:00" value="${escapeHtml(acc.checkOut || '')}" />
+              </label>
+            </div>
+          </div>
+
+          <div class="first-run-cta-actions">
+            <button type="submit" class="btn btn-sm btn-primary">✨ 항공·숙소 저장하고 일정 계획 잡기</button>
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-full-timeline">🗓️ 전체 일정 펼치기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-quick-guide">나중에 입력하기</button>
+          </div>
+        </form>
+      </section>
+    `;
+  };
+
+  const firstRunCtaBarHtml = needsFlightStartWizard
+    ? renderWizardFlightStartHtml()
+    : needsFirstRunGuide
+      ? `
+        <section class="first-run-cta-bar" aria-label="처음 사용 빠른 시작">
+          <div class="small"><strong>👋 처음 열었다면 1분 안에 아래 버튼으로 바로 시작하세요.</strong></div>
+          <div class="first-run-cta-actions">
+            <button type="button" class="btn btn-sm btn-primary" data-action="open-basic-info-sheet">📅 기간·예산 설정</button>
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-full-timeline">🗓️ 전체 일정 펼치기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">🏨 숙소·병원 등록</button>
+          </div>
+        </section>
+      `
+      : '';
+
   return `
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
+    ${firstRunCtaBarHtml}
+    ${renderWeatherGuideCard(activeData)}
     ${setupSummarySectionHtml}
     <details class="card card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
       <summary class="card-accordion-summary">
@@ -2544,6 +3150,211 @@ function renderTaxFreeResultHtml(rawAmount, rate, exchangeRate) {
         <div class="metric-sub">세금 ${formatJpy(res.taxAmountJpy)} · ${formatKrw(res.taxExcludedKrw)}</div>
       </div>
     </div>
+  `;
+}
+
+function renderShoppingSection(rate) {
+  const presets = TRIP_DATA.shoppingPresets || [];
+  const items = Array.isArray(state?.shoppingItems) ? state.shoppingItems : [];
+  const summary = computeShoppingTaxFreeSummary(items, rate);
+
+  const presetChipsHtml = presets
+    .map(
+      (p) =>
+        `<button type="button" class="btn btn-sm btn-ghost" data-action="add-shopping-preset" data-preset-id="${escapeHtml(p.id)}">+ ${escapeHtml(p.store)} · ${escapeHtml(p.name)} (${formatJpy(p.unitJpy)})</button>`,
+    )
+    .join('');
+
+  const storeBlocksHtml =
+    summary.stores.length > 0
+      ? summary.stores
+          .map((st) => {
+            const tf = st.taxFree;
+            const rowsHtml = st.items
+              .map(
+                (item) => `
+                <div class="shopping-item-row ${item.purchased ? 'is-purchased' : ''}" data-shopping-id="${escapeHtml(item.id)}">
+                  <label class="checkbox-inline" style="flex:1;min-width:0;">
+                    <input type="checkbox" data-action="toggle-shopping-item" data-shopping-id="${escapeHtml(item.id)}" ${item.purchased ? 'checked' : ''} />
+                    <span class="shopping-item-name">${escapeHtml(item.name)} ×${item.qty}</span>
+                    <span class="badge">${item.taxRate}%</span>
+                    ${item.owner ? `<span class="small muted">(${escapeHtml(item.owner)})</span>` : ''}
+                  </label>
+                  <div class="input-row">
+                    <strong class="small">${formatJpy(item.lineTotalJpy)}</strong>
+                    <button type="button" class="btn btn-sm btn-ghost" data-action="remove-shopping-item" data-shopping-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.name)} 삭제">✕</button>
+                  </div>
+                </div>
+              `,
+              )
+              .join('');
+
+            return `
+              <div class="shopping-store-card" data-shopping-store="${escapeHtml(st.store)}">
+                <div class="input-row" style="justify-content:space-between;align-items:center;">
+                  <div>
+                    <strong>🏬 ${escapeHtml(st.store)} (${st.itemCount}종)</strong>
+                    <div class="small muted">합계 ${formatJpy(st.totalTaxIncludedJpy)} (${formatKrw(st.totalTaxIncludedKrw)}) · 구매완료 ${formatJpy(st.purchasedTaxIncludedJpy)}</div>
+                  </div>
+                  <span class="badge ${tf.isEligible ? 'badge-matcha' : 'badge-amber'}">
+                    ${tf.isEligible ? `✅ 면세 가능 (-${formatJpy(tf.savedTaxJpy)})` : `${formatJpy(tf.shortfallJpy)} 더 담으면 면세`}
+                  </span>
+                </div>
+                <div class="list-stack">${rowsHtml}</div>
+                <div class="input-row" style="justify-content:flex-end;">
+                  <button type="button" class="btn btn-sm btn-soft" data-action="add-shopping-store-expense" data-store="${escapeHtml(st.store)}">💴 이 매장 합계 지출에 반영</button>
+                </div>
+              </div>
+            `;
+          })
+          .join('')
+      : `
+        <div class="empty-state-box is-compact">
+          <div class="small muted">아직 담은 쇼핑 품목이 없습니다. 위 추천 품목을 1탭으로 담거나 직접 추가하면 매장별 면세 기준(세전 ¥5,000)을 자동 계산합니다.</div>
+          <div class="empty-state-actions">
+            <button type="button" class="btn btn-sm btn-soft" data-action="add-shopping-preset" data-preset-id="sp-donki-ichiran">🛒 인기 돈키호테 품목 1탭 담기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="focus-selector" data-target="form[data-form='shopping-item'] input[name='name']">✏️ 직접 품목 입력</button>
+          </div>
+        </div>
+      `;
+
+  return `
+    <section class="card shopping-card" id="shopping-taxfree-section" data-section-key="shopping-taxfree" aria-label="돈키호테·드럭스토어 쇼핑 목록 및 면세 합산">
+      <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">🛒 돈키호테·드럭스토어 쇼핑 & 면세 합산</h2>
+          <p class="small muted" style="margin:2px 0 0;">동행자와 실시간 공유 · 매장별 면세 기준(세후 약 ¥5,500) 자동 체크</p>
+        </div>
+        <span class="badge badge-matcha">총 ${formatJpy(summary.grandTotalJpy)}${summary.eligibleStoresCount > 0 ? ` · 세금 ${formatJpy(summary.totalSavedTaxJpy)} 절약` : ''}</span>
+      </div>
+      <div class="shopping-preset-bar" aria-label="인기 쇼핑 프리셋 빠른 추가">${presetChipsHtml}</div>
+      <form class="form-grid" data-form="shopping-item" style="margin-bottom:12px;">
+        <label class="field-label">
+          매장
+          <select name="store" class="input">
+            <option value="돈키호테">돈키호테</option>
+            <option value="드럭스토어">드럭스토어</option>
+            <option value="편의점·기타">편의점·기타</option>
+          </select>
+        </label>
+        <label class="field-label">
+          품목명
+          <input type="text" name="name" class="input" placeholder="예: 카베진 / 동전파스" required />
+        </label>
+        <label class="field-label">
+          단가 (JPY)
+          <input type="number" name="unitJpy" class="input" min="1" step="1" placeholder="예: 1980" required />
+        </label>
+        <label class="field-label">
+          수량
+          <input type="number" name="qty" class="input" min="1" max="99" step="1" value="1" required />
+        </label>
+        <label class="field-label">
+          세율
+          <select name="taxRate" class="input">
+            <option value="10">10% 일반 (약품·화장품)</option>
+            <option value="8">8% 식품·음료</option>
+          </select>
+        </label>
+        <label class="field-label">
+          담은 사람 (선택)
+          <input type="text" name="owner" class="input" placeholder="예: 민수" />
+        </label>
+        <div style="display:flex;align-items:flex-end;">
+          <button type="submit" class="btn btn-primary" style="width:100%;">+ 쇼핑 추가</button>
+        </div>
+      </form>
+      <div class="list-stack">${storeBlocksHtml}</div>
+    </section>
+  `;
+}
+
+function renderYenChipBreakdown(walletObj) {
+  return YEN_DENOMINATIONS.filter((d) => Number(walletObj?.[d] || 0) > 0)
+    .map((d) => `<span class="badge">${formatJpy(d)} × ${Number(walletObj[d])}</span>`)
+    .join('');
+}
+
+function renderYenWalletSection() {
+  const wallet = state?.yenWallet || {};
+  let totalHeldJpy = 0;
+  let totalCoinCount = 0;
+  for (const d of YEN_DENOMINATIONS) {
+    const cnt = Number(wallet[d] || 0);
+    totalHeldJpy += d * cnt;
+    if (d < 1000) totalCoinCount += cnt;
+  }
+
+  const denomCellsHtml = YEN_DENOMINATIONS.map((denom) => {
+    const cnt = Number(wallet[denom] || 0);
+    return `
+      <div class="yen-denom-cell">
+        <strong class="small">${denom >= 1000 ? '💴' : '🪙'} ${formatJpy(denom)}</strong>
+        <div class="yen-denom-stepper">
+          <button type="button" class="btn btn-sm btn-ghost" data-action="yen-wallet-step" data-denom="${denom}" data-delta="-1" aria-label="${denom}엔 1개 줄이기">-</button>
+          <input type="number" class="input" min="0" max="999" step="1" value="${cnt}" data-yen-denom="${denom}" aria-label="${denom}엔 보유 개수" />
+          <button type="button" class="btn btn-sm btn-ghost" data-action="yen-wallet-step" data-denom="${denom}" data-delta="1" aria-label="${denom}엔 1개 늘리기">+</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  let resultHtml = '';
+  if (yenPayResult) {
+    if (!yenPayResult.ok) {
+      resultHtml = `
+        <div class="yen-result-box is-error" role="status" aria-live="polite">
+          <strong class="small" style="color:var(--danger);">⚠️ ${escapeHtml(yenPayResult.message || '지불 계산을 완료하지 못했습니다.')}</strong>
+        </div>
+      `;
+    } else {
+      const usedChips = renderYenChipBreakdown(yenPayResult.used) || '<span class="small muted">0엔</span>';
+      const changeChips =
+        yenPayResult.changeJpy > 0
+          ? renderYenChipBreakdown(yenPayResult.changeBreakdown)
+          : '<span class="badge badge-matcha">거스름돈 없음 (딱 맞음!)</span>';
+      resultHtml = `
+        <div class="yen-result-box" aria-live="polite">
+          <div class="input-row" style="justify-content:space-between;">
+            <strong>✨ 추천 지불 ${formatJpy(yenPayResult.paidJpy)} → 거스름돈 ${formatJpy(yenPayResult.changeJpy)}</strong>
+            <span class="badge badge-matcha">잔돈 동전 ${yenPayResult.changeCoinCount}개 · 결제 후 동전 ${yenPayResult.remainingCoinCount}개</span>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom:4px;">내야 할 지폐·동전</div>
+            <div class="yen-chip-row">${usedChips}</div>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom:4px;">받을 거스름돈</div>
+            <div class="yen-chip-row">${changeChips}</div>
+          </div>
+          <div class="input-row" style="justify-content:flex-end;">
+            <button type="button" class="btn btn-sm btn-matcha" data-action="apply-yen-payment">✓ 결제 반영 (내 지갑 업데이트)</button>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <section class="card yen-wallet-card" id="yen-wallet-section" data-section-key="yen-wallet" aria-label="엔화 지폐·동전 최소 거스름돈 계산기">
+      <div class="input-row" style="justify-content:space-between;align-items:center;">
+        <div>
+          <h2 class="section-title" style="margin:0;">🪙 엔화 잔돈 털기 & 최소 거스름돈 계산기</h2>
+          <p class="small muted" style="margin:2px 0 0;">🔒 내 폰 전용 지갑 · 보유 권종을 넣으면 동전이 가장 적게 남는 조합을 추천합니다.</p>
+        </div>
+        <span class="badge badge-accent" id="yen-wallet-total-badge">보유 ${formatJpy(totalHeldJpy)} (동전 ${totalCoinCount}개)</span>
+      </div>
+      <div class="yen-wallet-grid">${denomCellsHtml}</div>
+      <form class="input-row" data-form="yen-payment-calc" style="align-items:flex-end;">
+        <label class="field-label" style="flex:1;min-width:150px;">
+          결제할 금액 (JPY)
+          <input type="number" name="targetJpy" class="input" min="1" step="1" placeholder="예: 680" value="${escapeHtml(yenPayTargetInput)}" required />
+        </label>
+        <button type="submit" class="btn btn-primary">🧮 최적 지불 계산</button>
+        <button type="button" class="btn btn-ghost" data-action="reset-yen-wallet">지갑 초기화</button>
+      </form>
+      ${resultHtml}
+    </section>
   `;
 }
 
@@ -2693,7 +3504,14 @@ function renderBudgetTab(summary) {
           `;
         })
         .join('')
-    : '<p class="small muted">숙소 2박 결제비, 병원 처방 추가비, 편의점·ICOCA 충전 내역을 여기에 기록하세요.</p>';
+    : `
+      <div class="empty-state-box is-compact">
+        <div class="small muted">아직 추가 지출 내역이 없습니다. 숙소 2박 결제비, 병원 추가비, 편의점·ICOCA 충전 내역을 기록해 보세요.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="form[data-form='extra-expense'] input[name='label']">+ 첫 지출 입력하기</button>
+        </div>
+      </div>
+    `;
 
   const savedCompanions = Array.isArray(state.settings?.companionNames) ? state.settings.companionNames : [];
   const payerNames = summary.payerSummary?.payerNames || [];
@@ -2770,7 +3588,14 @@ function renderBudgetTab(summary) {
           `;
         })
         .join('')
-    : '<p class="small muted">사용자 이름과 사용한 금액(JPY)을 입력하면 개인별 합계와 더치페이 정산 차액이 자동 계산됩니다.</p>';
+    : `
+      <div class="empty-state-box is-compact">
+        <div class="small muted">아직 결제자별 지출이 없습니다. 누가 얼마를 냈는지 입력하면 1인당 더치페이 차액이 자동 계산됩니다.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="form[data-form='payer-expense'] input[name='payer']">+ 결제 내역 바로 입력</button>
+        </div>
+      </div>
+    `;
 
   const dailyLimitRowsHtml = summary.days
     .map((d) => {
@@ -2808,34 +3633,19 @@ function renderBudgetTab(summary) {
     })
     .join('');
 
-  return `
-    <section class="card budget-diagnosis-card" aria-label="남은 예산 진단 및 일차별 권장 한도">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <h2 class="section-title" style="margin:0;">📊 남은 일정 예상비 vs 잔액 진단</h2>
-        <span class="badge ${summary.isProjectedShortfall ? 'badge-danger' : 'badge-matcha'}">
-          ${summary.isProjectedShortfall ? '예산 부족 예상' : '예산 여유'}
-        </span>
-      </div>
-      <div class="summary-grid">
-        <div class="metric-box">
-          <div class="metric-label">남은 미완료 스팟 예상</div>
-          <div class="metric-value">${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingEstimatedKrw) : formatJpy(summary.remainingEstimatedJpy)}</div>
-          <div class="metric-sub">${
-            summary.hasExplicitBudgetKrw
-              ? `1인 ${formatKrw(summary.perPerson.remainingEstimatedKrw)} · ${formatJpy(summary.remainingEstimatedJpy)}`
-              : `1인 ${formatJpy(summary.perPerson.remainingEstimatedJpy)} · ${formatKrw(summary.remainingEstimatedKrw)}`
-          }</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">현재 남은 예산</div>
-          <div class="metric-value">${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingBudgetKrw) : formatJpy(summary.remainingBudgetJpy)}</div>
-          <div class="metric-sub">${
-            summary.hasExplicitBudgetKrw
-              ? `1인 ${formatKrw(summary.perPerson.remainingKrw)} · 환전 잔액 ${summary.remainingBudgetJpy < 0 ? '-' : ''}${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
-              : `1인 ${formatJpy(summary.perPerson.remainingJpy)} · ${formatKrw(summary.remainingBudgetKrw)}`
-          }</div>
+  const isBudgetUnconfigured = summary.totalBudgetJpy <= 0 && !summary.hasExplicitBudgetKrw;
+  const diagnosisBannerHtml = isBudgetUnconfigured
+    ? `
+      <div class="empty-state-box">
+        <div class="small"><strong>아직 여행 예산(환전액·원화 예산)이 입력되지 않았습니다.</strong></div>
+        <div class="small muted">예산을 넣으면 남은 일정 예상비와 하루 권장 지출 한도를 바로 계산해 드립니다.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-action="open-basic-info-sheet">⚙️ 예산·환율 입력</button>
+          <button type="button" class="btn btn-sm btn-soft" data-action="apply-estimated-budget">💴 코스 예상(${formatJpy(summary.estimatedTotalJpy)})으로 채우기</button>
         </div>
       </div>
+    `
+    : `
       <div class="diagnosis-banner ${summary.isProjectedShortfall ? 'is-shortfall' : 'is-ok'}">
         <div>
           <strong>${
@@ -2860,6 +3670,45 @@ function renderBudgetTab(summary) {
           </div>
         </div>
       </div>
+    `;
+
+  return `
+    <section class="card budget-diagnosis-card" aria-label="남은 예산 진단 및 일차별 권장 한도">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+        <h2 class="section-title" style="margin:0;">📊 남은 일정 예상비 vs 잔액 진단</h2>
+        <span class="badge ${isBudgetUnconfigured ? 'badge-amber' : summary.isProjectedShortfall ? 'badge-danger' : 'badge-matcha'}">
+          ${isBudgetUnconfigured ? '예산 미입력' : summary.isProjectedShortfall ? '예산 부족 예상' : '예산 여유'}
+        </span>
+      </div>
+      <div class="summary-grid">
+        <div class="metric-box">
+          <div class="metric-label">남은 미완료 스팟 예상</div>
+          <div class="metric-value">${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingEstimatedKrw) : formatJpy(summary.remainingEstimatedJpy)}</div>
+          <div class="metric-sub">${
+            summary.hasExplicitBudgetKrw
+              ? `1인 ${formatKrw(summary.perPerson.remainingEstimatedKrw)} · ${formatJpy(summary.remainingEstimatedJpy)}`
+              : `1인 ${formatJpy(summary.perPerson.remainingEstimatedJpy)} · ${formatKrw(summary.remainingEstimatedKrw)}`
+          }</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">현재 남은 예산</div>
+          <div class="metric-value">${
+            isBudgetUnconfigured
+              ? '미입력'
+              : summary.hasExplicitBudgetKrw
+                ? formatKrw(summary.remainingBudgetKrw)
+                : formatJpy(summary.remainingBudgetJpy)
+          }</div>
+          <div class="metric-sub">${
+            isBudgetUnconfigured
+              ? '예산 입력 시 잔액 자동 계산'
+              : summary.hasExplicitBudgetKrw
+                ? `1인 ${formatKrw(summary.perPerson.remainingKrw)} · 환전 잔액 ${summary.remainingBudgetJpy < 0 ? '-' : ''}${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
+                : `1인 ${formatJpy(summary.perPerson.remainingJpy)} · ${formatKrw(summary.remainingBudgetKrw)}`
+          }</div>
+        </div>
+      </div>
+      ${diagnosisBannerHtml}
       <div class="diagnosis-daily-summary">
         <div class="input-row" style="justify-content:space-between;">
           <strong class="small">🗓️ 일차별 하루 권장 지출 한도 (${summary.remainingDaysCount > 0 ? `남은 ${summary.remainingDaysCount}일 기준` : '모든 일정 완료'})</strong>
@@ -2914,6 +3763,9 @@ function renderBudgetTab(summary) {
       </div>
       <div id="taxfree-result" aria-live="polite">${renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate)}</div>
     </section>
+
+    ${renderShoppingSection(state.settings.exchangeRate)}
+    ${renderYenWalletSection()}
 
     <section class="card">
       <h2 class="section-title">${count}인 총액 & 1인당 정산 (100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원)</h2>
@@ -3199,9 +4051,42 @@ function renderOcrParsedPreviewHtml(slot, parsed) {
   }
   const rows = [];
   if (slot === 'flight') {
-    if (parsed.passengerName) rows.push({ label: '대표 탑승객 영문명', value: parsed.passengerName });
-    if (parsed.agencyRef) rows.push({ label: '마이리얼트립 예약번호', value: parsed.agencyRef });
-    if (parsed.ticketNo) rows.push({ label: '항공권 번호', value: parsed.ticketNo });
+    if (parsed.depAirport || parsed.arrAirport) {
+      rows.push({
+        label: '출도착 공항·목적지',
+        value: `${parsed.depAirport || '?'} → ${parsed.arrAirport || '?'}${parsed.arrCity ? ` (${parsed.arrCity})` : ''}`,
+      });
+    }
+    if (parsed.airline) rows.push({ label: '항공사', value: parsed.airline });
+    if (parsed.outboundFlightNo || parsed.inboundFlightNo) {
+      rows.push({
+        label: '편명',
+        value: [parsed.outboundFlightNo, parsed.inboundFlightNo].filter(Boolean).join(' / '),
+      });
+    }
+    if (parsed.outboundDepTime || parsed.outboundArrTime || parsed.inboundDepTime || parsed.inboundArrTime) {
+      rows.push({
+        label: '출도착 시각',
+        value: [
+          parsed.outboundDepTime || parsed.outboundArrTime ? `출국 ${parsed.outboundDepTime || '?'}→${parsed.outboundArrTime || '?'}` : '',
+          parsed.inboundDepTime || parsed.inboundArrTime ? `귀국 ${parsed.inboundDepTime || '?'}→${parsed.inboundArrTime || '?'}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      });
+    }
+    if (Array.isArray(parsed.passengers) && parsed.passengers.length > 1) {
+      rows.push({
+        label: `동행인 전원 (${parsed.passengers.length}명)`,
+        value: parsed.passengers
+          .map((p, idx) => `${idx + 1}. ${p.passengerName || '탑승객'}${p.ticketNo ? ` (${p.ticketNo})` : ''}`)
+          .join(', '),
+      });
+    } else {
+      if (parsed.passengerName) rows.push({ label: '대표 탑승객 영문명', value: parsed.passengerName });
+      if (parsed.ticketNo) rows.push({ label: '항공권 번호', value: parsed.ticketNo });
+    }
+    if (parsed.agencyRef) rows.push({ label: '대행사 예약번호', value: parsed.agencyRef });
     if (parsed.airlineRef) rows.push({ label: '항공사 예약번호', value: parsed.airlineRef });
     if (Number(parsed.flightCostKrw) > 0) rows.push({ label: '항공권 결제 금액', value: formatKrw(parsed.flightCostKrw) });
     if (parsed.startDate) rows.push({ label: '출국일(자동 기간 연동)', value: parsed.startDate });
@@ -3244,59 +4129,172 @@ function renderOcrParsedPreviewHtml(slot, parsed) {
 function renderBookingAttachmentPanel(slot) {
   const isFlight = slot === 'flight';
   const isAccommodation = slot === 'accommodation';
-  const meta = state?.bookingAttachments?.[slot] || null;
-  const previewUrl = attachmentPreviewUrls[slot] || meta?.dataUrl || '';
   const ocr = ocrUiState[slot] || { status: 'idle', progress: 0, message: '', parsed: null };
   const inputId = `attachment-input-${slot}`;
   const titleText = isFlight
-    ? '📷 항공 예약 확인서 이미지'
+    ? '📷 항공권 · e-티켓 이미지'
     : isAccommodation
       ? '📷 숙소 예약 확인서 이미지'
       : '📷 병원 예약 확인서 이미지';
   const pastePlaceholder = isFlight
-    ? '예: 출국 2026-12-08, 귀국 2026-12-10, 탑승객 HONG/GILDONG, 예약번호 MRT20261208, 항공권 번호 999-1234567890, 진에어 K9X4M2, 결제금액 920,000원'
+    ? '예: ICN → KIX, 진에어 LJ0367/LJ0330, 출국 2026-12-08 14:50→16:35, 귀국 2026-12-10 14:50→16:50, 탑승객 HONG/GILDONG, KIM/MINSU, 예약번호 MRT20261208'
     : isAccommodation
       ? '예: 숙소명 미마루 오사카 난바, 주소 3-6-15 Nambanaka Naniwa-ku Osaka, 체크인 2026-12-08 16:00, 체크아웃 2026-12-10 10:00'
       : '예: 신사이바시 슬림클리닉, 예약일시 2026-12-09 13:00, 예상비용 ¥45,000, 준비물 여권·보냉백';
 
-  const metaDetails = meta
-    ? [
-        meta.width && meta.height ? `${meta.width}×${meta.height}` : '',
-        formatAttachmentByteSize(meta.sizeBytes),
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : '';
+  let thumbHtml = '';
+  let headerActionHtml = '';
+  let countBadgeHtml = '';
 
-  const thumbHtml = meta
-    ? `
-      <div class="attachment-thumb-row">
-        <button type="button" class="attachment-thumb-btn" data-action="open-image-viewer" data-slot="${escapeHtml(slot)}" aria-label="${escapeHtml(titleText)} 크게 보기">
-          ${
-            previewUrl
-              ? `<img class="attachment-thumb-img" src="${escapeHtml(previewUrl)}" alt="${escapeHtml(meta.fileName || '예약 확인서')}" />`
-              : '<span class="badge">🖼️ 저장됨</span>'
-          }
-        </button>
-        <div class="attachment-thumb-meta">
-          <strong class="small" style="word-break:break-all;">${escapeHtml(meta.fileName || '예약 확인서.jpg')}</strong>
-          <span class="small muted">${escapeHtml(metaDetails || '이 기기 브라우저 보관')}</span>
-          <div class="attachment-actions-row">
-            <button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="${escapeHtml(slot)}">🔍 확대 보기</button>
-            <button type="button" class="btn btn-sm btn-primary" data-action="run-booking-ocr" data-slot="${escapeHtml(slot)}" ${ocr.status === 'running' ? 'disabled' : ''}>
-              ${ocr.status === 'running' ? '⏳ 인식 중...' : '✨ 이미지 자동 인식'}
-            </button>
-            <button type="button" class="btn btn-sm btn-ghost" data-action="remove-booking-attachment" data-slot="${escapeHtml(slot)}">🗑️ 삭제</button>
+  if (isFlight) {
+    const flightList = getFlightAttachments(state);
+    countBadgeHtml = `<span class="badge ${flightList.length > 0 ? 'badge-accent' : ''}" style="margin-left:4px;">${flightList.length}/${MAX_FLIGHT_ATTACHMENTS}장</span>`;
+    headerActionHtml = `
+      <div class="input-row" style="gap:6px;flex-wrap:wrap;">
+        <input type="file" id="${escapeHtml(inputId)}" class="sr-only-file" multiple accept="image/*" data-attachment-input="flight" data-attachment-mode="add" />
+        <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-primary" style="cursor:pointer;">➕ 이미지 추가</label>
+        ${
+          flightList.length >= 2
+            ? `<button type="button" class="btn btn-sm btn-soft" data-action="run-all-flight-ocr" ${ocr.status === 'running' ? 'disabled' : ''}>${ocr.status === 'running' ? '⏳ 인식 중...' : `✨ 전체 일괄 인식 (${flightList.length}장)`}</button>`
+            : ''
+        }
+      </div>
+    `;
+    thumbHtml =
+      flightList.length > 0
+        ? `
+          <div class="flight-attachment-grid">
+            ${flightList
+              .map((item, idx) => {
+                const itemPreviewUrl =
+                  flightAttachmentPreviewUrls.get(item.id) ||
+                  (idx === 0 ? attachmentPreviewUrls.flight : '') ||
+                  item.dataUrl ||
+                  '';
+                const itemMetaDetails = [
+                  item.width && item.height ? `${item.width}×${item.height}` : '',
+                  formatAttachmentByteSize(item.sizeBytes),
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                const replaceInputId = `attachment-replace-flight-${escapeHtml(item.id)}`;
+                return `
+                  <div class="flight-attachment-card" data-flight-attachment-id="${escapeHtml(item.id)}">
+                    <div class="attachment-thumb-row">
+                      <button type="button" class="attachment-thumb-btn" data-action="open-image-viewer" data-slot="flight" data-attachment-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.fileName || '항공권')} 크게 보기">
+                        ${
+                          itemPreviewUrl
+                            ? `<img class="attachment-thumb-img" src="${escapeHtml(itemPreviewUrl)}" alt="${escapeHtml(item.fileName || `항공권 ${idx + 1}`)}" />`
+                            : '<span class="badge">🖼️ 저장됨</span>'
+                        }
+                      </button>
+                      <div class="attachment-thumb-meta">
+                        <div class="input-row" style="gap:6px;align-items:center;">
+                          <span class="badge badge-accent">#${idx + 1}</span>
+                          <strong class="small" style="word-break:break-all;">${escapeHtml(item.fileName || `항공권-${idx + 1}.jpg`)}</strong>
+                        </div>
+                        <span class="small muted">${escapeHtml(itemMetaDetails || '이 기기 브라우저 보관')}</span>
+                        <div class="attachment-actions-row">
+                          <button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="flight" data-attachment-id="${escapeHtml(item.id)}">🔍 확대 보기</button>
+                          <label for="${replaceInputId}" class="btn btn-sm btn-ghost" style="cursor:pointer;">📷 변경</label>
+                          <input type="file" id="${replaceInputId}" class="sr-only-file" accept="image/*" data-attachment-input="flight" data-attachment-mode="replace" data-attachment-id="${escapeHtml(item.id)}" />
+                          <button type="button" class="btn btn-sm btn-primary" data-action="run-booking-ocr" data-slot="flight" data-attachment-id="${escapeHtml(item.id)}" ${ocr.status === 'running' ? 'disabled' : ''}>✨ 자동 인식</button>
+                          <button type="button" class="btn btn-sm btn-ghost" data-action="remove-booking-attachment" data-slot="flight" data-attachment-id="${escapeHtml(item.id)}">🗑️ 삭제</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+        : `
+          <div class="empty-state-box is-compact">
+            <div class="small muted">아직 첨부된 항공권이 없습니다. 여러 장을 한 번에 추가하면 장별로 확대·변경·삭제하거나 일괄 자동 인식할 수 있습니다.</div>
+            <div class="empty-state-actions">
+              <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-primary" style="cursor:pointer;">➕ 항공권 이미지 추가</label>
+              <button type="button" class="btn btn-sm btn-soft" data-action="open-paste-parse" data-slot="flight">📋 문자·메일 붙여넣기</button>
+            </div>
+          </div>
+        `;
+  } else {
+    const meta = state?.bookingAttachments?.[slot] || null;
+    const previewUrl = attachmentPreviewUrls[slot] || meta?.dataUrl || '';
+    const metaDetails = meta
+      ? [
+          meta.width && meta.height ? `${meta.width}×${meta.height}` : '',
+          formatAttachmentByteSize(meta.sizeBytes),
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : '';
+    headerActionHtml = `
+      <div>
+        <input type="file" id="${escapeHtml(inputId)}" class="sr-only-file" accept="image/*" data-attachment-input="${escapeHtml(slot)}" />
+        <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-soft">${meta ? '📷 이미지 변경' : '📷 이미지 첨부'}</label>
+      </div>
+    `;
+    thumbHtml = meta
+      ? `
+        <div class="attachment-thumb-row">
+          <button type="button" class="attachment-thumb-btn" data-action="open-image-viewer" data-slot="${escapeHtml(slot)}" aria-label="${escapeHtml(titleText)} 크게 보기">
+            ${
+              previewUrl
+                ? `<img class="attachment-thumb-img" src="${escapeHtml(previewUrl)}" alt="${escapeHtml(meta.fileName || '예약 확인서')}" />`
+                : '<span class="badge">🖼️ 저장됨</span>'
+            }
+          </button>
+          <div class="attachment-thumb-meta">
+            <strong class="small" style="word-break:break-all;">${escapeHtml(meta.fileName || '예약 확인서.jpg')}</strong>
+            <span class="small muted">${escapeHtml(metaDetails || '이 기기 브라우저 보관')}</span>
+            <div class="attachment-actions-row">
+              <button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="${escapeHtml(slot)}">🔍 확대 보기</button>
+              <button type="button" class="btn btn-sm btn-primary" data-action="run-booking-ocr" data-slot="${escapeHtml(slot)}" ${ocr.status === 'running' ? 'disabled' : ''}>
+                ${ocr.status === 'running' ? '⏳ 인식 중...' : '✨ 이미지 자동 인식'}
+              </button>
+              <button type="button" class="btn btn-sm btn-ghost" data-action="remove-booking-attachment" data-slot="${escapeHtml(slot)}">🗑️ 삭제</button>
+            </div>
           </div>
         </div>
-      </div>
-    `
-    : '<p class="small muted" style="margin:0;">e-티켓·예약 확인서 스크린샷을 첨부하면 크게 보거나 예약 항목을 자동 추출할 수 있습니다.</p>';
+      `
+      : `
+        <div class="empty-state-box is-compact">
+          <div class="small muted">아직 첨부된 예약 확인서가 없습니다. 이미지를 올리거나 예약 문자·메일을 붙여넣으면 항목을 자동으로 채워 줍니다.</div>
+          <div class="empty-state-actions">
+            <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-primary" style="cursor:pointer;">📷 확인서 이미지 첨부</label>
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-paste-parse" data-slot="${escapeHtml(slot)}">📋 문자·메일 붙여넣기</button>
+          </div>
+        </div>
+      `;
+  }
 
+  const ocrStatusClass =
+    ocr.status === 'running'
+      ? 'is-loading'
+      : ocr.status === 'error'
+        ? 'is-error'
+        : ocr.status === 'done'
+          ? 'is-ready'
+          : '';
   const statusHtml =
     ocr.status !== 'idle' && ocr.message
-      ? `<div class="attachment-ocr-status ${ocr.status === 'error' ? 'is-error' : ''}" data-ocr-status="${escapeHtml(slot)}" aria-live="polite">${escapeHtml(ocr.message)}</div>`
-      : `<div class="attachment-ocr-status hidden" data-ocr-status="${escapeHtml(slot)}" aria-live="polite"></div>`;
+      ? `
+        <div class="async-status-bar ${ocrStatusClass}" data-ocr-status="${escapeHtml(slot)}" role="status" aria-live="polite">
+          <span>${escapeHtml(ocr.message)}</span>
+          ${
+            ocr.status === 'error'
+              ? `
+                <div class="input-row">
+                  <button type="button" class="btn btn-sm btn-soft" data-action="${isFlight ? 'run-all-flight-ocr' : 'run-booking-ocr'}" data-slot="${escapeHtml(slot)}">↻ 다시 인식</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="open-paste-parse" data-slot="${escapeHtml(slot)}">📋 텍스트로 대신 추출</button>
+                </div>
+              `
+              : ''
+          }
+        </div>
+      `
+      : `<div class="async-status-bar hidden" data-ocr-status="${escapeHtml(slot)}" aria-live="polite"></div>`;
 
   return `
     <div class="booking-attachment-panel" data-attachment-slot="${escapeHtml(slot)}">
@@ -3304,11 +4302,9 @@ function renderBookingAttachmentPanel(slot) {
         <div>
           <strong class="small">${escapeHtml(titleText)}</strong>
           <span class="badge badge-matcha" style="margin-left:4px;">동행자 공유 보관</span>
+          ${countBadgeHtml}
         </div>
-        <div>
-          <input type="file" id="${escapeHtml(inputId)}" class="sr-only-file" accept="image/*" data-attachment-input="${escapeHtml(slot)}" />
-          <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-soft">${meta ? '📷 이미지 변경' : '📷 이미지 첨부'}</label>
-        </div>
+        ${headerActionHtml}
       </div>
       ${thumbHtml}
       ${statusHtml}
@@ -3329,10 +4325,25 @@ function renderBookingAttachmentPanel(slot) {
 }
 
 function renderFlightTab() {
-  const { flights } = TRIP_DATA;
+  const activeData = getActiveTripData();
+  const flights = activeData?.flights || TRIP_DATA.flights;
+  const dest = activeData?.destination || resolveTripDestination(state);
+  const fb = state?.flightBooking || {};
+  const tickets = Array.isArray(state?.flightTickets) ? state.flightTickets : [];
   const secrets = state.bookingSecrets;
   const hints = flights.sensitiveHints;
   const displaySecret = (raw, hint) => (state.showSensitive ? raw || `${hint} (미입력)` : maskSensitiveValue(raw, hint));
+  const displayTicketVal = (raw, fallback = '미입력') =>
+    state.showSensitive ? raw || fallback : raw ? maskSensitiveValue(raw, fallback) : fallback;
+
+  const renderAirportSelectOptions = (countryFilter, selectedCode) =>
+    Object.values(AIRPORT_CITY_MAP)
+      .filter((a) => a.country === countryFilter)
+      .map(
+        (a) =>
+          `<option value="${escapeHtml(a.code)}" ${selectedCode === a.code ? 'selected' : ''}>${escapeHtml(a.cityLabel)} (${escapeHtml(a.code)} · ${escapeHtml(a.name)})</option>`,
+      )
+      .join('');
 
   const acc = state.accommodation || {};
   const accConfigured = hasConfiguredAccommodation(state);
@@ -3568,7 +4579,102 @@ function renderTransitPassComparisonCard(tripData, currentState) {
   `;
 }
 
+  const destSourceLabel =
+    dest.source === 'flight'
+      ? '항공 도착 공항 기준 자동 인식'
+      : dest.source === 'accommodation'
+        ? '숙소 주소 기준 자동 인식'
+        : '기본 오사카 코스';
+  const flightTicketsHtml =
+    tickets.length > 0
+      ? `
+        <div class="flight-ticket-list" data-section-key="flight-tickets">
+          ${tickets
+            .map(
+              (t, idx) => `
+                <div class="flight-ticket-card" data-ticket-id="${escapeHtml(t.id)}">
+                  <div class="input-row" style="justify-content:space-between;align-items:center;">
+                    <div class="input-row" style="gap:6px;align-items:center;">
+                      <span class="badge ${idx === 0 ? 'badge-accent' : 'badge-matcha'}">${idx + 1}번 탑승객</span>
+                      <strong>${escapeHtml(displayTicketVal(t.passengerName, '영문명 미입력'))}</strong>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-ghost" data-action="remove-flight-ticket" data-ticket-id="${escapeHtml(t.id)}" aria-label="${escapeHtml(t.passengerName || `탑승객 ${idx + 1}`)} 삭제">🗑️</button>
+                  </div>
+                  <div class="flight-ticket-meta small muted">
+                    <span>대행사 예약: <strong>${escapeHtml(displayTicketVal(t.agencyRef))}</strong></span>
+                    <span>항공권 번호: <strong>${escapeHtml(displayTicketVal(t.ticketNo))}</strong></span>
+                    <span>항공사 PNR: <strong>${escapeHtml(displayTicketVal(t.airlineRef))}</strong></span>
+                    ${t.seatNo ? `<span>좌석: <strong>${escapeHtml(t.seatNo)}</strong></span>` : ''}
+                  </div>
+                </div>
+              `,
+            )
+            .join('')}
+        </div>
+      `
+      : '<p class="small muted" style="margin:6px 0;">동행인 전원의 영문명·예약번호·항공권 번호를 아래 폼이나 항공권 이미지 OCR로 한꺼번에 추가할 수 있습니다.</p>';
+
   return `
+    <section class="card destination-banner" aria-label="인식된 목적지 및 일정 연동 상태">
+      <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+        <div>
+          <strong class="small">🧭 자동 인식된 여행지: ${escapeHtml(dest.cityLabel)} (${escapeHtml(dest.airportCode)} · ${escapeHtml(dest.zoneLabel)})</strong>
+          <div class="small muted">${escapeHtml(destSourceLabel)} · 항공 출도착 시각과 숙소 위치에 맞춰 3일 동선이 자동 구성됩니다.</div>
+        </div>
+        <span class="badge ${dest.isOsaka ? 'badge-matcha' : 'badge-accent'}">${escapeHtml(dest.cityLabel)} 코스 적용 중</span>
+      </div>
+      <details class="inline-details" data-details-key="flight-booking-edit" style="margin-top:8px;">
+        <summary class="inline-details-summary">✈️ 항공기 편명 · 출도착 공항 · 시각 직접 수정</summary>
+        <div class="inline-details-body">
+          <form class="form-grid" data-form="flight-booking-edit" style="margin-top:8px;">
+            <label class="field-label">
+              출발 공항 (한국)
+              <select name="depAirport" class="select">
+                <option value="">선택</option>
+                ${renderAirportSelectOptions('KR', fb.depAirport || flights.outbound.depCode || 'ICN')}
+              </select>
+            </label>
+            <label class="field-label">
+              도착 공항 (목적지 연동)
+              <select name="arrAirport" class="select">
+                <option value="">선택</option>
+                ${renderAirportSelectOptions('JP', fb.arrAirport || flights.outbound.arrCode || 'KIX')}
+              </select>
+            </label>
+            <label class="field-label">
+              항공사
+              <input type="text" name="airline" class="input" placeholder="예: 진에어, 대한항공" value="${escapeHtml(fb.airline || flights.outbound.airline || '')}" />
+            </label>
+            <label class="field-label">
+              가는 편명
+              <input type="text" name="outboundFlightNo" class="input" placeholder="예: LJ 0367" value="${escapeHtml(fb.outboundFlightNo || flights.outbound.flightNo || '')}" />
+            </label>
+            <label class="field-label">
+              오는 편명
+              <input type="text" name="inboundFlightNo" class="input" placeholder="예: LJ 0330" value="${escapeHtml(fb.inboundFlightNo || flights.inbound.flightNo || '')}" />
+            </label>
+            <label class="field-label">
+              출국일 · 도착 시각
+              <div class="input-row">
+                <input type="date" name="outboundDate" class="input" value="${escapeHtml(fb.outboundDate || state.tripPeriod?.startDate || '')}" />
+                <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || flights.outbound.arrTime || '16:35')}" />
+              </div>
+            </label>
+            <label class="field-label">
+              귀국일 · 출발 시각
+              <div class="input-row">
+                <input type="date" name="inboundDate" class="input" value="${escapeHtml(fb.inboundDate || state.tripPeriod?.endDate || '')}" />
+                <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || flights.inbound.depTime || '14:50')}" />
+              </div>
+            </label>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="submit" class="btn btn-primary" style="width:100%;">항공편 저장 · 일정 연동</button>
+            </div>
+          </form>
+        </div>
+      </details>
+    </section>
+
     <section class="list-stack">
       ${renderFlightCard(flights.outbound)}
       ${renderFlightCard(flights.inbound)}
@@ -3631,9 +4737,47 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           <div class="secret-value">${escapeHtml(displaySecret(secrets.ticketNo, hints.ticketNo))}</div>
         </div>
         <div class="secret-box">
-          <div class="small muted">항공사(진에어) 예약번호</div>
+          <div class="small muted">항공사(${escapeHtml(flights.outbound?.airline || '진에어')}) 예약번호</div>
           <div class="secret-value">${escapeHtml(displaySecret(secrets.airlineRef, hints.airlineRef))}</div>
         </div>
+      </div>
+
+      <div style="margin-top:12px;">
+        <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong class="small">👥 동행인 전원 항공권 (${tickets.length}명)</strong>
+          <span class="small muted">모두에게 함께 공유 표시</span>
+        </div>
+        ${flightTicketsHtml}
+        <details class="inline-details" data-details-key="flight-ticket-add" style="margin-top:8px;">
+          <summary class="inline-details-summary">➕ 동행인 항공권 개별 추가</summary>
+          <div class="inline-details-body">
+            <form class="form-grid" data-form="add-flight-ticket" style="margin-top:8px;">
+              <label class="field-label">
+                탑승객 영문명 (필수)
+                <input type="text" name="passengerName" class="input" placeholder="예: KIM/MINSU" required />
+              </label>
+              <label class="field-label">
+                대행사 예약번호
+                <input type="text" name="agencyRef" class="input" placeholder="예: MRT20261208" />
+              </label>
+              <label class="field-label">
+                항공권 번호 (13자리)
+                <input type="text" name="ticketNo" class="input" placeholder="예: 7183000000381" />
+              </label>
+              <label class="field-label">
+                항공사 예약번호 (PNR)
+                <input type="text" name="airlineRef" class="input" placeholder="예: Q2X9VF" />
+              </label>
+              <label class="field-label">
+                좌석 / 메모 (선택)
+                <input type="text" name="seatNo" class="input" placeholder="예: 18A" />
+              </label>
+              <div style="display:flex;align-items:flex-end;">
+                <button type="submit" class="btn btn-matcha" style="width:100%;">+ 동행인 항공권 추가</button>
+              </div>
+            </form>
+          </div>
+        </details>
       </div>
 
       ${
@@ -3666,7 +4810,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       ${renderBookingAttachmentPanel('flight')}
     </section>
 
-    ${renderTransitPassComparisonCard(getActiveTripData(), state)}
+    ${dest.isOsaka ? renderTransitPassComparisonCard(activeData, state) : ''}
 
     <section class="card" data-section-key="accommodation-booking">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
@@ -3678,11 +4822,14 @@ function renderTransitPassComparisonCard(tripData, currentState) {
               : '아직 등록된 숙소가 없습니다. 숙소 정보를 입력하거나 예약 이미지를 첨부하면 Day 1 체크인·Day 3 체크아웃과 이동 동선이 자동으로 잡힙니다.'
           }</p>
         </div>
-        ${
-          accMapUrl
-            ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" ${renderMapLinkAttributes({ name: acc.name || '숙소', address: acc.address || '', mapQuery: accMapQuery, area: acc.area || '' })} target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
-            : '<span class="badge badge-amber">숙소 입력 시 일정 연동</span>'
-        }
+        <div class="input-row">
+          <button type="button" class="btn btn-sm btn-soft" data-action="open-locker-memos">🔐 코인라커 메모</button>
+          ${
+            accMapUrl
+              ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" ${renderMapLinkAttributes({ name: acc.name || '숙소', address: acc.address || '', mapQuery: accMapQuery, area: acc.area || '' })} target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
+              : '<span class="badge badge-amber">숙소 입력 시 일정 연동</span>'
+          }
+        </div>
       </div>
       ${acc.memo ? `<p class="small muted memo-multiline" style="margin:4px 0 8px;">💡 ${escapeHtml(acc.memo)}</p>` : ''}
       ${renderBookingAttachmentPanel('accommodation')}
@@ -3910,6 +5057,92 @@ async function runInAppTranslate() {
   render();
 }
 
+function renderLockerMemosSection() {
+  const memos = Array.isArray(state?.lockerMemos) ? state.lockerMemos : [];
+  const itemsHtml =
+    memos.length > 0
+      ? memos
+          .map((item) => {
+            const isRevealed = revealedLockerPins.has(item.id);
+            const pinDisplay = item.pin ? (isRevealed ? item.pin : '••••') : '비밀번호 없음';
+            return `
+              <div class="locker-item" data-locker-id="${escapeHtml(item.id)}">
+                <div class="input-row" style="justify-content:space-between;align-items:center;">
+                  <strong>🔐 ${escapeHtml(item.location || '코인라커')} ${item.number ? `· #${escapeHtml(item.number)}` : ''}</strong>
+                  <div class="input-row">
+                    ${item.sizeLabel ? `<span class="badge">${escapeHtml(item.sizeLabel)}</span>` : ''}
+                    ${item.feeJpy > 0 ? `<span class="badge badge-accent">${formatJpy(item.feeJpy)}</span>` : ''}
+                  </div>
+                </div>
+                <div class="input-row" style="justify-content:space-between;align-items:center;">
+                  <span class="small">PIN/비밀번호: <strong data-locker-pin>${escapeHtml(pinDisplay)}</strong></span>
+                  <div class="input-row">
+                    ${
+                      item.pin
+                        ? `<button type="button" class="btn btn-sm btn-soft" data-action="toggle-locker-pin" data-locker-id="${escapeHtml(item.id)}">${isRevealed ? '🙈 PIN 숨김' : '👁️ PIN 보기'}</button>`
+                        : ''
+                    }
+                    <button type="button" class="btn btn-sm btn-ghost" data-action="copy-locker-memo" data-locker-id="${escapeHtml(item.id)}">📋 복사</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-action="remove-locker-memo" data-locker-id="${escapeHtml(item.id)}">🗑️</button>
+                  </div>
+                </div>
+                ${item.memo ? `<div class="small muted memo-multiline">📝 ${escapeHtml(item.memo)}</div>` : ''}
+              </div>
+            `;
+          })
+          .join('')
+      : `
+        <div class="empty-state-box is-compact">
+          <div class="small muted">아직 등록된 코인라커 메모가 없습니다. 캐리어·쇼핑백을 맡긴 위치와 비밀번호를 기록하면 동행자 모두 바로 확인할 수 있습니다.</div>
+          <div class="empty-state-actions">
+            <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="form[data-form='locker-memo'] input[name='location']">🔐 첫 코인라커 바로 기록</button>
+          </div>
+        </div>
+      `;
+
+  return `
+    <section class="card locker-card" id="locker-memos-section" data-section-key="locker-memos" aria-label="동행자 공유 코인라커 메모">
+      <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div>
+          <h2 class="section-title" style="margin:0;">🔐 코인라커 위치 · 번호 · 비밀번호 (동행 공유)</h2>
+          <p class="small muted" style="margin:2px 0 0;">저장 시 동행자 방에 실시간 공유 · 화면에서는 PIN 기본 가림</p>
+        </div>
+        <span class="badge badge-accent">${memos.length}건</span>
+      </div>
+      <form class="form-grid" data-form="locker-memo" style="margin-bottom:12px;">
+        <label class="field-label">
+          라커 위치 (역·출구·층)
+          <input type="text" name="location" class="input" placeholder="예: 난바역 중앙출구 B1 개찰구 앞" required />
+        </label>
+        <label class="field-label">
+          라커 번호
+          <input type="text" name="number" class="input" placeholder="예: A-14" />
+        </label>
+        <label class="field-label">
+          비밀번호 / PIN (선택)
+          <input type="text" name="pin" class="input" placeholder="예: 4829" />
+        </label>
+        <label class="field-label">
+          크기 · 요금 (선택)
+          <input type="text" name="sizeLabel" class="input" placeholder="예: 특대" />
+        </label>
+        <label class="field-label">
+          이용 요금 (JPY)
+          <input type="number" name="feeJpy" class="input" min="0" step="100" placeholder="예: 700" />
+        </label>
+        <label class="field-label" style="grid-column:1 / -1;">
+          추가 메모 (Enter 줄넘김 · Ctrl+Enter 저장)
+          <textarea name="memo" class="input note-textarea" rows="2" placeholder="예: 22시 이후 개찰구 닫힘 주의"></textarea>
+        </label>
+        <div style="display:flex;align-items:flex-end;grid-column:1 / -1;">
+          <button type="submit" class="btn btn-primary" style="width:100%;">+ 코인라커 메모 저장·공유</button>
+        </div>
+      </form>
+      <div class="list-stack">${itemsHtml}</div>
+    </section>
+  `;
+}
+
 function renderChecklistTab() {
   const qg = TRIP_DATA.quickGuide || { transit: [], emergency: [], essentials: [] };
   const transitHtml = (qg.transit || []).map((t) => `<div class="list-item"><span class="small">🚇 ${escapeHtml(t)}</span></div>`).join('');
@@ -3971,13 +5204,20 @@ function renderChecklistTab() {
         : '실시간 번역';
 
   const translateResultHtml =
-    translatorUiState.status === 'error'
+    translatorUiState.status === 'loading'
       ? `
-        <div class="translate-result-box is-error" role="status" aria-live="polite">
-          <strong class="small" style="color:var(--danger);">⚠️ ${escapeHtml(translatorUiState.errorMessage)}</strong>
+        <div class="async-status-bar is-loading" role="status" aria-live="polite">
+          <span>⏳ 번역 결과를 불러오는 중입니다...</span>
         </div>
       `
-      : translatorUiState.translatedText
+      : translatorUiState.status === 'error'
+        ? `
+          <div class="async-status-bar is-error" role="status" aria-live="polite">
+            <span>⚠️ ${escapeHtml(translatorUiState.errorMessage)}</span>
+            <button type="button" class="btn btn-sm btn-soft" data-action="run-translate">↻ 다시 번역</button>
+          </div>
+        `
+        : translatorUiState.translatedText
         ? `
           <div class="translate-result-box" aria-live="polite">
             <div class="input-row" style="justify-content:space-between;align-items:center;">
@@ -4107,6 +5347,8 @@ function renderChecklistTab() {
       </div>
     </section>
 
+    ${renderLockerMemosSection()}
+
     ${renderChecklistGroup('preTrip', '출발 전 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
     ${renderChecklistGroup('inTrip', '현지 · 냉장 · 귀국 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
 
@@ -4231,7 +5473,7 @@ function renderChecklistTab() {
             <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
           </label>
           <div class="input-row" style="grid-column:1 / -1;justify-content:space-between;">
-            <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 온보딩 다시 보기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 시작 설정 다시 보기</button>
             <button type="submit" class="btn btn-primary">설정 저장</button>
           </div>
         </form>
@@ -4244,7 +5486,7 @@ function renderChecklistTab() {
         <span class="small muted">JSON 내보내기 / 초기화 ▼</span>
       </summary>
       <div class="card-accordion-body">
-        <p class="small muted" style="margin:0 0 10px;">모든 체크·지출·Plan B·숙소·병원 기록은 이 브라우저에 자동 저장됩니다. 일행 3명이 같은 일정/정산을 나눌 때 JSON으로 내보낼 수 있습니다.</p>
+        <p class="small muted" style="margin:0 0 10px;">모든 체크·지출·Plan B·숙소·병원 기록은 이 브라우저에 자동 저장됩니다. 동행자와 일정·정산을 나눌 때 JSON으로 내보낼 수 있습니다.</p>
         <div class="input-row" style="margin-bottom:12px;">
           <button type="button" class="btn btn-primary" data-action="export-download">⬇️ JSON 백업 파일 저장</button>
           <button type="button" class="btn btn-soft" data-action="export-copy">📋 JSON 복사</button>
@@ -4270,16 +5512,114 @@ function renderChecklistTab() {
   `;
 }
 
+function buildOverlayOpenerSelector(el) {
+  if (!el || el.nodeType !== 1) return '';
+  if (el.id) return `#${escapeSelectorValue(el.id)}`;
+  if (!el.dataset?.action) return '';
+
+  const tagPrefix = el.tagName === 'BUTTON' ? 'button' : '';
+  let selector = `${tagPrefix}[data-action="${escapeSelectorValue(el.dataset.action)}"]`;
+  if (el.dataset.spotId) selector += `[data-spot-id="${escapeSelectorValue(el.dataset.spotId)}"]`;
+  if (el.dataset.phraseId) selector += `[data-phrase-id="${escapeSelectorValue(el.dataset.phraseId)}"]`;
+  if (el.dataset.slot) selector += `[data-slot="${escapeSelectorValue(el.dataset.slot)}"]`;
+  if (el.dataset.attachmentId) selector += `[data-attachment-id="${escapeSelectorValue(el.dataset.attachmentId)}"]`;
+  if (el.dataset.resetScope) selector += `[data-reset-scope="${escapeSelectorValue(el.dataset.resetScope)}"]`;
+  if (el.dataset.vjwSlot) selector += `[data-vjw-slot="${escapeSelectorValue(el.dataset.vjwSlot)}"]`;
+
+  if (el.closest?.('.header-actions')) {
+    selector = `.header-actions ${selector}`;
+  } else if (el.closest?.('#vjw-qr-modal')) {
+    selector = `#vjw-qr-modal ${selector}`;
+  } else {
+    const sec = el.closest?.('[data-section-key]');
+    if (sec?.dataset?.sectionKey) {
+      selector = `[data-section-key="${escapeSelectorValue(sec.dataset.sectionKey)}"] ${selector}`;
+    }
+  }
+  return selector;
+}
+
+function captureOverlayOpener(overlayKey, triggerEl = null) {
+  if (!overlayKey || typeof document === 'undefined') return;
+  let target = null;
+  if (triggerEl && triggerEl.nodeType === 1) {
+    if (triggerEl.matches?.('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])')) {
+      target = triggerEl;
+    } else {
+      target = triggerEl.closest?.('button, a[href], [tabindex]:not([tabindex="-1"])') || null;
+    }
+  }
+  if (!target && document.activeElement && document.activeElement !== document.body) {
+    target = document.activeElement;
+  }
+  overlayOpenerMap.set(overlayKey, {
+    element: target,
+    selector: buildOverlayOpenerSelector(target),
+  });
+}
+
+function focusDialogPanel(overlayEl) {
+  if (!overlayEl || typeof overlayEl.querySelector !== 'function') return;
+  const panel =
+    overlayEl.querySelector('.sheet-panel, .modal-panel, .image-viewer-panel, .phrase-overlay-panel') || overlayEl;
+  const focusTarget =
+    panel.querySelector(
+      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href]',
+    ) || panel;
+  if (focusTarget && typeof focusTarget.focus === 'function') {
+    try {
+      focusTarget.focus({ preventScroll: true });
+    } catch {
+      try {
+        focusTarget.focus();
+      } catch {
+        // ignore focus errors
+      }
+    }
+  }
+}
+
+function restoreOverlayFocus(overlayKey) {
+  const entry = overlayOpenerMap.get(overlayKey);
+  overlayOpenerMap.delete(overlayKey);
+  if (!entry || pendingFocusSelector || typeof document === 'undefined') return;
+
+  let target = null;
+  if (entry.element?.isConnected && !entry.element.disabled && !entry.element.closest?.('.hidden')) {
+    target = entry.element;
+  } else if (entry.selector) {
+    const fallback = document.querySelector(entry.selector);
+    if (fallback && !fallback.disabled && !fallback.closest?.('.hidden')) {
+      target = fallback;
+    }
+  }
+
+  if (target && typeof target.focus === 'function') {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      try {
+        target.focus();
+      } catch {
+        // ignore focus errors
+      }
+    }
+  }
+}
+
 function renderPlanBSheet() {
   if (!planBSheetSpotId) {
     planBSheetEl.classList.add('hidden');
+    planBSheetEl.setAttribute('aria-hidden', 'true');
     return;
   }
   const found = findSpotById(planBSheetSpotId);
   if (!found) {
     planBSheetEl.classList.add('hidden');
+    planBSheetEl.setAttribute('aria-hidden', 'true');
     return;
   }
+  const wasHidden = planBSheetEl.classList.contains('hidden');
 
   const activeData = getActiveTripData();
   const { day, spot } = found;
@@ -4425,14 +5765,20 @@ function renderPlanBSheet() {
 
   planBSheetBodyEl.innerHTML = categoryBarHtml + originalCard + optionCards + customEditSectionHtml + skipSectionHtml;
   planBSheetEl.classList.remove('hidden');
+  planBSheetEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(planBSheetEl);
+  }
 }
 
 function renderResetConfirmModal() {
   if (!resetModalEl || !resetModalTitleEl || !resetModalBodyEl) return;
   if (!pendingResetScope) {
     resetModalEl.classList.add('hidden');
+    resetModalEl.setAttribute('aria-hidden', 'true');
     return;
   }
+  const wasHidden = resetModalEl.classList.contains('hidden');
   const summary = getResetImpactSummary(state, pendingResetScope);
   resetModalTitleEl.textContent = summary.title;
   resetModalBodyEl.innerHTML = `
@@ -4446,14 +5792,20 @@ function renderResetConfirmModal() {
     </div>
   `;
   resetModalEl.classList.remove('hidden');
+  resetModalEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(resetModalEl);
+  }
 }
 
 function renderBasicInfoSheet() {
   if (!basicInfoSheetEl || !basicInfoSheetBodyEl) return;
   if (!basicInfoSheetOpen) {
     basicInfoSheetEl.classList.add('hidden');
+    basicInfoSheetEl.setAttribute('aria-hidden', 'true');
     return;
   }
+  const wasHidden = basicInfoSheetEl.classList.contains('hidden');
 
   const count = Number(state.settings.travelerCount || 3);
   const ratePer100 = Math.round(Number(state.settings.exchangeRate || 9.2) * 100);
@@ -4509,6 +5861,10 @@ function renderBasicInfoSheet() {
     </form>
   `;
   basicInfoSheetEl.classList.remove('hidden');
+  basicInfoSheetEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(basicInfoSheetEl);
+  }
 }
 
 function ensurePhraseOverlayEl() {
@@ -4520,6 +5876,7 @@ function ensurePhraseOverlayEl() {
     overlayEl.className = 'phrase-overlay hidden';
     overlayEl.setAttribute('role', 'dialog');
     overlayEl.setAttribute('aria-modal', 'true');
+    overlayEl.setAttribute('aria-hidden', 'true');
     overlayEl.setAttribute('aria-label', '큰 글씨 일본어 회화 카드');
     document.body.appendChild(overlayEl);
   }
@@ -4531,6 +5888,7 @@ function renderPhraseOverlay() {
   if (!overlayEl) return;
   if (!activePhraseId && !activeCustomOverlay) {
     overlayEl.classList.add('hidden');
+    overlayEl.setAttribute('aria-hidden', 'true');
     return;
   }
 
@@ -4556,8 +5914,10 @@ function renderPhraseOverlay() {
 
   if (!active) {
     overlayEl.classList.add('hidden');
+    overlayEl.setAttribute('aria-hidden', 'true');
     return;
   }
+  const wasHidden = overlayEl.classList.contains('hidden');
 
   const chipsHtml = active.isCustom
     ? ''
@@ -4570,7 +5930,7 @@ function renderPhraseOverlay() {
 
   overlayEl.innerHTML = `
     <div class="phrase-overlay-backdrop" data-action="close-phrase-overlay"></div>
-    <div class="phrase-overlay-panel">
+    <div class="phrase-overlay-panel" tabindex="-1">
       <div class="input-row" style="justify-content:space-between;align-items:center;">
         <div class="input-row" style="gap:6px;">
           <span class="badge badge-accent">${escapeHtml(active.category)}</span>
@@ -4591,27 +5951,63 @@ function renderPhraseOverlay() {
     </div>
   `;
   overlayEl.classList.remove('hidden');
+  overlayEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(overlayEl);
+  }
 }
 
 function renderImageViewerModal() {
   if (!imageViewerModalEl || !imageViewerStageEl) return;
   if (!imageViewerSlot) {
     imageViewerModalEl.classList.add('hidden');
+    imageViewerModalEl.setAttribute('aria-hidden', 'true');
     return;
   }
+  const wasHidden = imageViewerModalEl.classList.contains('hidden');
 
   const slot = imageViewerSlot;
-  const meta = state?.bookingAttachments?.[slot] || null;
-  const previewUrl = attachmentPreviewUrls[slot] || meta?.dataUrl || '';
-  const title =
-    slot === 'flight'
-      ? '✈️ 항공권 예약 확인서'
-      : slot === 'accommodation'
-        ? '🏨 숙소 예약 확인서'
-        : '🏥 병원 예약 확인서';
+  const isVjw = slot === 'vjw-immigration' || slot === 'vjw-customs';
+  const vjwKey = slot === 'vjw-customs' ? 'customs' : 'immigration';
+  let meta = null;
+  let previewUrl = '';
+  let flightNavHtml = '';
+  let title = '';
+
+  if (isVjw) {
+    meta = state?.vjwQrMeta?.[vjwKey] || null;
+    previewUrl = vjwPreviewUrls[vjwKey] || '';
+    title = vjwKey === 'customs' ? '🪪 VJW 세관신고 QR' : '🪪 VJW 입국심사 QR';
+  } else if (slot === 'flight') {
+    const list = getFlightAttachments(state);
+    let idx = imageViewerAttachmentId ? list.findIndex((it) => it.id === imageViewerAttachmentId) : 0;
+    if (idx < 0) idx = 0;
+    meta = list[idx] || null;
+    if (meta && !imageViewerAttachmentId) {
+      imageViewerAttachmentId = meta.id;
+    }
+    previewUrl = meta
+      ? flightAttachmentPreviewUrls.get(meta.id) || (idx === 0 ? attachmentPreviewUrls.flight : '') || meta.dataUrl || ''
+      : '';
+    title = list.length > 1 ? `✈️ 항공권 예약 확인서 (${idx + 1}/${list.length})` : '✈️ 항공권 예약 확인서';
+    if (list.length > 1) {
+      flightNavHtml = `
+        <div class="image-viewer-nav" role="group" aria-label="항공권 이미지 전환">
+          <button type="button" class="btn btn-sm btn-soft" data-action="step-image-viewer" data-step="-1">◀ 이전</button>
+          <span class="badge badge-accent">${idx + 1} / ${list.length}</span>
+          <button type="button" class="btn btn-sm btn-soft" data-action="step-image-viewer" data-step="1">다음 ▶</button>
+        </div>
+      `;
+    }
+  } else {
+    meta = state?.bookingAttachments?.[slot] || null;
+    previewUrl = attachmentPreviewUrls[slot] || meta?.dataUrl || '';
+    title = slot === 'accommodation' ? '🏨 숙소 예약 확인서' : '🏥 병원 예약 확인서';
+  }
+
   const metaText = meta
     ? [
-        meta.fileName || '예약 확인서.jpg',
+        meta.fileName || (isVjw ? 'vjw-qr.jpg' : '예약 확인서.jpg'),
         meta.width && meta.height ? `${meta.width}×${meta.height}` : '',
         formatAttachmentByteSize(meta.sizeBytes),
       ]
@@ -4626,19 +6022,95 @@ function renderImageViewerModal() {
   }
 
   if (previewUrl) {
-    imageViewerStageEl.innerHTML = `<img class="image-viewer-img ${imageViewerZoomed ? 'is-zoomed' : ''}" src="${escapeHtml(previewUrl)}" alt="${escapeHtml(meta?.fileName || title)}" data-action="toggle-image-zoom" />`;
+    imageViewerStageEl.innerHTML = `${flightNavHtml}<img class="image-viewer-img ${imageViewerZoomed ? 'is-zoomed' : ''}" src="${escapeHtml(previewUrl)}" alt="${escapeHtml(meta?.fileName || title)}" data-action="toggle-image-zoom" />`;
   } else {
-    imageViewerStageEl.innerHTML = '<p class="small" style="color:#fff;padding:24px;text-align:center;">이 기기에 저장된 이미지 데이터를 찾지 못했습니다. 이미지를 다시 첨부해 주세요.</p>';
+    imageViewerStageEl.innerHTML = `${flightNavHtml}<p class="small" style="color:#fff;padding:24px;text-align:center;">이 기기에 저장된 이미지 데이터를 찾지 못했습니다. 이미지를 다시 첨부해 주세요.</p>`;
   }
   imageViewerModalEl.classList.remove('hidden');
+  imageViewerModalEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(imageViewerModalEl);
+  }
+}
+
+function renderVjwQrModal() {
+  if (!vjwModalEl || !vjwModalBodyEl) return;
+  if (!vjwModalOpen) {
+    vjwModalEl.classList.add('hidden');
+    vjwModalEl.setAttribute('aria-hidden', 'true');
+    return;
+  }
+  const wasHidden = vjwModalEl.classList.contains('hidden');
+
+  const slot = activeVjwSlot === 'customs' ? 'customs' : 'immigration';
+  const storageSlot = toVjwStorageSlot(slot);
+  const meta = state?.vjwQrMeta?.[slot] || null;
+  const previewUrl = vjwPreviewUrls[slot] || '';
+  const slotTitle = slot === 'customs' ? '세관신고 QR (노란/파란 QR)' : '입국심사 QR';
+  const metaDesc = meta
+    ? [meta.fileName, formatAttachmentByteSize(meta.sizeBytes)].filter(Boolean).join(' · ')
+    : '아직 등록된 QR 스크린샷이 없습니다.';
+
+  vjwModalBodyEl.innerHTML = `
+    <div class="vjw-slot-tabs" role="tablist" aria-label="VJW QR 구분">
+      <button type="button" class="btn btn-sm ${slot === 'immigration' ? 'btn-primary' : 'btn-soft'}" data-action="select-vjw-slot" data-vjw-slot="immigration" role="tab" aria-selected="${String(slot === 'immigration')}">🛂 입국심사 QR</button>
+      <button type="button" class="btn btn-sm ${slot === 'customs' ? 'btn-primary' : 'btn-soft'}" data-action="select-vjw-slot" data-vjw-slot="customs" role="tab" aria-selected="${String(slot === 'customs')}">🛃 세관신고 QR</button>
+    </div>
+    <div class="vjw-qr-stage ${previewUrl ? '' : 'is-empty'}">
+      ${
+        previewUrl
+          ? `<img class="vjw-qr-preview-img" src="${escapeHtml(previewUrl)}" alt="${escapeHtml(slotTitle)}" data-action="open-image-viewer" data-slot="${escapeHtml(storageSlot)}" />`
+          : `
+            <p class="small muted" style="margin:0;">Visit Japan Web에서 발급받은 <strong>${escapeHtml(slotTitle)}</strong> 캡처 이미지를 등록해 두면 공항에서 바로 열 수 있습니다.</p>
+            <label class="btn btn-sm btn-primary" style="cursor:pointer;">
+              📷 지금 QR 스크린샷 등록
+              <input type="file" accept="image/*" data-vjw-input="${escapeHtml(slot)}" style="display:none;" />
+            </label>
+          `
+      }
+      <div class="small muted">${escapeHtml(metaDesc)}</div>
+    </div>
+    <div class="input-row" style="justify-content:space-between;flex-wrap:wrap;">
+      <div class="input-row">
+        ${
+          meta || previewUrl
+            ? `
+              <label class="btn btn-sm btn-primary" style="cursor:pointer;">
+                📷 QR 이미지 교체
+                <input type="file" accept="image/*" data-vjw-input="${escapeHtml(slot)}" style="display:none;" />
+              </label>
+            `
+            : ''
+        }
+        ${
+          previewUrl
+            ? `<button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="${escapeHtml(storageSlot)}">🔍 크게 보기</button>`
+            : ''
+        }
+        ${
+          meta || previewUrl
+            ? `<button type="button" class="btn btn-sm btn-ghost" data-action="remove-vjw-qr" data-vjw-slot="${escapeHtml(slot)}">🗑️ 삭제</button>`
+            : ''
+        }
+      </div>
+      <a class="btn btn-sm btn-soft" href="https://www.vjw.digital.go.jp/" target="_blank" rel="noopener noreferrer">🌐 VJW 공식 사이트</a>
+    </div>
+  `;
+  vjwModalEl.classList.remove('hidden');
+  vjwModalEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(vjwModalEl);
+  }
 }
 
 function renderArrivalConfirmModal() {
   if (!arrivalModalEl || !arrivalModalBodyEl) return;
   if (!pendingArrivalSpot) {
     arrivalModalEl.classList.add('hidden');
+    arrivalModalEl.setAttribute('aria-hidden', 'true');
     return;
   }
+  const wasHidden = arrivalModalEl.classList.contains('hidden');
   const item = pendingArrivalSpot;
   const timeVal = formatMinutesForTimeInput(
     Number.isFinite(item.detectedAtMin) ? item.detectedAtMin : getCurrentLocalMinutes(),
@@ -4664,10 +6136,17 @@ function renderArrivalConfirmModal() {
     </form>
   `;
   arrivalModalEl.classList.remove('hidden');
+  arrivalModalEl.setAttribute('aria-hidden', 'false');
+  if (wasHidden) {
+    focusDialogPanel(arrivalModalEl);
+  }
 }
 
 function openArrivalConfirmModal(arrived) {
   if (!arrived || !arrived.spotId) return;
+  if (!pendingArrivalSpot) {
+    captureOverlayOpener('arrival', typeof document !== 'undefined' ? document.activeElement : null);
+  }
   pendingArrivalSpot = {
     ...arrived,
     detectedAtMin: getCurrentLocalMinutes(),
@@ -4686,6 +6165,7 @@ function snoozeArrivalModal(spotId = '') {
   renderArrivalConfirmModal();
   updateJumpNowFab();
   syncOverlayHistoryGuard();
+  restoreOverlayFocus('arrival');
 }
 
 function applySpotCompletionWithOptionalTime(spotId, completedAtMin = null, toastMessage = '') {
@@ -4921,7 +6401,7 @@ function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayI
 
 function updateJumpNowFab() {
   if (!jumpNowFabEl) return;
-  if (state.activeTab !== 'schedule' || imageViewerSlot || pendingArrivalSpot || basicInfoSheetOpen || planBSheetSpotId || pendingResetScope || activePhraseId || activeCustomOverlay) {
+  if (state.activeTab !== 'schedule' || imageViewerSlot || vjwModalOpen || pendingArrivalSpot || basicInfoSheetOpen || planBSheetSpotId || pendingResetScope || activePhraseId || activeCustomOverlay) {
     jumpNowFabEl.classList.add('hidden');
     return;
   }
@@ -4960,7 +6440,10 @@ function renderFatalErrorFallback(err) {
   try {
     stopArrivalWatch({ silent: true });
     imageViewerSlot = null;
+    imageViewerAttachmentId = null;
     imageViewerZoomed = false;
+    wizardPassengerExtraRows = 0;
+    vjwModalOpen = false;
     pendingArrivalSpot = null;
     basicInfoSheetOpen = false;
     planBSheetSpotId = null;
@@ -4969,7 +6452,7 @@ function renderFatalErrorFallback(err) {
     activeCustomOverlay = null;
     stopSpeech();
     if (typeof document !== 'undefined') {
-      for (const elId of ['image-viewer-modal', 'arrival-confirm-modal', 'basic-info-sheet', 'planb-sheet', 'reset-confirm-modal', 'phrase-overlay', 'jump-now-fab']) {
+      for (const elId of ['image-viewer-modal', 'vjw-qr-modal', 'arrival-confirm-modal', 'basic-info-sheet', 'planb-sheet', 'reset-confirm-modal', 'phrase-overlay', 'jump-now-fab']) {
         const el = document.getElementById(elId);
         if (el) el.classList.add('hidden');
       }
@@ -5132,6 +6615,9 @@ function captureInteractionAnchor(sourceEl) {
 function render() {
   if (hasFatalRenderError) return;
   try {
+    if (typeof window !== 'undefined') {
+      window.__OSAKA_APP_BOOTED__ = true;
+    }
     syncHashToTab(state.activeTab, state.activeDayId);
     const activeData = getActiveTripData();
     const summary = computeSummary(activeData, state);
@@ -5210,6 +6696,11 @@ function render() {
       mainEl.style.minHeight = '';
     }
 
+    if (hasSkeleton && !prefersReducedMotion()) {
+      mainEl.classList.add('is-boot-reveal');
+      setTimeout(() => mainEl.classList.remove('is-boot-reveal'), 260);
+    }
+
     pendingScrollAnchorSelector = null;
     skipNextScrollRestore = false;
     lastRenderedTab = state.activeTab;
@@ -5231,6 +6722,7 @@ function render() {
     renderResetConfirmModal();
     renderPhraseOverlay();
     renderImageViewerModal();
+    renderVjwQrModal();
     renderArrivalConfirmModal();
     updateJumpNowFab();
     recentCompletedSpotId = null;
@@ -5470,7 +6962,7 @@ document.addEventListener('click', (event) => {
       if (res?.ok) {
         showToast('🔄 최신 동행자 기록과 동기화를 완료했습니다.');
       } else if (res?.reason === 'unsupported') {
-        showToast('ℹ️ Cloudflare Workers 주소에서 자동 동기화가 동작합니다.');
+        showToast('ℹ️ 공유 서버가 연결된 주소에서 동행자 자동 동기화가 동작합니다.');
       } else if (res?.reason === 'offline') {
         showToast('📴 오프라인 상태입니다. 연결 시 자동 동기화됩니다.');
       }
@@ -5480,14 +6972,218 @@ document.addEventListener('click', (event) => {
 
   if (action === 'leave-team-sync') {
     disconnectSyncRoom({ clearUrlAndStorage: true });
-    showToast('3명 공동 동기화를 해제했습니다. 이 기기에만 독립 저장됩니다.');
+    showToast('동행자 공동 동기화를 해제했습니다. 이 기기에만 독립 저장됩니다.');
+    return;
+  }
+
+  if (action === 'open-vjw-modal') {
+    if (!vjwModalOpen) captureOverlayOpener('vjw', actionEl);
+    vjwModalOpen = true;
+    renderVjwQrModal();
+    updateJumpNowFab();
+    syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'close-vjw-modal') {
+    vjwModalOpen = false;
+    renderVjwQrModal();
+    updateJumpNowFab();
+    syncOverlayHistoryGuard();
+    restoreOverlayFocus('vjw');
+    return;
+  }
+
+  if (action === 'select-vjw-slot') {
+    activeVjwSlot = actionEl.dataset.vjwSlot === 'customs' ? 'customs' : 'immigration';
+    renderVjwQrModal();
+    return;
+  }
+
+  if (action === 'remove-vjw-qr') {
+    const slot = actionEl.dataset.vjwSlot === 'customs' ? 'customs' : 'immigration';
+    const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+    clearVjwQrPreviewMemory(slot);
+    const storageSlot = toVjwStorageSlot(slot);
+    if (imageViewerSlot === storageSlot) {
+      imageViewerSlot = null;
+      imageViewerZoomed = false;
+    }
+    attachmentStore.remove(activeProfileId, storageSlot).catch(() => {});
+    commitState(clearVjwQrMeta(state, slot), 'VJW QR 이미지를 삭제했습니다.');
+    renderVjwQrModal();
+    syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'refresh-weather') {
+    fetchOsakaLiveWeather();
+    return;
+  }
+
+  if (action === 'toggle-rain-mode') {
+    weatherUiState = {
+      ...weatherUiState,
+      forceRain: !weatherUiState.forceRain,
+    };
+    render();
+    showToast(weatherUiState.forceRain ? '☔ 비 예보 시뮬레이션을 켰습니다.' : '☔ 비 예보 시뮬레이션을 껐습니다.');
+    return;
+  }
+
+  if (action === 'apply-indoor-alt') {
+    const altId = actionEl.dataset.altId || '';
+    const alts = getActiveTripData()?.decemberWeatherGuide?.indoorAlternatives || [];
+    const alt = alts.find((item) => item && item.id === altId);
+    if (!alt || !alt.spotId) return;
+    const nextState = setCustomSpot(state, alt.spotId, {
+      name: alt.name,
+      area: alt.area || '',
+      mapQuery: alt.mapQuery || alt.name,
+      tip: alt.tip || '',
+    });
+    pendingOpenDetailsKeys.add('sched-full-timeline');
+    commitState(nextState, `🌧️ 실내 대체 코스 "${alt.name}"을(를) 일정에 적용했습니다.`, { undoable: true });
+    return;
+  }
+
+  if (action === 'open-locker-memos') {
+    if (state.activeTab !== 'checklist') {
+      state = setActiveTab(state, 'checklist');
+      profileStore.saveActiveState(state);
+      render();
+    }
+    const section = document.getElementById('locker-memos-section');
+    if (section && typeof section.scrollIntoView === 'function') {
+      section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    }
+    return;
+  }
+
+  if (action === 'toggle-locker-pin') {
+    const lockerId = actionEl.dataset.lockerId || '';
+    if (!lockerId) return;
+    if (revealedLockerPins.has(lockerId)) {
+      revealedLockerPins.delete(lockerId);
+    } else {
+      revealedLockerPins.add(lockerId);
+    }
+    render();
+    return;
+  }
+
+  if (action === 'copy-locker-memo') {
+    const lockerId = actionEl.dataset.lockerId || '';
+    const item = (state?.lockerMemos || []).find((m) => m && m.id === lockerId);
+    if (!item) return;
+    const copyStr = [
+      `위치: ${item.location || '-'}`,
+      item.number ? `번호: #${item.number}` : '',
+      item.pin ? `PIN: ${item.pin}` : '',
+      item.memo ? `메모: ${item.memo}` : '',
+    ]
+      .filter(Boolean)
+      .join(' / ');
+    copyWithFeedback(copyStr, '코인라커 정보를 복사했습니다!', '아래 코인라커 정보를 복사해 공유하세요.');
+    return;
+  }
+
+  if (action === 'remove-locker-memo') {
+    const lockerId = actionEl.dataset.lockerId || '';
+    revealedLockerPins.delete(lockerId);
+    commitState(removeLockerMemo(state, lockerId), '코인라커 메모를 삭제했습니다.');
+    return;
+  }
+
+  if (action === 'add-shopping-preset') {
+    const presetId = actionEl.dataset.presetId || '';
+    const preset = (TRIP_DATA.shoppingPresets || []).find((p) => p && p.id === presetId);
+    if (!preset) return;
+    commitState(
+      addShoppingItem(state, {
+        store: preset.store,
+        name: preset.name,
+        unitJpy: preset.unitJpy,
+        qty: preset.qty,
+        taxRate: preset.taxRate,
+        memo: preset.memo || '',
+      }),
+      `🛒 ${preset.store} · ${preset.name}을(를) 쇼핑 목록에 담았습니다.`,
+    );
+    return;
+  }
+
+  if (action === 'toggle-shopping-item') {
+    const shoppingId = actionEl.dataset.shoppingId || '';
+    commitState(toggleShoppingItemPurchased(state, shoppingId), '쇼핑 구매 상태를 업데이트했습니다.');
+    return;
+  }
+
+  if (action === 'remove-shopping-item') {
+    const shoppingId = actionEl.dataset.shoppingId || '';
+    commitState(removeShoppingItem(state, shoppingId), '쇼핑 품목을 삭제했습니다.');
+    return;
+  }
+
+  if (action === 'add-shopping-store-expense') {
+    const storeName = actionEl.dataset.store || '';
+    const summary = computeShoppingTaxFreeSummary(state?.shoppingItems, state?.settings?.exchangeRate);
+    const storeEntry = summary.stores.find((s) => s.store === storeName);
+    if (!storeEntry || storeEntry.totalTaxIncludedJpy <= 0) return;
+    const amountToAdd = storeEntry.taxFree.isEligible ? storeEntry.taxFree.payableJpy : storeEntry.totalTaxIncludedJpy;
+    commitState(
+      addExtraExpense(state, {
+        dayId: state.activeDayId || 'day1',
+        category: '쇼핑·선물·면세',
+        label: `${storeName} 쇼핑 합계`,
+        amountJpy: amountToAdd,
+      }),
+      `💴 ${storeName} 합계 ${formatJpy(amountToAdd)}을(를) 지출 내역에 반영했습니다.`,
+    );
+    return;
+  }
+
+  if (action === 'yen-wallet-step') {
+    const denom = Number(actionEl.dataset.denom);
+    const delta = Number(actionEl.dataset.delta || 0);
+    if (!YEN_DENOMINATIONS.includes(denom) || !Number.isFinite(delta)) return;
+    const cur = Number(state?.yenWallet?.[denom] || 0);
+    const nextVal = Math.max(0, Math.min(999, cur + delta));
+    const nextState = updateYenWallet(state, { [denom]: nextVal });
+    const parsedTarget = Number(yenPayTargetInput);
+    if (Number.isFinite(parsedTarget) && parsedTarget > 0) {
+      yenPayResult = computeOptimalYenPayment(nextState.yenWallet, Math.round(parsedTarget));
+    }
+    commitState(nextState, '');
+    return;
+  }
+
+  if (action === 'reset-yen-wallet') {
+    yenPayTargetInput = '';
+    yenPayResult = null;
+    const emptyPatch = {};
+    for (const d of YEN_DENOMINATIONS) emptyPatch[d] = 0;
+    commitState(updateYenWallet(state, emptyPatch), '엔화 보유 권종을 0으로 초기화했습니다.');
+    return;
+  }
+
+  if (action === 'apply-yen-payment') {
+    if (!yenPayResult || !yenPayResult.ok) return;
+    const nextState = applyYenPaymentToWallet(state, yenPayResult);
+    const paid = yenPayResult.paidJpy;
+    const change = yenPayResult.changeJpy;
+    yenPayResult = null;
+    yenPayTargetInput = '';
+    commitState(nextState, `✓ ${formatJpy(paid)} 지불 · 거스름돈 ${formatJpy(change)}을(를) 내 지갑에 반영했습니다.`);
     return;
   }
 
   if (action === 'open-image-viewer') {
     const slot = actionEl.dataset.slot;
-    if (!ATTACHMENT_SLOTS.includes(slot)) return;
+    if (!ALL_LOCAL_BLOB_SLOTS.includes(slot)) return;
+    if (!imageViewerSlot) captureOverlayOpener('image-viewer', actionEl);
     imageViewerSlot = slot;
+    imageViewerAttachmentId = actionEl.dataset.attachmentId || null;
     imageViewerZoomed = false;
     renderImageViewerModal();
     updateJumpNowFab();
@@ -5497,10 +7193,25 @@ document.addEventListener('click', (event) => {
 
   if (action === 'close-image-viewer') {
     imageViewerSlot = null;
+    imageViewerAttachmentId = null;
     imageViewerZoomed = false;
     renderImageViewerModal();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
+    restoreOverlayFocus('image-viewer');
+    return;
+  }
+
+  if (action === 'step-image-viewer') {
+    if (imageViewerSlot !== 'flight') return;
+    const list = getFlightAttachments(state);
+    if (list.length <= 1) return;
+    const step = Number(actionEl.dataset.step || 1);
+    const curIdx = Math.max(0, list.findIndex((it) => it.id === imageViewerAttachmentId));
+    const nextIdx = (curIdx + step + list.length) % list.length;
+    imageViewerAttachmentId = list[nextIdx].id;
+    imageViewerZoomed = false;
+    renderImageViewerModal();
     return;
   }
 
@@ -5513,9 +7224,33 @@ document.addEventListener('click', (event) => {
 
   if (action === 'run-booking-ocr') {
     const slot = actionEl.dataset.slot;
+    const attachmentId = actionEl.dataset.attachmentId || null;
     if (ATTACHMENT_SLOTS.includes(slot)) {
-      runBookingImageOcr(slot);
+      runBookingImageOcr(slot, attachmentId);
     }
+    return;
+  }
+
+  if (action === 'run-all-flight-ocr') {
+    const ids = getFlightAttachments(state).map((it) => it.id);
+    if (ids.length === 0) {
+      showToast('먼저 항공권 이미지를 추가해 주세요.');
+      return;
+    }
+    runBookingImageOcr('flight', ids);
+    return;
+  }
+
+  if (action === 'add-wizard-passenger-row') {
+    wizardPassengerExtraRows = Math.min(9, wizardPassengerExtraRows + 1);
+    render();
+    return;
+  }
+
+  if (action === 'remove-flight-ticket') {
+    const ticketId = actionEl.dataset.ticketId || '';
+    if (!ticketId) return;
+    commitState(removeFlightTicket(state, ticketId), '동행인 항공권 정보를 삭제했습니다.');
     return;
   }
 
@@ -5523,9 +7258,37 @@ document.addEventListener('click', (event) => {
     const slot = actionEl.dataset.slot;
     if (!ATTACHMENT_SLOTS.includes(slot)) return;
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+    const attachmentId = actionEl.dataset.attachmentId || '';
+    if (slot === 'flight' && attachmentId) {
+      clearFlightAttachmentPreviewMemory(attachmentId);
+      attachmentStore.remove(activeProfileId, toFlightStorageSlot(attachmentId)).catch(() => {});
+      const nextState = removeFlightAttachmentMeta(state, attachmentId);
+      const remaining = getFlightAttachments(nextState);
+      if (remaining.length === 0) {
+        clearAttachmentPreviewMemory('flight');
+        attachmentStore.remove(activeProfileId, 'flight').catch(() => {});
+      }
+      if (imageViewerSlot === 'flight' && imageViewerAttachmentId === attachmentId) {
+        imageViewerAttachmentId = remaining[0]?.id || null;
+        if (!imageViewerAttachmentId) {
+          imageViewerSlot = null;
+          imageViewerZoomed = false;
+        }
+      }
+      commitState(nextState, '선택한 항공권 이미지를 삭제했습니다.');
+      syncOverlayHistoryGuard();
+      return;
+    }
     clearAttachmentPreviewMemory(slot);
+    if (slot === 'flight') {
+      const list = getFlightAttachments(state);
+      for (const it of list) {
+        attachmentStore.remove(activeProfileId, toFlightStorageSlot(it.id)).catch(() => {});
+      }
+    }
     if (imageViewerSlot === slot) {
       imageViewerSlot = null;
+      imageViewerAttachmentId = null;
       imageViewerZoomed = false;
     }
     attachmentStore.remove(activeProfileId, slot).catch(() => {});
@@ -5544,6 +7307,9 @@ document.addEventListener('click', (event) => {
     }
     if (slot === 'flight') {
       showSecretEditForm = true;
+      if (state.activeTab === 'schedule' || actionEl.closest('[data-section-key="flight-start-wizard"]')) {
+        keepFlightWizardOpen = true;
+      }
       const nextState = applyParsedFlightBooking(state, parsed);
       ocrUiState.flight = {
         status: 'done',
@@ -5587,6 +7353,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-basic-info-sheet') {
+    if (!basicInfoSheetOpen) captureOverlayOpener('basic-info', actionEl);
     basicInfoSheetOpen = true;
     renderBasicInfoSheet();
     updateJumpNowFab();
@@ -5599,6 +7366,7 @@ document.addEventListener('click', (event) => {
     renderBasicInfoSheet();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
+    restoreOverlayFocus('basic-info');
     return;
   }
 
@@ -5685,6 +7453,81 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'open-full-timeline') {
+    const timelineDetails = mainEl?.querySelector('details[data-details-key="sched-full-timeline"]');
+    if (timelineDetails) {
+      timelineDetails.open = true;
+      if (typeof timelineDetails.scrollIntoView === 'function') {
+        timelineDetails.scrollIntoView({
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      }
+    }
+    return;
+  }
+
+  if (action === 'apply-estimated-budget') {
+    const activeData = getActiveTripData();
+    const curSummary = computeSummary(activeData, state);
+    const estJpy = Math.max(0, Math.round(Number(curSummary?.estimatedTotalJpy || 0)));
+    if (estJpy > 0) {
+      triggerActionFeedback('expense');
+      commitState(
+        updateSettings(state, { totalBudgetJpy: estJpy }),
+        `코스 예상 총액 ${formatJpy(estJpy)}으로 예산을 자동 채웠습니다.`,
+      );
+    }
+    return;
+  }
+
+  if (action === 'focus-selector') {
+    const targetSelector = actionEl.dataset.target || '';
+    const targetEl = targetSelector ? document.querySelector(targetSelector) : null;
+    if (targetEl) {
+      if (typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          block: 'center',
+        });
+      }
+      if (typeof targetEl.focus === 'function') {
+        try {
+          targetEl.focus({ preventScroll: true });
+        } catch {
+          targetEl.focus();
+        }
+      }
+    }
+    return;
+  }
+
+  if (action === 'open-paste-parse') {
+    const slot = actionEl.dataset.slot;
+    if (!ATTACHMENT_SLOTS.includes(slot)) return;
+    const pasteDetails = mainEl?.querySelector(`details[data-details-key="paste-parse-${slot}"]`);
+    if (pasteDetails) {
+      pasteDetails.open = true;
+      const ta = pasteDetails.querySelector('textarea[name="rawText"]');
+      if (ta) {
+        if (typeof ta.scrollIntoView === 'function') {
+          ta.scrollIntoView({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'center',
+          });
+        }
+        if (typeof ta.focus === 'function') {
+          try {
+            ta.focus({ preventScroll: true });
+          } catch {
+            ta.focus();
+          }
+        }
+      }
+    }
+    return;
+  }
+
   if (action === 'go-flight-tab') {
     switchTab('flight');
     return;
@@ -5696,6 +7539,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'dismiss-quick-guide') {
+    keepFlightWizardOpen = false;
     commitState(
       dismissQuickGuide(state, true),
       '빠른 안내를 닫았습니다. 체크·설정 탭에서 언제든 다시 열 수 있습니다.',
@@ -5706,7 +7550,7 @@ document.addEventListener('click', (event) => {
   if (action === 'reopen-quick-guide') {
     commitState(
       setActiveTab(dismissQuickGuide(state, false), 'schedule'),
-      '일정 탭 상단에 빠른 온보딩을 다시 표시했습니다.',
+      '일정 탭 상단에 빠른 시작 설정을 다시 표시했습니다.',
     );
     return;
   }
@@ -5757,10 +7601,12 @@ document.addEventListener('click', (event) => {
     pendingArrivalSpot = null;
     renderArrivalConfirmModal();
     if (spotId) {
+      overlayOpenerMap.delete('arrival');
       applySpotCompletionWithOptionalTime(spotId, null, '✓ 방문 완료 처리했습니다 (이후 일정 시각 유지).');
     } else {
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('arrival');
     }
     return;
   }
@@ -6035,6 +7881,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'open-planb') {
     activeFoodCategory = 'all';
+    if (!planBSheetSpotId) captureOverlayOpener('planb', actionEl);
     planBSheetSpotId = actionEl.dataset.spotId;
     renderPlanBSheet();
     syncOverlayHistoryGuard();
@@ -6051,6 +7898,7 @@ document.addEventListener('click', (event) => {
     planBSheetSpotId = null;
     renderPlanBSheet();
     syncOverlayHistoryGuard();
+    restoreOverlayFocus('planb');
     return;
   }
 
@@ -6067,6 +7915,7 @@ document.addEventListener('click', (event) => {
       selectPlanB(state, spotId, planbId || null),
       planbId ? '선택한 일정으로 교체하고 이후 동선을 자동 재계산했습니다!' : '원래 추천 일정으로 복구했습니다.',
     );
+    restoreOverlayFocus('planb');
     return;
   }
 
@@ -6092,6 +7941,7 @@ document.addEventListener('click', (event) => {
       wasSkipped ? '일정을 복구하고 시각·동선을 재계산했습니다.' : '일정을 뺐습니다. 이후 시각·동선·예산이 자동 조정됩니다.',
       { undoable: true },
     );
+    restoreOverlayFocus('planb');
     return;
   }
 
@@ -6297,6 +8147,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'open-translated-overlay') {
     if (!translatorUiState.translatedText) return;
+    if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     const isJaToKo = translatorUiState.direction === 'ja-ko';
     activePhraseId = null;
     activeCustomOverlay = {
@@ -6314,6 +8165,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-phrase-overlay') {
+    if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     activeCustomOverlay = null;
     activePhraseId = actionEl.dataset.phraseId || null;
     renderPhraseOverlay();
@@ -6329,6 +8181,7 @@ document.addEventListener('click', (event) => {
     renderPhraseOverlay();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
+    restoreOverlayFocus('phrase');
     return;
   }
 
@@ -6482,6 +8335,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-reset-modal') {
+    if (!pendingResetScope) captureOverlayOpener('reset', actionEl);
     pendingResetScope = actionEl.dataset.resetScope || 'all';
     renderResetConfirmModal();
     updateJumpNowFab();
@@ -6494,6 +8348,7 @@ document.addEventListener('click', (event) => {
     renderResetConfirmModal();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
+    restoreOverlayFocus('reset');
     return;
   }
 
@@ -6504,17 +8359,20 @@ document.addEventListener('click', (event) => {
       clearRecentTimeShifts();
       syncOverlayHistoryGuard();
       commitState(resetVisitsOnly(state), '방문 완료·건너뜀·수동 Now 기록을 초기화했습니다.');
+      restoreOverlayFocus('reset');
       return;
     }
     if (scope === 'expenses') {
       editingExpenseId = null;
       syncOverlayHistoryGuard();
       commitState(resetExpensesOnly(state), '스팟 및 추가 지출 내역을 초기화했습니다.');
+      restoreOverlayFocus('reset');
       return;
     }
     activeDrag = null;
     setDragScrollLock(false);
     pendingFocusSelector = null;
+    overlayOpenerMap.clear();
     activePhraseId = null;
     editingExpenseId = null;
     lastUndoSnapshot = null;
@@ -6532,9 +8390,18 @@ document.addEventListener('click', (event) => {
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
     const validProfileIds = (profileState?.profiles || []).map((p) => p.id);
     clearAttachmentPreviewMemory();
+    clearVjwQrPreviewMemory();
+    vjwModalOpen = false;
+    revealedLockerPins.clear();
+    yenPayResult = null;
+    yenPayTargetInput = '';
     imageViewerSlot = null;
+    imageViewerAttachmentId = null;
     imageViewerZoomed = false;
+    wizardPassengerExtraRows = 0;
+    keepFlightWizardOpen = false;
     renderImageViewerModal();
+    renderVjwQrModal();
     attachmentStore
       .removeByProfile(activeProfileId)
       .then(() => attachmentStore.pruneOrphans(validProfileIds))
@@ -6616,6 +8483,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'reset-all') {
+    if (!pendingResetScope) captureOverlayOpener('reset', actionEl);
     pendingResetScope = 'all';
     renderResetConfirmModal();
     updateJumpNowFab();
@@ -6703,6 +8571,7 @@ document.addEventListener('submit', (event) => {
       }),
       '일정을 수정했습니다. 이후 시각·경로·예산이 자동 재계산되었습니다.',
     );
+    restoreOverlayFocus('planb');
     return;
   }
 
@@ -6832,6 +8701,7 @@ document.addEventListener('submit', (event) => {
       basicInfoSheetOpen = false;
       commitState(nextState, '여행 기본정보를 저장했습니다.');
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('basic-info');
     } else {
       commitState(nextState, '여행 설정 및 동행자 이름을 저장했습니다.');
     }
@@ -6845,10 +8715,12 @@ document.addEventListener('submit', (event) => {
     pendingArrivalSpot = null;
     renderArrivalConfirmModal();
     if (spotId) {
+      overlayOpenerMap.delete('arrival');
       applySpotCompletionWithOptionalTime(spotId, targetMin);
     } else {
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('arrival');
     }
     return;
   }
@@ -6888,6 +8760,93 @@ document.addEventListener('submit', (event) => {
       render();
       showToast('추출 가능한 예약 항목을 찾지 못했습니다.');
     }
+    return;
+  }
+
+  if (formType === 'wizard-flight-setup') {
+    let nextState = updateFlightBooking(state, {
+      depAirport: String(formData.get('depAirport') || ''),
+      arrAirport: String(formData.get('arrAirport') || ''),
+      airline: String(formData.get('airline') || ''),
+      outboundFlightNo: String(formData.get('outboundFlightNo') || ''),
+      inboundFlightNo: String(formData.get('inboundFlightNo') || ''),
+      outboundDate: String(formData.get('outboundDate') || ''),
+      outboundArrTime: String(formData.get('outboundArrTime') || ''),
+      inboundDate: String(formData.get('inboundDate') || ''),
+      inboundDepTime: String(formData.get('inboundDepTime') || ''),
+    });
+
+    const existingTickets = Array.isArray(nextState.flightTickets) ? nextState.flightTickets : [];
+    for (let i = 0; i < 12; i += 1) {
+      if (!formData.has(`paxName_${i}`)) break;
+      const pName = String(formData.get(`paxName_${i}`) || '').trim();
+      const pAgency = String(formData.get(`paxAgency_${i}`) || '').trim();
+      const pTicket = String(formData.get(`paxTicket_${i}`) || '').trim();
+      const pAirlineRef = String(formData.get(`paxAirlineRef_${i}`) || '').trim();
+      if (!pName && !pAgency && !pTicket && !pAirlineRef) continue;
+      nextState = upsertFlightTicket(nextState, {
+        id: existingTickets[i]?.id || `ticket-${i + 1}`,
+        passengerName: pName,
+        agencyRef: pAgency,
+        ticketNo: pTicket,
+        airlineRef: pAirlineRef,
+      });
+    }
+
+    const accName = String(formData.get('accName') || '').trim();
+    const accAddress = String(formData.get('accAddress') || '').trim();
+    const accCheckIn = String(formData.get('accCheckIn') || '').trim();
+    const accCheckOut = String(formData.get('accCheckOut') || '').trim();
+    if (accName || accAddress || accCheckIn || accCheckOut) {
+      nextState = updateAccommodation(nextState, {
+        name: accName,
+        area: accAddress,
+        address: accAddress,
+        checkIn: accCheckIn,
+        checkOut: accCheckOut,
+      });
+    }
+
+    const nextCount = Math.max(1, (nextState.flightTickets || []).length || Number(nextState.settings?.travelerCount || 3));
+    if (nextCount !== Number(nextState.settings?.travelerCount || 3) && (nextState.flightTickets || []).length >= 2) {
+      nextState = updateSettings(nextState, { travelerCount: nextCount });
+    }
+
+    nextState = dismissQuickGuide(nextState, true);
+    wizardPassengerExtraRows = 0;
+    keepFlightWizardOpen = false;
+    const dest = resolveTripDestination(nextState);
+    commitState(nextState, `✈️ ${dest.cityLabel} 항공기·동행인·숙소 일정을 자동으로 잡았습니다.`);
+    return;
+  }
+
+  if (formType === 'flight-booking-edit') {
+    const nextState = updateFlightBooking(state, {
+      depAirport: String(formData.get('depAirport') || ''),
+      arrAirport: String(formData.get('arrAirport') || ''),
+      airline: String(formData.get('airline') || ''),
+      outboundFlightNo: String(formData.get('outboundFlightNo') || ''),
+      inboundFlightNo: String(formData.get('inboundFlightNo') || ''),
+      outboundDate: String(formData.get('outboundDate') || ''),
+      outboundArrTime: String(formData.get('outboundArrTime') || ''),
+      inboundDate: String(formData.get('inboundDate') || ''),
+      inboundDepTime: String(formData.get('inboundDepTime') || ''),
+    });
+    const dest = resolveTripDestination(nextState);
+    commitState(nextState, `✈️ 항공편을 저장해 ${dest.cityLabel} 일정을 자동 갱신했습니다.`);
+    return;
+  }
+
+  if (formType === 'add-flight-ticket') {
+    const nextState = upsertFlightTicket(state, {
+      passengerName: String(formData.get('passengerName') || ''),
+      agencyRef: String(formData.get('agencyRef') || ''),
+      ticketNo: String(formData.get('ticketNo') || ''),
+      airlineRef: String(formData.get('airlineRef') || ''),
+      seatNo: String(formData.get('seatNo') || ''),
+    });
+    form.reset();
+    commitState(nextState, '👥 동행인 항공권을 추가하고 공유 목록에 반영했습니다.');
     return;
   }
 
@@ -6997,6 +8956,46 @@ document.addEventListener('submit', (event) => {
     return;
   }
 
+  if (formType === 'locker-memo') {
+    const location = String(formData.get('location') || '');
+    const number = String(formData.get('number') || '');
+    const pin = String(formData.get('pin') || '');
+    const sizeLabel = String(formData.get('sizeLabel') || '');
+    const feeJpy = Number(formData.get('feeJpy') || 0);
+    const memo = String(formData.get('memo') || '');
+    const nextState = addLockerMemo(state, { location, number, pin, sizeLabel, feeJpy, memo });
+    if (nextState === state) {
+      showToast('라커 위치나 번호 중 하나 이상 입력해 주세요.');
+      return;
+    }
+    commitState(nextState, '🔐 코인라커 메모를 저장하고 동행자와 공유했습니다.');
+    return;
+  }
+
+  if (formType === 'shopping-item') {
+    const store = String(formData.get('store') || '돈키호테');
+    const name = String(formData.get('name') || '');
+    const unitJpy = Number(formData.get('unitJpy') || 0);
+    const qty = Number(formData.get('qty') || 1);
+    const taxRate = Number(formData.get('taxRate') || 10);
+    const owner = String(formData.get('owner') || '');
+    const nextState = addShoppingItem(state, { store, name, unitJpy, qty, taxRate, owner });
+    if (nextState === state) {
+      showToast('쇼핑 품목명을 입력해 주세요.');
+      return;
+    }
+    commitState(nextState, `🛒 ${store} · ${name}을(를) 쇼핑 목록에 추가했습니다.`);
+    return;
+  }
+
+  if (formType === 'yen-payment-calc') {
+    const targetRaw = Number(formData.get('targetJpy') || 0);
+    yenPayTargetInput = targetRaw > 0 ? String(Math.round(targetRaw)) : '';
+    yenPayResult = computeOptimalYenPayment(state?.yenWallet, Math.round(targetRaw));
+    render();
+    return;
+  }
+
   if (formType === 'import-json') {
     const text = String(formData.get('jsonText') || '');
     try {
@@ -7009,12 +9008,144 @@ document.addEventListener('submit', (event) => {
 });
 
 document.addEventListener('change', (event) => {
-  const attachmentSlot = event.target?.dataset?.attachmentInput;
-  if (ATTACHMENT_SLOTS.includes(attachmentSlot)) {
+  const vjwSlot = event.target?.dataset?.vjwInput;
+  if (VJW_SLOTS.includes(vjwSlot)) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+    compressImageFileToJpegBlob(file)
+      .then(async ({ blob, width, height }) => {
+        const storageSlot = toVjwStorageSlot(vjwSlot);
+        await attachmentStore.set(activeProfileId, storageSlot, blob);
+        setVjwQrPreviewBlob(vjwSlot, blob);
+        const meta = {
+          fileName: file.name || `vjw-${vjwSlot}.jpg`,
+          mimeType: blob.type || 'image/jpeg',
+          sizeBytes: blob.size || 0,
+          width,
+          height,
+          updatedAt: Date.now(),
+        };
+        commitState(setVjwQrMeta(state, vjwSlot, meta), '🪪 VJW QR 이미지를 이 기기에 안전하게 저장했습니다.');
+        renderVjwQrModal();
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : 'QR 이미지 저장에 실패했습니다.');
+      });
+    return;
+  }
+
+  const yenDenomStr = event.target?.dataset?.yenDenom;
+  if (yenDenomStr) {
+    const denom = Number(yenDenomStr);
+    if (YEN_DENOMINATIONS.includes(denom)) {
+      const nextCount = Math.max(0, Math.min(999, Math.round(Number(event.target.value || 0))));
+      const nextState = updateYenWallet(state, { [denom]: nextCount });
+      const parsedTarget = Number(yenPayTargetInput);
+      if (Number.isFinite(parsedTarget) && parsedTarget > 0) {
+        yenPayResult = computeOptimalYenPayment(nextState.yenWallet, Math.round(parsedTarget));
+      }
+      commitState(nextState, '');
+    }
+    return;
+  }
+
+  const attachmentSlot = event.target?.dataset?.attachmentInput;
+  if (ATTACHMENT_SLOTS.includes(attachmentSlot)) {
+    const files = Array.from(event.target.files || []);
+    const attachmentMode = event.target.dataset.attachmentMode === 'replace' ? 'replace' : 'add';
+    const targetAttachmentId = event.target.dataset.attachmentId || '';
+    event.target.value = '';
+    if (files.length === 0) return;
+    const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+
+    if (attachmentSlot === 'flight') {
+      (async () => {
+        const currentList = getFlightAttachments(state);
+        if (attachmentMode === 'replace' && targetAttachmentId) {
+          const file = files[0];
+          const { blob, width, height } = await compressImageFileToJpegBlob(file);
+          const saveRes = await attachmentStore.set(activeProfileId, toFlightStorageSlot(targetAttachmentId), blob);
+          const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isMultiFlight: true });
+          setFlightAttachmentPreviewBlob(targetAttachmentId, blob);
+          const meta = {
+            id: targetAttachmentId,
+            fileName: file.name || 'flight-booking.jpg',
+            mimeType: blob.type || 'image/jpeg',
+            sizeBytes: blob.size || 0,
+            width,
+            height,
+            updatedAt: Date.now(),
+            ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
+          };
+          ocrUiState.flight = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+          commitState(
+            replaceFlightAttachmentMeta(state, targetAttachmentId, meta),
+            saveRes?.usedMemoryFallback
+              ? '선택한 항공권 이미지를 임시 메모리에서 교체했습니다.'
+              : '선택한 항공권 이미지를 변경하고 동행자와 공유했습니다.',
+          );
+          const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+          if (!offlineNow) {
+            runBookingImageOcr('flight', [targetAttachmentId]);
+          }
+          return;
+        }
+
+        const remainingSlots = Math.max(0, MAX_FLIGHT_ATTACHMENTS - currentList.length);
+        if (remainingSlots <= 0) {
+          showToast(`항공권 이미지는 최대 ${MAX_FLIGHT_ATTACHMENTS}장까지 추가할 수 있습니다.`);
+          return;
+        }
+        const filesToAdd = files.slice(0, remainingSlots);
+        let nextState = state;
+        const addedIds = [];
+        let usedMemoryFallback = false;
+        const baseSeq = Date.now().toString(36);
+        for (let i = 0; i < filesToAdd.length; i += 1) {
+          const file = filesToAdd[i];
+          const newId = `flt-${baseSeq}-${i + 1}`;
+          const { blob, width, height } = await compressImageFileToJpegBlob(file);
+          const saveRes = await attachmentStore.set(activeProfileId, toFlightStorageSlot(newId), blob);
+          if (saveRes?.usedMemoryFallback) usedMemoryFallback = true;
+          const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isMultiFlight: true });
+          setFlightAttachmentPreviewBlob(newId, blob);
+          const meta = {
+            id: newId,
+            fileName: file.name || `flight-booking-${i + 1}.jpg`,
+            mimeType: blob.type || 'image/jpeg',
+            sizeBytes: blob.size || 0,
+            width,
+            height,
+            updatedAt: Date.now() + i,
+            ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
+          };
+          nextState = addFlightAttachmentMeta(nextState, meta);
+          addedIds.push(newId);
+        }
+        ocrUiState.flight = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+        const skippedMsg = files.length > filesToAdd.length ? ` (최대 ${MAX_FLIGHT_ATTACHMENTS}장 제한으로 ${filesToAdd.length}장만 추가)` : '';
+        commitState(
+          nextState,
+          usedMemoryFallback
+            ? `항공권 이미지 ${addedIds.length}장을 임시 메모리에 추가했습니다.${skippedMsg}`
+            : `항공권 이미지 ${addedIds.length}장을 추가하고 동행자와 공유했습니다.${skippedMsg}`,
+        );
+        const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+        if (!offlineNow && addedIds.length > 0) {
+          runBookingImageOcr('flight', addedIds);
+        }
+      })().catch((err) => {
+        const errMsg = err instanceof Error ? err.message : '항공권 이미지 추가에 실패했습니다.';
+        ocrUiState.flight = { status: 'error', progress: 0, message: errMsg, parsed: null, rawText: '' };
+        render();
+        showToast(errMsg);
+      });
+      return;
+    }
+
+    const file = files[0];
     compressImageFileToJpegBlob(file)
       .then(async ({ blob, width, height }) => {
         const saveRes = await attachmentStore.set(activeProfileId, attachmentSlot, blob);
@@ -7135,6 +9266,29 @@ document.addEventListener('input', (event) => {
     return;
   }
 
+  if (event.target?.dataset?.yenDenom) {
+    const badgeEl = document.getElementById('yen-wallet-total-badge');
+    if (badgeEl) {
+      let total = 0;
+      let coins = 0;
+      for (const inp of document.querySelectorAll('input[data-yen-denom]')) {
+        const d = Number(inp.dataset.yenDenom);
+        const c = Math.max(0, Math.min(999, Math.round(Number(inp.value || 0))));
+        if (YEN_DENOMINATIONS.includes(d)) {
+          total += d * c;
+          if (d < 1000) coins += c;
+        }
+      }
+      badgeEl.textContent = `보유 ${formatJpy(total)} (동전 ${coins}개)`;
+    }
+    return;
+  }
+
+  if (event.target?.closest?.('form[data-form="yen-payment-calc"]') && event.target.name === 'targetJpy') {
+    yenPayTargetInput = String(event.target.value ?? '');
+    return;
+  }
+
   const budgetSettingsForm = event.target?.closest?.(
     'form[data-form="quick-onboarding"], form[data-form="integrated-settings"], form[data-form="basic-info-sheet"], form[data-form="budget-settings"], form[data-form="flight-cost"]',
   );
@@ -7207,45 +9361,66 @@ document.addEventListener('keydown', (event) => {
 
   if (event.key === 'Escape') {
     if (imageViewerSlot) {
+      event.preventDefault();
       imageViewerSlot = null;
+      imageViewerAttachmentId = null;
       imageViewerZoomed = false;
       renderImageViewerModal();
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('image-viewer');
+      return;
+    }
+    if (vjwModalOpen) {
+      event.preventDefault();
+      vjwModalOpen = false;
+      renderVjwQrModal();
+      updateJumpNowFab();
+      syncOverlayHistoryGuard();
+      restoreOverlayFocus('vjw');
       return;
     }
     if (pendingArrivalSpot) {
+      event.preventDefault();
       snoozeArrivalModal(pendingArrivalSpot.spotId);
       return;
     }
     if (activePhraseId || activeCustomOverlay) {
+      event.preventDefault();
       activePhraseId = null;
       activeCustomOverlay = null;
       stopSpeech();
       renderPhraseOverlay();
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('phrase');
       return;
     }
     if (pendingResetScope) {
+      event.preventDefault();
       pendingResetScope = null;
       renderResetConfirmModal();
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('reset');
       return;
     }
     if (basicInfoSheetOpen) {
+      event.preventDefault();
       basicInfoSheetOpen = false;
       renderBasicInfoSheet();
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('basic-info');
       return;
     }
     if (planBSheetSpotId) {
+      event.preventDefault();
       planBSheetSpotId = null;
       renderPlanBSheet();
       updateJumpNowFab();
       syncOverlayHistoryGuard();
+      restoreOverlayFocus('planb');
     }
   }
 });
@@ -7258,6 +9433,7 @@ if (typeof window !== 'undefined') {
     }
     const target = resolveNextOverlayToClose({
       imageViewerSlot,
+      vjwModalOpen,
       pendingArrivalSpot,
       activePhraseId: activePhraseId || (activeCustomOverlay ? 'custom-translate' : null),
       pendingResetScope,
@@ -7272,33 +9448,45 @@ if (typeof window !== 'undefined') {
     }
     if (target.layer === 'image-viewer') {
       imageViewerSlot = null;
+      imageViewerAttachmentId = null;
       imageViewerZoomed = false;
       renderImageViewerModal();
       updateJumpNowFab();
+      restoreOverlayFocus('image-viewer');
+    } else if (target.layer === 'vjw-modal') {
+      vjwModalOpen = false;
+      renderVjwQrModal();
+      updateJumpNowFab();
+      restoreOverlayFocus('vjw');
     } else if (target.layer === 'arrival-modal') {
       const targetId = pendingArrivalSpot?.spotId || '';
       if (targetId) arrivalCooldownMap.set(targetId, Date.now());
       pendingArrivalSpot = null;
       renderArrivalConfirmModal();
       updateJumpNowFab();
+      restoreOverlayFocus('arrival');
     } else if (target.layer === 'phrase') {
       activePhraseId = null;
       activeCustomOverlay = null;
       stopSpeech();
       renderPhraseOverlay();
       updateJumpNowFab();
+      restoreOverlayFocus('phrase');
     } else if (target.layer === 'reset-modal') {
       pendingResetScope = null;
       renderResetConfirmModal();
       updateJumpNowFab();
+      restoreOverlayFocus('reset');
     } else if (target.layer === 'basic-info-sheet') {
       basicInfoSheetOpen = false;
       renderBasicInfoSheet();
       updateJumpNowFab();
+      restoreOverlayFocus('basic-info');
     } else if (target.layer === 'planb-sheet') {
       planBSheetSpotId = null;
       renderPlanBSheet();
       updateJumpNowFab();
+      restoreOverlayFocus('planb');
     } else if (target.layer === 'spot-detail') {
       openSpotDetails.delete(target.targetId);
       render();
