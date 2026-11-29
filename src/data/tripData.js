@@ -17,6 +17,140 @@ const DEFAULT_CATEGORY_DURATION = {
   cafe: 45,
 };
 
+function parseOpenHoursTextToBusinessHours(openHoursText = '', fallbackCloseTime = '') {
+  const raw = typeof openHoursText === 'string' ? openHoursText.trim() : '';
+  const match = raw.match(/(\d{1,2}:\d{2})\s*[~-]\s*(\d{1,2}:\d{2})/);
+  if (match) {
+    return {
+      is24Hours: false,
+      isAlwaysOpen: false,
+      open: match[1].padStart(5, '0'),
+      close: match[2].padStart(5, '0'),
+      breaks: [],
+    };
+  }
+  if (raw.includes('24시간') || raw.includes('상시')) {
+    return {
+      is24Hours: true,
+      isAlwaysOpen: !raw.includes('24시간'),
+      open: null,
+      close: null,
+      breaks: [],
+    };
+  }
+  if (typeof fallbackCloseTime === 'string' && /^\d{1,2}:\d{2}$/.test(fallbackCloseTime.trim())) {
+    return {
+      is24Hours: false,
+      isAlwaysOpen: false,
+      open: '10:00',
+      close: fallbackCloseTime.trim().padStart(5, '0'),
+      breaks: [],
+    };
+  }
+  return null;
+}
+
+const NEARBY_FOOD_HOURS_OVERRIDES = {
+  'nf-dn-fukutaro': { open: '17:00', close: '23:00', breaks: [] },
+  'nf-dn-kinryu': { is24Hours: true, isAlwaysOpen: false, open: null, close: null, breaks: [] },
+  'nf-dn-marufuku': { open: '08:00', close: '23:00', breaks: [] },
+  'nf-sh-suzume': { open: '11:30', close: '22:00', breaks: [{ start: '15:00', end: '17:00' }] },
+  'nf-sh-critters': { open: '11:00', close: '21:30', breaks: [] },
+  'nf-sh-torikizoku': { open: '17:00', close: '25:00', breaks: [] },
+  'nf-sh-streamer': { open: '09:00', close: '20:00', breaks: [] },
+  'nf-ss-chitose': { open: '12:00', close: '20:30', breaks: [{ start: '15:00', end: '17:00' }] },
+  'nf-ss-grillbon': { open: '11:00', close: '20:30', breaks: [{ start: '14:30', end: '17:00' }] },
+  'nf-ss-daiko': { open: '11:30', close: '21:00', breaks: [{ start: '14:30', end: '17:00' }] },
+  'nf-ss-sennariya': { open: '09:00', close: '20:00', breaks: [] },
+  'nf-kn-fukutaro': { open: '12:00', close: '23:00', breaks: [{ start: '15:00', end: '17:00' }] },
+  'nf-kn-maruzen': { open: '09:00', close: '17:00', breaks: [] },
+  'nf-kn-kurogin': { open: '09:00', close: '16:30', breaks: [] },
+  'nf-um-kiji': { open: '11:30', close: '21:30', breaks: [{ start: '15:00', end: '17:00' }] },
+  'nf-um-kamesushi': { open: '12:00', close: '22:00', breaks: [{ start: '14:30', end: '17:00' }] },
+  'nf-um-bluebottle': { open: '08:00', close: '21:00', breaks: [] },
+  'nf-cs-okonomi-chigusa': { open: '11:00', close: '21:00', breaks: [{ start: '15:00', end: '17:00' }] },
+  'nf-cs-starbucks-osakajo': { open: '08:00', close: '21:00', breaks: [] },
+};
+
+const NEARBY_ITEM_COORDS = {
+  // 도톤보리·난바 맛집
+  'nf-dn-fukutaro': { lat: 34.6664, lng: 135.5037 },
+  'nf-dn-kinryu': { lat: 34.6686, lng: 135.5029 },
+  'nf-dn-gyukatsu-namba': { lat: 34.6668, lng: 135.5011 },
+  'nf-dn-daiki': { lat: 34.6689, lng: 135.5015 },
+  'nf-dn-sushizanmai': { lat: 34.6691, lng: 135.5034 },
+  'nf-dn-daruma-doton': { lat: 34.6692, lng: 135.5021 },
+  'nf-dn-marufuku': { lat: 34.6662, lng: 135.5039 },
+  // 신사이바시·호리에 맛집
+  'nf-sh-fugetsu': { lat: 34.6712, lng: 135.5008 },
+  'nf-sh-ichiran': { lat: 34.6703, lng: 135.4998 },
+  'nf-sh-suzume': { lat: 34.6719, lng: 135.4988 },
+  'nf-sh-critters': { lat: 34.6725, lng: 135.4981 },
+  'nf-sh-daiki': { lat: 34.6738, lng: 135.5006 },
+  'nf-sh-torikizoku': { lat: 34.6731, lng: 135.5012 },
+  'nf-sh-kogaryu': { lat: 34.6720, lng: 135.4985 },
+  'nf-sh-streamer': { lat: 34.6727, lng: 135.4979 },
+  // 신세카이·텐노지 맛집
+  'nf-ss-chitose': { lat: 34.6501, lng: 135.5048 },
+  'nf-ss-ohsho': { lat: 34.6520, lng: 135.5060 },
+  'nf-ss-grillbon': { lat: 34.6531, lng: 135.5069 },
+  'nf-ss-daiko': { lat: 34.6512, lng: 135.5064 },
+  'nf-ss-sennariya': { lat: 34.6515, lng: 135.5062 },
+  // 구로몬·니폰바시 맛집
+  'nf-kn-fukutaro': { lat: 34.6664, lng: 135.5037 },
+  'nf-kn-tenchijin': { lat: 34.6659, lng: 135.5059 },
+  'nf-kn-maruzen': { lat: 34.6656, lng: 135.5067 },
+  'nf-kn-kurogin': { lat: 34.6651, lng: 135.5064 },
+  'nf-kn-daruma': { lat: 34.6641, lng: 135.5021 },
+  // 우메다 맛집
+  'nf-um-kiji': { lat: 34.7052, lng: 135.4898 },
+  'nf-um-udonbo': { lat: 34.6997, lng: 135.4987 },
+  'nf-um-motomura': { lat: 34.7016, lng: 135.4983 },
+  'nf-um-kamesushi': { lat: 34.7007, lng: 135.5008 },
+  'nf-um-daruma': { lat: 34.7031, lng: 135.4959 },
+  'nf-um-bluebottle': { lat: 34.7073, lng: 135.4991 },
+  // 오사카성 맛집
+  'nf-cs-jo-terrace-ramen': { lat: 34.6889, lng: 135.5335 },
+  'nf-cs-okonomi-chigusa': { lat: 34.6814, lng: 135.5338 },
+  'nf-cs-starbucks-osakajo': { lat: 34.6822, lng: 135.5318 },
+  'nf-cs-morinomiya-katsu': { lat: 34.6805, lng: 135.5356 },
+  // 도톤보리·난바 구경
+  'ns-dn-hozenji': { lat: 34.6679, lng: 135.5026 },
+  'ns-dn-glico': { lat: 34.6691, lng: 135.5013 },
+  'ns-dn-nambaparks': { lat: 34.6615, lng: 135.5018 },
+  'ns-dn-ebisutower': { lat: 34.6692, lng: 135.5024 },
+  'ns-dn-yasaka': { lat: 34.6613, lng: 135.4967 },
+  // 신사이바시·호리에 구경
+  'ns-sh-amemura': { lat: 34.6720, lng: 135.4984 },
+  'ns-sh-orangest': { lat: 34.6716, lng: 135.4946 },
+  'ns-sh-parco': { lat: 34.6736, lng: 135.5005 },
+  'ns-sh-pokemon': { lat: 34.6741, lng: 135.5004 },
+  // 우메다 구경
+  'ns-um-sky': { lat: 34.7053, lng: 135.4897 },
+  'ns-um-hepfive': { lat: 34.7039, lng: 135.5002 },
+  'ns-um-nakazaki': { lat: 34.7070, lng: 135.5054 },
+  'ns-um-grandfront': { lat: 34.7056, lng: 135.4946 },
+  // 구로몬·니폰바시 구경
+  'ns-km-denden': { lat: 34.6619, lng: 135.5059 },
+  'ns-km-doguyasuji': { lat: 34.6650, lng: 135.5033 },
+  'ns-km-kuromon': { lat: 34.6655, lng: 135.5065 },
+  'ns-km-ngk': { lat: 34.6649, lng: 135.5037 },
+  // 신세카이·텐노지 구경
+  'ns-ss-tsutenkaku': { lat: 34.6525, lng: 135.5063 },
+  'ns-ss-harukas': { lat: 34.6463, lng: 135.5134 },
+  'ns-ss-tenshiba': { lat: 34.6497, lng: 135.5105 },
+  'ns-ss-janjan': { lat: 34.6509, lng: 135.5060 },
+  // 오사카성 구경
+  'ns-cs-tenshukaku': { lat: 34.6873, lng: 135.5262 },
+  'ns-cs-museum': { lat: 34.6820, lng: 135.5207 },
+  'ns-cs-joterrace': { lat: 34.6889, lng: 135.5334 },
+  'ns-cs-nakanoshima': { lat: 34.6915, lng: 135.5058 },
+  // 공항 구경
+  'ns-ap-rinku': { lat: 34.4071, lng: 135.2943 },
+  'ns-ap-marble': { lat: 34.4063, lng: 135.2918 },
+  'ns-ap-skyview': { lat: 34.4426, lng: 135.2557 },
+};
+
 const RAW_NEARBY_FOOD_POOL = {
   'dotonbori-namba': [
     {
@@ -467,6 +601,32 @@ const RAW_NEARBY_FOOD_POOL = {
   ],
 };
 
+function buildFoodBusinessHours(item) {
+  const override = NEARBY_FOOD_HOURS_OVERRIDES[item.id];
+  if (override) {
+    return {
+      is24Hours: Boolean(override.is24Hours),
+      isAlwaysOpen: Boolean(override.isAlwaysOpen),
+      open: override.open || null,
+      close: override.close || null,
+      breaks: Array.isArray(override.breaks) ? override.breaks.map((b) => ({ ...b })) : [],
+    };
+  }
+  const defaultOpen =
+    item.foodCategory === 'cafe'
+      ? '09:00'
+      : item.foodCategory === 'izakaya'
+        ? '17:00'
+        : '11:00';
+  return {
+    is24Hours: false,
+    isAlwaysOpen: false,
+    open: defaultOpen,
+    close: item.closeTime || '22:00',
+    breaks: [],
+  };
+}
+
 export const NEARBY_FOOD_POOL = Object.fromEntries(
   Object.entries(RAW_NEARBY_FOOD_POOL).map(([zone, items]) => [
     zone,
@@ -474,6 +634,8 @@ export const NEARBY_FOOD_POOL = Object.fromEntries(
       ...item,
       zone,
       durationMin: item.durationMin || DEFAULT_CATEGORY_DURATION[item.foodCategory] || 60,
+      coords: item.coords || NEARBY_ITEM_COORDS[item.id] || null,
+      businessHours: item.businessHours || buildFoodBusinessHours(item),
     })),
   ]),
 );
@@ -912,6 +1074,9 @@ export const NEARBY_SIGHTSEEING_POOL = Object.fromEntries(
       ...item,
       zone,
       durationMin: item.durationMin || 50,
+      coords: item.coords || NEARBY_ITEM_COORDS[item.id] || null,
+      businessHours:
+        item.businessHours || parseOpenHoursTextToBusinessHours(item.openHours || '', item.closeTime || ''),
     })),
   ]),
 );
@@ -1356,6 +1521,7 @@ export const TRIP_DATA = {
           time: '18:30',
           durationMin: 30,
           closeTime: '21:00',
+          businessHours: { open: '11:00', close: '21:00', breaks: [] },
           zone: 'dotonbori-namba',
           coords: { lat: 34.6691, lng: 135.5023 },
           isFixedTime: false,
@@ -1418,6 +1584,7 @@ export const TRIP_DATA = {
               signature: '무료 옥상 야경 정원 산책',
               estimatedJpy: 0,
               closeTime: '23:00',
+              businessHours: { open: '10:00', close: '23:00', breaks: [] },
               tip: '줄 설 필요 없이 시원한 야경 산책 후 도톤보리로 이동.',
               mapQuery: 'Namba Parks Garden Osaka',
             },
@@ -1431,6 +1598,7 @@ export const TRIP_DATA = {
               signature: '이끼 부처·전통 골목 산책 & 글리코상 인증샷',
               estimatedJpy: 0,
               closeTime: '23:30',
+              businessHours: { is24Hours: true, isAlwaysOpen: true, open: null, close: null, breaks: [] },
               tip: '크루즈 대신 도톤보리 골목과 글리코상 야경을 여유롭게 둘러보기 좋음.',
               mapQuery: 'Hozenji Temple Osaka',
             },
@@ -1441,6 +1609,7 @@ export const TRIP_DATA = {
           time: '19:10',
           durationMin: 60,
           closeTime: '22:00',
+          businessHours: { open: '11:00', close: '22:00', breaks: [{ start: '15:00', end: '17:00' }] },
           peakNote: '피크 18:30~20:00 대기 30~50분',
           holidayNote: '월요일 휴무 · 라스트오더 21:30',
           category: '먹방',
@@ -1506,6 +1675,7 @@ export const TRIP_DATA = {
               signature: '도톤보리 야키 · 돈페이야키 · 생맥주 3인',
               estimatedJpy: 7800,
               closeTime: '22:30',
+              businessHours: { open: '11:00', close: '22:30', breaks: [] },
               peakNote: '피크 19:00 대기 15~25분',
               tip: '층수가 넓어 남자 3명 좌석 배정이 가장 수월한 편.',
               mapQuery: 'Chibo Dotonbori Osaka',
@@ -1521,6 +1691,7 @@ export const TRIP_DATA = {
               signature: '야마이모(마) 야키 · 모던야키 3인',
               estimatedJpy: 6900,
               closeTime: '21:30',
+              businessHours: { open: '11:00', close: '21:30', breaks: [] },
               peakNote: '피크 18:30~20:00 대기 30분+',
               holidayNote: '목요일 휴무',
               tip: '2층 철판 테이블이 있어 3인 식사가 편함.',
@@ -1533,6 +1704,7 @@ export const TRIP_DATA = {
           time: '20:15',
           durationMin: 40,
           closeTime: '21:00',
+          businessHours: { open: '10:30', close: '21:00', breaks: [] },
           peakNote: '20:00 전후 줄 10~15분',
           holidayNote: '21:00 마감 · 재료소진 주의',
           category: '간식',
@@ -1598,6 +1770,7 @@ export const TRIP_DATA = {
               signature: '대왕 문어 타코야키 3인 세트',
               estimatedJpy: 2700,
               closeTime: '22:00',
+              businessHours: { open: '11:00', close: '22:00', breaks: [] },
               tip: '실내 좌석이 있어 서서 먹기 싫을 때 좋음.',
               mapQuery: 'Kukuru Dotonbori Honten Osaka',
             },
@@ -1612,6 +1785,7 @@ export const TRIP_DATA = {
               signature: '육수 타코야키(차푸차푸) & 파 토핑 3인',
               estimatedJpy: 2400,
               closeTime: '22:00',
+              businessHours: { open: '11:00', close: '22:00', breaks: [] },
               tip: '줄이 상대적으로 짧고 바로 먹을 공간이 있음.',
               mapQuery: 'Akaoni Takoyaki Dotonbori Osaka',
             },
@@ -1633,6 +1807,7 @@ export const TRIP_DATA = {
           time: '09:45',
           durationMin: 75,
           closeTime: '17:00',
+          businessHours: { open: '09:00', close: '17:00', breaks: [] },
           zone: 'castle',
           coords: { lat: 34.6873, lng: 135.5262 },
           isFixedTime: false,
@@ -1693,6 +1868,7 @@ export const TRIP_DATA = {
               signature: '10층 오사카성 파노라마 뷰 + 역사 전시 3인',
               estimatedJpy: 1800,
               closeTime: '17:00',
+              businessHours: { open: '09:30', close: '17:00', breaks: [] },
               tip: '실내가 따뜻하고 오사카성 전경 사진 스팟이 뛰어남.',
               mapQuery: 'Osaka Museum of History',
             },
@@ -1706,6 +1882,7 @@ export const TRIP_DATA = {
               signature: '릴로 커피 로스터스 드립커피 + 동네 산책 3인',
               estimatedJpy: 3000,
               closeTime: '22:00',
+              businessHours: { open: '09:00', close: '22:00', breaks: [] },
               tip: '지하철 이동 없이 헨나 호텔 주변에서 천천히 오전 시간을 보내기 좋음.',
               mapQuery: 'LiLo Coffee Roasters Osaka',
             },
@@ -1716,6 +1893,7 @@ export const TRIP_DATA = {
           time: '11:15',
           durationMin: 75,
           closeTime: '15:00',
+          businessHours: { open: '11:00', close: '22:00', breaks: [{ start: '15:00', end: '17:00' }] },
           peakNote: '12:00~13:30 피크(11:15 오픈런 여유)',
           holidayNote: '12:30까지 여유 식사 후 13:00 병원 이동',
           category: '먹방',
@@ -1781,6 +1959,7 @@ export const TRIP_DATA = {
               signature: '모둠 회전초밥 3인 (부담 없는 점심)',
               estimatedJpy: 7800,
               closeTime: '22:00',
+              businessHours: { open: '11:00', close: '22:00', breaks: [] },
               tip: '양 조절이 쉽고 속이 편해 병원 방문 전 점심으로 아주 좋음.',
               mapQuery: 'Daiki Suisan Shinsaibashi Osaka',
             },
@@ -1795,6 +1974,7 @@ export const TRIP_DATA = {
               signature: '돈코츠 라멘 3인 (빠른 식사)',
               estimatedJpy: 4200,
               closeTime: '23:00',
+              businessHours: { open: '10:00', close: '23:00', breaks: [] },
               tip: '대기·식사 시간이 짧아 병원 시간 여유 확보에 유리함.',
               mapQuery: 'Ichiran Shinsaibashi Osaka',
             },
@@ -1934,6 +2114,7 @@ export const TRIP_DATA = {
           time: '16:15',
           durationMin: 90,
           closeTime: '22:00',
+          businessHours: { open: '09:30', close: '22:30', breaks: [] },
           zone: 'umeda',
           coords: { lat: 34.7053, lng: 135.4897 },
           isFixedTime: false,
@@ -1996,6 +2177,7 @@ export const TRIP_DATA = {
               signature: '붉은 대관람차 3인 탑승 (1인 ¥600)',
               estimatedJpy: 1800,
               closeTime: '22:45',
+              businessHours: { open: '11:00', close: '22:45', breaks: [] },
               tip: '이동 거리가 짧고 난바로 내려가기 전에 가볍게 즐기기 좋음.',
               mapQuery: 'HEP FIVE Ferris Wheel Osaka',
             },
@@ -2009,6 +2191,7 @@ export const TRIP_DATA = {
               signature: '츠텐카쿠 거리 + 쿠시카츠·생맥주 3인',
               estimatedJpy: 8100,
               closeTime: '21:30',
+              businessHours: { open: '11:00', close: '21:30', breaks: [] },
               tip: '우메다 대신 남쪽 신세카이에서 튀김과 맥주로 가볍게 1차 즐기기 좋음.',
               mapQuery: 'Kushikatsu Daruma Shinsekai Sohonten Osaka',
             },
@@ -2019,6 +2202,7 @@ export const TRIP_DATA = {
           time: '18:30',
           durationMin: 90,
           closeTime: '22:00',
+          businessHours: { open: '17:00', close: '22:00', breaks: [] },
           peakNote: '18:30~20:30 만석 주의(예약 또는 대안 활용)',
           holidayNote: '월요일 휴무 · 라스트오더 21:30',
           category: '먹방',
@@ -2084,6 +2268,7 @@ export const TRIP_DATA = {
               signature: '프리미엄 야키니쿠 3인 세트/무한리필 + 음료',
               estimatedJpy: 16500,
               closeTime: '23:00',
+              businessHours: { open: '16:00', close: '23:00', breaks: [] },
               tip: '좌석이 많아 3인 입장이 쉽고 양껏 먹기 좋음.',
               mapQuery: 'Yakiniku Rikimaru Dotonbori Osaka',
             },
@@ -2098,6 +2283,7 @@ export const TRIP_DATA = {
               signature: '숯불 꼬치·가라아게·안주 모둠 + 생맥주 3인',
               estimatedJpy: 12000,
               closeTime: '22:30',
+              businessHours: { open: '17:00', close: '22:30', breaks: [] },
               tip: '전통 골목 감성과 가성비 좋은 3인 술자리.',
               mapQuery: 'Hozenji Yokocho Osaka',
             },
@@ -2187,6 +2373,7 @@ export const TRIP_DATA = {
           time: '09:30',
           durationMin: 55,
           closeTime: '11:00',
+          businessHours: { open: '09:00', close: '17:00', breaks: [] },
           peakNote: '10:30 이후 단체 관광객 혼잡',
           holidayNote: '점포별 휴무 상이 · 현금 1,000엔권 준비',
           category: '먹방',
@@ -2264,6 +2451,7 @@ export const TRIP_DATA = {
               signature: '특선 카이센동 3그릇 + 우니/연어 추가',
               estimatedJpy: 7500,
               closeTime: '11:00',
+              businessHours: { open: '06:00', close: '14:00', breaks: [] },
               holidayNote: '수·일 휴장(목 영업) · 오전 마감',
               tip: '구로몬보다 현지식이고 한 그릇으로 든든함.',
               mapQuery: 'Osaka Kizu Wholesale Market',
@@ -2279,6 +2467,7 @@ export const TRIP_DATA = {
               signature: '핫케이크 · 토스트 · 커피 3인 모닝',
               estimatedJpy: 4500,
               closeTime: '11:00',
+              businessHours: { open: '08:00', close: '23:00', breaks: [] },
               tip: '아침 해산물이 부담스러울 때 클래식 킷사텐 모닝.',
               mapQuery: 'Marufuku Coffee Sennichimae Honten Osaka',
             },
@@ -2289,6 +2478,7 @@ export const TRIP_DATA = {
           time: '10:35',
           durationMin: 35,
           closeTime: '11:15',
+          businessHours: { open: '09:00', close: '20:00', breaks: [] },
           deadlineTime: '11:15',
           deadlineType: 'airport',
           peakNote: '갓 구운 줄 15~25분 소요',
@@ -2356,6 +2546,7 @@ export const TRIP_DATA = {
               signature: '부타만(고기만두) · 슈마이 3인',
               estimatedJpy: 3600,
               closeTime: '11:15',
+              businessHours: { open: '10:00', close: '21:30', breaks: [] },
               tip: '리쿠로 줄이 길 때 빠르게 간식·선물로 사기 좋음.',
               mapQuery: '551 Horai Honten Namba Osaka',
             },
@@ -2370,6 +2561,7 @@ export const TRIP_DATA = {
               signature: '일본 과자·사케·기념품 3인 빠른 쇼핑',
               estimatedJpy: 7500,
               closeTime: '11:15',
+              businessHours: { open: '10:00', close: '21:00', breaks: [] },
               tip: '코인라커 바로 위라 11:30 열차 직전까지 안전하게 쇼핑 가능.',
               mapQuery: 'Namba CITY Osaka',
             },

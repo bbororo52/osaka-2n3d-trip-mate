@@ -773,6 +773,148 @@ export function formatDistanceLabel(meters) {
   return `${km}km · 이동 약 ${transitMin}분`;
 }
 
+export function getJstTimeParts(now = Date.now()) {
+  const rawMs = now instanceof Date ? now.getTime() : Number(now);
+  const safeMs = Number.isFinite(rawMs) ? rawMs : Date.now();
+  const jst = new Date(safeMs + 9 * 60 * 60 * 1000);
+  const hours = jst.getUTCHours();
+  const minutes = jst.getUTCMinutes();
+  return {
+    hours,
+    minutes,
+    totalMinutes: hours * 60 + minutes,
+    dayOfWeek: jst.getUTCDay(),
+    hhmm: `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`,
+  };
+}
+
+export function sanitizeBusinessHours(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.is24Hours) {
+    return {
+      is24Hours: true,
+      isAlwaysOpen: Boolean(raw.isAlwaysOpen),
+      open: null,
+      close: null,
+      breaks: [],
+    };
+  }
+  const open = typeof raw.open === 'string' && parseTimeToMinutes(raw.open) !== null ? raw.open.trim().padStart(5, '0') : '';
+  const close = typeof raw.close === 'string' && parseTimeToMinutes(raw.close) !== null ? raw.close.trim().padStart(5, '0') : '';
+  if (!open || !close) return null;
+  const breaks = Array.isArray(raw.breaks)
+    ? raw.breaks
+        .filter((b) => b && parseTimeToMinutes(b.start) !== null && parseTimeToMinutes(b.end) !== null)
+        .map((b) => ({ start: String(b.start).trim().padStart(5, '0'), end: String(b.end).trim().padStart(5, '0') }))
+    : [];
+  return {
+    is24Hours: false,
+    isAlwaysOpen: false,
+    open,
+    close,
+    breaks,
+  };
+}
+
+function resolveFallbackBusinessHours(target) {
+  if (!target || typeof target !== 'object') return null;
+  const openHours = typeof target.openHours === 'string' ? target.openHours.trim() : '';
+  if (openHours) {
+    if (/(진에어|체크인|예약\s*확정|출발\s*목표|진료\s*완료)/.test(openHours)) {
+      return null;
+    }
+    const rangeMatch = openHours.match(/(\d{1,2}:\d{2})\s*[~-]\s*(\d{1,2}:\d{2})/);
+    if (rangeMatch) {
+      return sanitizeBusinessHours({ open: rangeMatch[1], close: rangeMatch[2], breaks: [] });
+    }
+    if (openHours.includes('24시간') || openHours.includes('상시')) {
+      return sanitizeBusinessHours({ is24Hours: true, isAlwaysOpen: !openHours.includes('24시간') });
+    }
+  }
+  const openTime = typeof target.openTime === 'string' ? target.openTime.trim() : '';
+  const closeTime = typeof target.closeTime === 'string' ? target.closeTime.trim() : '';
+  if (openTime && closeTime) {
+    return sanitizeBusinessHours({ open: openTime, close: closeTime, breaks: [] });
+  }
+  return null;
+}
+
+export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMin = 60 } = {}) {
+  const bh = sanitizeBusinessHours(target?.businessHours) || resolveFallbackBusinessHours(target);
+  if (!bh) return null;
+
+  const jst = getJstTimeParts(now);
+  const nowMin = jst.totalMinutes;
+
+  if (bh.is24Hours || (bh.open === '00:00' && bh.close === '24:00')) {
+    const label = bh.isAlwaysOpen ? '🟢 상시 개방' : '🟢 24시간 영업';
+    const detail = bh.isAlwaysOpen ? '상시 개방' : '24시간 영업';
+    return {
+      status: 'open-24h',
+      label,
+      tone: 'open',
+      detail,
+      jstTime: jst.hhmm,
+    };
+  }
+
+  const openMin = parseTimeToMinutes(bh.open);
+  const closeMin = parseTimeToMinutes(bh.close);
+  if (openMin === null || closeMin === null) return null;
+
+  let activeNowMin = null;
+  if (nowMin >= openMin && nowMin < closeMin) {
+    activeNowMin = nowMin;
+  } else if (closeMin > 1440 && nowMin < closeMin - 1440) {
+    activeNowMin = nowMin + 1440;
+  }
+
+  if (activeNowMin !== null) {
+    for (const brk of bh.breaks) {
+      const bStart = parseTimeToMinutes(brk.start);
+      const bEnd = parseTimeToMinutes(brk.end);
+      if (bStart !== null && bEnd !== null && activeNowMin >= bStart && activeNowMin < bEnd) {
+        return {
+          status: 'break',
+          label: `☕ 브레이크타임 (~${brk.end})`,
+          tone: 'break',
+          detail: `브레이크타임 ${brk.start}~${brk.end} · ${brk.end} 재오픈`,
+          jstTime: jst.hhmm,
+          reopenTime: brk.end,
+        };
+      }
+    }
+    const remainMin = closeMin - activeNowMin;
+    if (remainMin <= closingSoonMin) {
+      return {
+        status: 'closing-soon',
+        label: `⏳ 마감 임박 (~${bh.close})`,
+        tone: 'closing',
+        detail: `마감까지 약 ${remainMin}분 (~${bh.close})`,
+        jstTime: jst.hhmm,
+        minutesUntilClose: remainMin,
+      };
+    }
+    return {
+      status: 'open',
+      label: '🟢 영업 중',
+      tone: 'open',
+      detail: `영업 중 (~${bh.close})`,
+      jstTime: jst.hhmm,
+      minutesUntilClose: remainMin,
+    };
+  }
+
+  const isBeforeOpen = nowMin < openMin;
+  return {
+    status: 'closed',
+    label: isBeforeOpen ? `🕒 영업 전 (${bh.open}~)` : '🔴 영업 종료',
+    tone: 'closed',
+    detail: `영업시간 ${bh.open}~${bh.close}`,
+    jstTime: jst.hhmm,
+  };
+}
+
 export function getSpotCoords(spot, tripData = null) {
   if (isValidCoord(spot?.coords)) {
     return { lat: Number(spot.coords.lat), lng: Number(spot.coords.lng) };
@@ -1373,6 +1515,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     coords: getSpotCoords(spot, tripData),
     isFixedTime: Boolean(spot.isFixedTime),
     closeTime: c.activeCloseTime,
+    businessHours: sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours),
+    sourceRecoId: typeof spot.sourceRecoId === 'string' ? spot.sourceRecoId : '',
     deadlineTime: activeDeadlineTime,
     deadlineType: activeDeadlineType,
     peakNote: c.peakNote,
@@ -3607,20 +3751,49 @@ function normalizeCustomSpot(rawSpot, dayId, fallbackIdx = 0) {
     transitFromPrev: '',
     planBs: [],
     isCustomAdded: true,
+    sourceRecoId: typeof rawSpot.sourceRecoId === 'string' ? rawSpot.sourceRecoId.trim() : '',
+    businessHours: sanitizeBusinessHours(rawSpot.businessHours),
   };
 }
 
 export function addCustomAddedSpot(
   state,
   dayId,
-  { name, spotType = 'restaurant', time = '', durationMin = 45, estimatedJpy = 0, mapQuery = '', area = '', zone = '', signature = '', tip = '' } = {},
+  {
+    name,
+    spotType = 'restaurant',
+    time = '',
+    durationMin = 45,
+    estimatedJpy = 0,
+    mapQuery = '',
+    area = '',
+    zone = '',
+    signature = '',
+    tip = '',
+    sourceRecoId = '',
+    businessHours = null,
+  } = {},
 ) {
   const targetDayId = typeof dayId === 'string' ? dayId.trim() : '';
   if (!targetDayId) return state;
 
   const id = `custom-${targetDayId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const spot = normalizeCustomSpot(
-    { id, name, spotType, time, durationMin, estimatedJpy, mapQuery, area, zone, signature, tip },
+    {
+      id,
+      name,
+      spotType,
+      time,
+      durationMin,
+      estimatedJpy,
+      mapQuery,
+      area,
+      zone,
+      signature,
+      tip,
+      sourceRecoId,
+      businessHours,
+    },
     targetDayId,
     0,
   );
@@ -9372,6 +9545,59 @@ export function resolveDecemberWeatherAdvice(weatherData, tripData, { forceRain 
   };
 }
 
+export function getIndoorAlternativeForSpot(spotId, tripData) {
+  if (!spotId || typeof spotId !== 'string') return null;
+  const alts = Array.isArray(tripData?.decemberWeatherGuide?.indoorAlternatives)
+    ? tripData.decemberWeatherGuide.indoorAlternatives
+    : [];
+  return alts.find((item) => item && item.spotId === spotId) || null;
+}
+
+export function applyAllIndoorAlternatives(state, tripData) {
+  const alts = Array.isArray(tripData?.decemberWeatherGuide?.indoorAlternatives)
+    ? tripData.decemberWeatherGuide.indoorAlternatives
+    : [];
+  const completed = new Set(Array.isArray(state?.completedSpotIds) ? state.completedSpotIds : []);
+  const skipped = new Set(Array.isArray(state?.skippedSpotIds) ? state.skippedSpotIds : []);
+  let nextState = state;
+  let appliedCount = 0;
+
+  for (const alt of alts) {
+    if (!alt || !alt.spotId) continue;
+    if (completed.has(alt.spotId) || skipped.has(alt.spotId)) continue;
+    const currentCustom = nextState?.customSpotOverrides?.[alt.spotId];
+    if (currentCustom && currentCustom.name === alt.name) continue;
+    nextState = setCustomSpot(nextState, alt.spotId, {
+      name: alt.name,
+      area: alt.area || '',
+      mapQuery: alt.mapQuery || alt.name,
+      tip: alt.tip || '',
+    });
+    appliedCount += 1;
+  }
+
+  return { state: nextState, appliedCount };
+}
+
+export function restoreOutdoorSpotsFromIndoor(state, tripData) {
+  const alts = Array.isArray(tripData?.decemberWeatherGuide?.indoorAlternatives)
+    ? tripData.decemberWeatherGuide.indoorAlternatives
+    : [];
+  let nextState = state;
+  let restoredCount = 0;
+
+  for (const alt of alts) {
+    if (!alt || !alt.spotId) continue;
+    const currentCustom = nextState?.customSpotOverrides?.[alt.spotId];
+    if (currentCustom && currentCustom.name === alt.name) {
+      nextState = clearCustomSpot(nextState, alt.spotId);
+      restoredCount += 1;
+    }
+  }
+
+  return { state: nextState, restoredCount };
+}
+
 export const BOOKING_FORM_DRAFT_STORAGE_KEY_PREFIX = 'osaka-trip-mate-form-drafts-v1';
 export const BOOKING_DRAFT_FORM_TYPES = Object.freeze([
   'wizard-flight-setup',
@@ -9792,11 +10018,94 @@ export function resolveNearbyContext(
   };
 }
 
+function estimateDistanceMetersFromWalkHint(walkHint = '') {
+  if (typeof walkHint !== 'string' || !walkHint.trim()) return null;
+  const text = walkHint.trim();
+  const shuttleMatch = text.match(/셔틀\s*(\d+)\s*분/);
+  if (shuttleMatch) {
+    return Number(shuttleMatch[1]) * 200;
+  }
+  const walkMinMatch = text.match(/(\d+)\s*분/);
+  if (walkMinMatch) {
+    return Number(walkMinMatch[1]) * 80;
+  }
+  if (/(한가운데|직결|바로\s*앞|스카이빌딩\s*내)/.test(text)) {
+    return 60;
+  }
+  return null;
+}
+
+function normalizePlaceMatchKey(text = '') {
+  if (typeof text !== 'string') return '';
+  return text
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, '')
+    .replace(/[\s·\-_/.,!@#$%^&*]+/g, '')
+    .trim();
+}
+
+function collectScheduledPlaceIndex(tripData, state) {
+  const byRecoId = new Map();
+  const byName = new Map();
+  const byMapQuery = new Map();
+
+  const pushEntry = (map, key, dayInfo) => {
+    if (!key) return;
+    const list = map.get(key) || [];
+    if (!list.some((d) => d.dayId === dayInfo.dayId)) {
+      list.push(dayInfo);
+      map.set(key, list);
+    }
+  };
+
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  for (const day of days) {
+    const dayInfo = { dayId: day.id, dayShortLabel: day.shortLabel || day.id };
+    const evaluated = evaluateDaySchedule(day, state, tripData);
+    for (const spot of evaluated?.spots || []) {
+      if (!spot || spot.skipped) continue;
+      if (spot.sourceRecoId) {
+        pushEntry(byRecoId, spot.sourceRecoId, dayInfo);
+      }
+      pushEntry(byName, normalizePlaceMatchKey(spot.name), dayInfo);
+      pushEntry(byMapQuery, normalizePlaceMatchKey(spot.mapQuery), dayInfo);
+    }
+  }
+
+  const customMap = state?.customAddedSpots && typeof state.customAddedSpots === 'object' ? state.customAddedSpots : {};
+  for (const [dayId, list] of Object.entries(customMap)) {
+    if (!Array.isArray(list)) continue;
+    const matchedDay = days.find((d) => d.id === dayId);
+    const dayInfo = { dayId, dayShortLabel: matchedDay?.shortLabel || dayId };
+    for (const spot of list) {
+      if (!spot || state?.skippedSpotIds?.includes(spot.id)) continue;
+      if (spot.sourceRecoId) {
+        pushEntry(byRecoId, spot.sourceRecoId, dayInfo);
+      }
+      pushEntry(byName, normalizePlaceMatchKey(spot.name), dayInfo);
+      pushEntry(byMapQuery, normalizePlaceMatchKey(spot.mapQuery), dayInfo);
+    }
+  }
+
+  return { byRecoId, byName, byMapQuery };
+}
+
 export function getNearbyRecommendations(
   tripData,
   state,
-  { anchor = 'destination', kind = 'all', foodCategory = 'all', userCoords = null, spotId = null, zone = null } = {},
+  {
+    anchor = 'destination',
+    kind = 'all',
+    foodCategory = 'all',
+    userCoords = null,
+    spotId = null,
+    zone = null,
+    sortBy = 'distance',
+    now = null,
+  } = {},
 ) {
+  const effectiveNow = now !== null && now !== undefined ? now : Date.now();
+  const effectiveSort = sortBy === 'default' ? 'default' : 'distance';
   const context = resolveNearbyContext(tripData, state, { anchor, userCoords, spotId, zone });
   const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const foodPool = tripData?.nearbyFoodPool && typeof tripData.nearbyFoodPool === 'object' ? tripData.nearbyFoodPool : {};
@@ -9807,30 +10116,86 @@ export function getNearbyRecommendations(
 
   const rawFoods = Array.isArray(foodPool[context.zone]) ? foodPool[context.zone] : [];
   const rawSights = Array.isArray(sightPool[context.zone]) ? sightPool[context.zone] : [];
+  const scheduledIndex = collectScheduledPlaceIndex(tripData, state);
+  const activeDayId = state?.activeDayId || 'day1';
 
-  const mapItem = (item, itemType) => ({
-    ...item,
-    itemType,
-    zone: item.zone || context.zone,
-    estimatedJpy: Number(item.estimatedJpy || 0),
-    perPersonJpy: Math.round(Number(item.estimatedJpy || 0) / travelerCount),
-    mapUrl: buildGoogleMapsUrl(item.mapQuery || item.name, userCoords),
-  });
+  const mapItem = (item, itemType, sourceIndex) => {
+    const hasExactCoords = isValidCoord(context.originCoords) && isValidCoord(item.coords);
+    const exactMeters = hasExactCoords ? calculateDistanceMeters(context.originCoords, item.coords) : null;
+    const estimatedMeters = exactMeters === null ? estimateDistanceMetersFromWalkHint(item.walkHint) : null;
+    const distanceMeters = exactMeters !== null ? exactMeters : estimatedMeters;
+    const isDistanceEstimated = exactMeters === null && estimatedMeters !== null;
+    const distanceLabel = distanceMeters !== null ? formatDistanceLabel(distanceMeters) : '';
 
-  const allFoods = rawFoods.map((item) => mapItem(item, 'food'));
+    const matchedDays = [];
+    const seenDayIds = new Set();
+    const addMatches = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const entry of arr) {
+        if (!seenDayIds.has(entry.dayId)) {
+          seenDayIds.add(entry.dayId);
+          matchedDays.push(entry);
+        }
+      }
+    };
+    addMatches(scheduledIndex.byRecoId.get(item.id));
+    addMatches(scheduledIndex.byName.get(normalizePlaceMatchKey(item.name)));
+    addMatches(scheduledIndex.byMapQuery.get(normalizePlaceMatchKey(item.mapQuery)));
+
+    const addedDayIds = matchedDays.map((d) => d.dayId);
+    const addedDayLabels = matchedDays.map((d) => d.dayShortLabel);
+
+    return {
+      ...item,
+      itemType,
+      _sourceIndex: sourceIndex,
+      zone: item.zone || context.zone,
+      estimatedJpy: Number(item.estimatedJpy || 0),
+      perPersonJpy: Math.round(Number(item.estimatedJpy || 0) / travelerCount),
+      mapUrl: buildGoogleMapsUrl(item.mapQuery || item.name, userCoords),
+      distanceMeters,
+      distanceLabel,
+      isDistanceEstimated,
+      isAdded: addedDayIds.length > 0,
+      addedDayIds,
+      addedDayLabels,
+      addedInActiveDay: addedDayIds.includes(activeDayId),
+      businessStatus: getBusinessHoursStatus(item, effectiveNow),
+    };
+  };
+
+  const sortByDistanceIfNeeded = (list) => {
+    if (effectiveSort !== 'distance') return list;
+    return [...list].sort((a, b) => {
+      const da = a.distanceMeters !== null ? a.distanceMeters : Infinity;
+      const db = b.distanceMeters !== null ? b.distanceMeters : Infinity;
+      if (da !== db) return da - db;
+      return a._sourceIndex - b._sourceIndex;
+    });
+  };
+
+  const allFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => mapItem(item, 'food', idx)));
   const foods =
     foodCategory && foodCategory !== 'all'
       ? allFoods.filter((item) => item.foodCategory === foodCategory)
       : allFoods;
-  const sights = rawSights.map((item) => mapItem(item, 'sight'));
+  const sights = sortByDistanceIfNeeded(rawSights.map((item, idx) => mapItem(item, 'sight', idx)));
 
-  const items = kind === 'food' ? foods : kind === 'sight' ? sights : [...foods, ...sights];
+  const items =
+    kind === 'food'
+      ? foods
+      : kind === 'sight'
+        ? sights
+        : sortByDistanceIfNeeded([...foods, ...sights]);
+
   return {
     context,
     foods,
     sights,
     totalFoodCount: allFoods.length,
     totalSightCount: sights.length,
+    sortBy: effectiveSort,
+    jstTime: getJstTimeParts(effectiveNow).hhmm,
     items,
   };
 }

@@ -25,6 +25,7 @@ import {
   applyRecommendedAccommodation,
   applyRecommendedClinic,
   applyYenPaymentToWallet,
+  applyAllIndoorAlternatives,
   buildExternalTranslateLinks,
   buildGoogleMapsUrl,
   calculateDistanceMeters,
@@ -32,6 +33,7 @@ import {
   clearAccommodationInfo,
   clearBookingAttachmentMeta,
   clearClinicBookingInfo,
+  clearCustomSpot,
   clearFlightBookingInfo,
   clearManualNowSpot,
   clearSpotCompletedAt,
@@ -80,10 +82,13 @@ import {
   generateSyncRoomCode,
   getAdjacentDayId,
   getAfterSpotShiftSummary,
+  getBusinessHoursStatus,
   getDayAllSpots,
   getDayExecutionSummary,
   getEmergencySosContacts,
   getFlightAttachments,
+  getIndoorAlternativeForSpot,
+  getJstTimeParts,
   getNearbyFoodCategories,
   getNearbyFoodOptions,
   getNearbyRecommendations,
@@ -145,6 +150,7 @@ import {
   resolveSpotView,
   resolveTranslateEndpoint,
   resolveTripDestination,
+  restoreOutdoorSpotsFromIndoor,
   sanitizeSyncEndpointUrl,
   sanitizeSyncRoomCode,
   selectPlanB,
@@ -281,6 +287,8 @@ let translatorUiState = {
 let activeSpeechRecognizer = null;
 let editingExpenseId = null;
 let isCompactView = true;
+let nowDetailsExpanded = false;
+const openNearbyItemDetails = new Set();
 const expandedPastDays = new Set();
 const expandedCompletedChecklists = new Set();
 const pendingOpenDetailsKeys = new Set();
@@ -325,6 +333,7 @@ let nearbyRecoUiState = {
   anchor: 'destination',
   kind: 'all',
   foodCategory: 'all',
+  sortBy: 'distance',
   spotId: null,
   zone: null,
 };
@@ -2403,38 +2412,46 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   return `
     <section class="now-card ${nowTiming.isOverdue ? 'is-overdue' : ''} ${isEnteringNow ? 'is-entering' : ''}" aria-label="지금 갈 다음 스팟">
       <div class="now-top">
-        <span class="now-pill">지금 순서 · ${escapeHtml(dayShortLabel)} (${escapeHtml(dayDateLabel)})</span>
+        <span class="now-pill">지금 · ${escapeHtml(dayShortLabel)}</span>
         <div class="input-row" style="gap:6px;">
-          ${nowDayExec.currentSpotOrder ? `<span class="badge">${escapeHtml(dayShortLabel)} ${nowDayExec.currentSpotOrder}/${nowDayExec.activeTotal}</span>` : ''}
-          ${nowInfo.isManualNow ? '<span class="badge badge-accent">수동 지정</span>' : ''}
           ${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연</span>' : ''}
           <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)}</span>
         </div>
       </div>
-      ${nowProgressHtml}
       <h2 class="now-name">${escapeHtml(resolved.name)}</h2>
-      <div class="now-countdown-box ${countdownVariant}" aria-live="polite">
-        <div class="now-countdown-main">⏱️ ${escapeHtml(countdownMainText)}</div>
-        ${milestonesHtml}
-      </div>
-      <p class="small muted" style="margin:6px 0 0;">🚇 ${escapeHtml(resolved.transitFromPrev)} · ${travelerCount}인 예상 ${formatJpy(resolved.estimatedJpy)}</p>
-      ${nowTimetableHtml}
       ${
         resolved.warnings.length > 0
           ? `<div class="spot-conflict-box ${escapeHtml(resolved.conflictLevel)}">⚠️ ${escapeHtml(resolved.warnings.map((w) => `${w.label} (${w.detail})`).join(' · '))}</div>`
           : ''
       }
+      ${renderRainySpotAltStripHtml(resolved, activeData)}
       <div class="now-actions">
         <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 방문 완료</button>
         <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
-        <button type="button" class="btn btn-soft" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">자세히</button>
+        <button type="button" class="btn btn-soft" data-action="toggle-now-details" aria-expanded="${String(nowDetailsExpanded)}" aria-controls="now-more-panel">${nowDetailsExpanded ? '접기 ▲' : '자세히 ▾'}</button>
       </div>
-      ${nowShiftBarHtml}
-      ${
-        nowInfo.isManualNow
-          ? '<button type="button" class="btn btn-sm btn-ghost now-auto-reset-btn" data-action="clear-now-spot">↺ 자동 순서로 복귀</button>'
-          : ''
-      }
+      <div class="now-more-panel ${nowDetailsExpanded ? '' : 'hidden'}" id="now-more-panel" aria-hidden="${String(!nowDetailsExpanded)}">
+        <div class="now-more-meta">
+          ${nowDayExec.currentSpotOrder ? `<span class="badge">${escapeHtml(dayShortLabel)} ${nowDayExec.currentSpotOrder}/${nowDayExec.activeTotal} (${escapeHtml(dayDateLabel)})</span>` : ''}
+          ${nowInfo.isManualNow ? '<span class="badge badge-accent">수동 지정</span>' : ''}
+        </div>
+        ${nowProgressHtml}
+        <div class="now-countdown-box ${countdownVariant}" aria-live="polite">
+          <div class="now-countdown-main">⏱️ ${escapeHtml(countdownMainText)}</div>
+          ${milestonesHtml}
+        </div>
+        <p class="small muted" style="margin:6px 0 0;">🚇 ${escapeHtml(resolved.transitFromPrev)} · ${travelerCount}인 예상 ${formatJpy(resolved.estimatedJpy)}</p>
+        ${nowTimetableHtml}
+        ${nowShiftBarHtml}
+        <div class="now-more-footer">
+          <button type="button" class="btn btn-sm btn-soft" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">🗓️ 전체 일정에서 보기</button>
+          ${
+            nowInfo.isManualNow
+              ? '<button type="button" class="btn btn-sm btn-ghost now-auto-reset-btn" data-action="clear-now-spot">↺ 자동 순서로 복귀</button>'
+              : ''
+          }
+        </div>
+      </div>
     </section>
   `;
 }
@@ -2550,24 +2567,19 @@ function renderPwaGpsBannerHtml() {
   if (pwaInstallDismissed && !showGpsBtn) return '';
 
   return `
-    <section class="pwa-gps-banner" aria-label="앱 설치 및 GPS 자동 알림 설정">
+    <section class="pwa-gps-banner is-slim" aria-label="앱 설치 및 GPS 자동 알림 설정">
       <div class="pwa-gps-banner-main">
-        <strong class="small">📲 앱 설치 · 📍 GPS 자동 알림</strong>
-        <span class="small muted">${
-          showGpsBtn
-            ? '한 번 켜두면 페이지 열 때마다 자동으로 켜져 도착·근처 맛집 알림을 보내드립니다.'
-            : '홈 화면에 앱(PWA)으로 설치하면 여행 중 더 빠르게 열 수 있습니다.'
-        }</span>
+        <strong class="small">${showGpsBtn ? '📍 GPS 자동 알림' : '📲 홈 화면 앱 설치'}</strong>
       </div>
       <div class="pwa-gps-banner-actions">
         ${
           showGpsBtn
-            ? '<button type="button" class="btn btn-sm btn-primary" data-action="enable-gps-and-alerts">🔔 GPS·알림 자동 켜기</button>'
+            ? '<button type="button" class="btn btn-sm btn-primary" data-action="enable-gps-and-alerts">🔔 자동 켜기</button>'
             : ''
         }
         ${
           showInstallBtn && !pwaInstallDismissed
-            ? '<button type="button" class="btn btn-sm btn-soft" data-action="trigger-pwa-install">📲 앱(PWA) 설치</button>'
+            ? '<button type="button" class="btn btn-sm btn-soft" data-action="trigger-pwa-install">📲 앱 설치</button>'
             : ''
         }
         <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-pwa-install" aria-label="안내 닫기">✕</button>
@@ -2596,7 +2608,7 @@ function renderNearbyZoneAlertBannerHtml() {
   `;
 }
 
-function renderNearbyRecommendationsCard(activeData, currentDay) {
+function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.now()) {
   const dest = activeData?.destination || resolveTripDestination(state);
   if (dest && dest.isOsaka === false) {
     return '';
@@ -2608,6 +2620,8 @@ function renderNearbyRecommendationsCard(activeData, currentDay) {
     userCoords: gpsState.coords,
     spotId: nearbyRecoUiState.spotId,
     zone: nearbyRecoUiState.zone,
+    sortBy: nearbyRecoUiState.sortBy,
+    now: nowMs,
   });
   const ctx = reco.context || {};
   const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
@@ -2643,28 +2657,59 @@ function renderNearbyRecommendationsCard(activeData, currentDay) {
                 ? `영업 ~${item.closeTime}`
                 : ''
               : item.openHours || item.bestTime || '';
+            const bizBadgeHtml = item.businessStatus
+              ? `<span class="badge biz-status-badge is-${escapeHtml(item.businessStatus.tone)}" data-biz-status="${escapeHtml(item.businessStatus.status)}" title="현지(JST) ${escapeHtml(item.businessStatus.jstTime)} · ${escapeHtml(item.businessStatus.detail)}">${escapeHtml(item.businessStatus.label)}</span>`
+              : '';
+            const addedBadgeHtml = item.isAdded
+              ? `<span class="badge badge-matcha nearby-added-badge">✓ 추가됨${
+                  item.addedDayLabels?.length ? ` (${escapeHtml(item.addedDayLabels.join('·'))})` : ''
+                }</span>`
+              : '';
+            const distanceText = item.distanceLabel
+              ? `📍 ${item.isDistanceEstimated ? '약 ' : ''}${item.distanceLabel}`
+              : item.walkHint || '';
             const mapLinkAttrs = renderMapLinkAttributes({
               name: item.name,
               address: item.area || '',
               mapQuery: item.mapQuery || item.name,
               area: item.area || '',
             });
+            const addBtnHtml = item.addedInActiveDay
+              ? `<button type="button" class="btn btn-sm btn-matcha" disabled aria-disabled="true">✓ ${escapeHtml(activeDayLabel)} 추가됨</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" data-action="add-nearby-reco-to-day" data-item-type="${escapeHtml(item.itemType)}" data-item-id="${escapeHtml(item.id)}" data-zone="${escapeHtml(item.zone || ctx.zone)}">${
+                  item.isAdded
+                    ? `➕ ${escapeHtml(activeDayLabel)}에도 추가`
+                    : `➕ ${escapeHtml(activeDayLabel)} 추가`
+                }</button>`;
+            const isItemExpanded = openNearbyItemDetails.has(item.id);
+            const detailHtml = isItemExpanded
+              ? `
+                <div class="nearby-reco-detail">
+                  <div class="nearby-reco-detail-meta">
+                    <span class="badge ${isFood ? 'badge-accent' : 'badge-matcha'}">${escapeHtml(catLabel)}</span>
+                    <span class="small muted">${escapeHtml([item.area, timeLine, priceLabel].filter(Boolean).join(' · '))}</span>
+                  </div>
+                  ${subLine ? `<div class="small">${escapeHtml(subLine)}</div>` : ''}
+                  ${item.tip ? `<div class="small muted">💡 ${escapeHtml(item.tip)}</div>` : ''}
+                </div>
+              `
+              : '';
             return `
-              <article class="nearby-reco-item" data-nearby-item-id="${escapeHtml(item.id)}" data-nearby-item-type="${escapeHtml(item.itemType)}">
+              <article class="nearby-reco-item ${item.isAdded ? 'is-added' : ''}" data-nearby-item-id="${escapeHtml(item.id)}" data-nearby-item-type="${escapeHtml(item.itemType)}" data-nearby-added="${item.isAdded ? 'true' : 'false'}" data-distance-meters="${item.distanceMeters ?? ''}">
                 <div class="nearby-reco-head">
                   <div class="nearby-reco-title-wrap">
-                    <span class="badge ${isFood ? 'badge-accent' : 'badge-matcha'}">${escapeHtml(catLabel)}</span>
                     <strong>${escapeHtml(item.name)}</strong>
+                    ${bizBadgeHtml}
+                    ${addedBadgeHtml}
                   </div>
-                  ${item.walkHint ? `<span class="small muted">${escapeHtml(item.walkHint)}</span>` : ''}
+                  ${distanceText ? `<span class="small muted">${escapeHtml(distanceText)}</span>` : ''}
                 </div>
-                ${subLine ? `<div class="small">${escapeHtml(subLine)}</div>` : ''}
-                <div class="small muted">${escapeHtml([item.area, timeLine, priceLabel].filter(Boolean).join(' · '))}</div>
-                ${item.tip ? `<div class="small muted">💡 ${escapeHtml(item.tip)}</div>` : ''}
                 <div class="nearby-reco-actions">
-                  <a class="btn btn-sm btn-soft" href="${escapeHtml(item.mapUrl)}" ${mapLinkAttrs} target="_blank" rel="noopener noreferrer">🗺️ 구글맵</a>
-                  <button type="button" class="btn btn-sm btn-primary" data-action="add-nearby-reco-to-day" data-item-type="${escapeHtml(item.itemType)}" data-item-id="${escapeHtml(item.id)}" data-zone="${escapeHtml(item.zone || ctx.zone)}">➕ ${escapeHtml(activeDayLabel)} 일정에 추가</button>
+                  <a class="btn btn-sm btn-soft" href="${escapeHtml(item.mapUrl)}" ${mapLinkAttrs} target="_blank" rel="noopener noreferrer">🗺️ 지도</a>
+                  ${addBtnHtml}
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-nearby-item-detail" data-item-id="${escapeHtml(item.id)}" aria-expanded="${String(isItemExpanded)}">${isItemExpanded ? '접기 ▲' : '자세히 ▾'}</button>
                 </div>
+                ${detailHtml}
               </article>
             `;
           })
@@ -2675,7 +2720,7 @@ function renderNearbyRecommendationsCard(activeData, currentDay) {
     <details class="card card-accordion info-card-accordion nearby-reco-card" id="nearby-reco-section" data-section-key="nearby-reco" data-details-key="sched-nearby-reco" aria-label="숙소·목적지 근처 맛집 및 구경거리 추천">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🍽️ 숙소·목적지 근처 맛집 & 볼거리</div>
+          <div class="info-card-summary-title">🍽️ 근처 맛집 & 볼거리</div>
           <div class="info-card-summary-sub">${escapeHtml(ctx.title || '오사카 주변 추천')}</div>
         </div>
         <div class="info-card-summary-right">
@@ -2690,24 +2735,33 @@ function renderNearbyRecommendationsCard(activeData, currentDay) {
           <button type="button" class="btn btn-sm ${ctx.anchor === 'gps' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="gps" aria-pressed="${String(ctx.anchor === 'gps')}">📡 내 위치</button>
           <select class="input nearby-zone-select" data-action="select-nearby-zone" aria-label="권역 직접 선택">${zoneOptionsHtml}</select>
         </div>
-        <p class="small muted" style="margin:4px 0 8px;">${escapeHtml(ctx.subtitle || '')} (${travelerCount}인 기준)</p>
-        <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
-          <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
-          <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집 (${reco.totalFoodCount})</button>
-          <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경하기 좋은 곳 (${reco.totalSightCount})</button>
+        <p class="small muted" style="margin:4px 0 8px;">${escapeHtml(ctx.subtitle || '')} (${travelerCount}인 · 현지 JST ${escapeHtml(reco.jstTime)} 기준)</p>
+        <div class="nearby-filter-sort-row">
+          <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
+            <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
+            <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집 (${reco.totalFoodCount})</button>
+            <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경 (${reco.totalSightCount})</button>
+          </div>
+          <div class="nearby-sort-bar" role="group" aria-label="주변 추천 정렬">
+            <button type="button" class="btn btn-sm ${reco.sortBy === 'distance' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="distance" aria-pressed="${String(reco.sortBy === 'distance')}">📏 거리순</button>
+            <button type="button" class="btn btn-sm ${reco.sortBy === 'default' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="default" aria-pressed="${String(reco.sortBy === 'default')}">✨ 추천순</button>
+          </div>
         </div>
         ${
           nearbyRecoUiState.kind !== 'sight'
             ? `
-              <div class="phrase-filter-bar" role="group" aria-label="맛집 메뉴 필터" style="margin-top:6px;">
-                ${foodCategories
-                  .map(
-                    (cat) => `
-                      <button type="button" class="btn btn-sm ${nearbyRecoUiState.foodCategory === cat.id ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-food-category" data-food-category="${escapeHtml(cat.id)}" aria-pressed="${String(nearbyRecoUiState.foodCategory === cat.id)}">${escapeHtml(cat.icon)} ${escapeHtml(cat.label)}</button>
-                    `,
-                  )
-                  .join('')}
-              </div>
+              <details class="nearby-menu-filter-details" data-details-key="nearby-food-filter">
+                <summary class="small muted">🍽️ 메뉴 종류 필터${nearbyRecoUiState.foodCategory !== 'all' ? ' (적용 중)' : ''} ▾</summary>
+                <div class="phrase-filter-bar" role="group" aria-label="맛집 메뉴 필터" style="margin-top:6px;">
+                  ${foodCategories
+                    .map(
+                      (cat) => `
+                        <button type="button" class="btn btn-sm ${nearbyRecoUiState.foodCategory === cat.id ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-food-category" data-food-category="${escapeHtml(cat.id)}" aria-pressed="${String(nearbyRecoUiState.foodCategory === cat.id)}">${escapeHtml(cat.icon)} ${escapeHtml(cat.label)}</button>
+                      `,
+                    )
+                    .join('')}
+                </div>
+              </details>
             `
             : ''
         }
@@ -2793,6 +2847,111 @@ function renderWeatherGuideCard(activeData) {
         <div class="weather-alt-list">${altsHtml}</div>
       </div>
     </details>
+  `;
+}
+
+function renderRainySpotAltStripHtml(spot, activeData) {
+  if (!weatherUiState.forceRain || !spot || !spot.id) return '';
+  const alt = getIndoorAlternativeForSpot(spot.id, activeData);
+  if (!alt) return '';
+  const currentCustom = state?.customSpotOverrides?.[alt.spotId];
+  const isApplied = Boolean(currentCustom && currentCustom.name === alt.name);
+  return `
+    <div class="rainy-spot-alt-strip" data-rainy-spot-id="${escapeHtml(alt.spotId)}">
+      <span class="small">${
+        isApplied
+          ? `<strong>☔ 실내 적용 중:</strong> ${escapeHtml(alt.name)}`
+          : `<strong>☔ 비 올 때 실내 추천:</strong> ${escapeHtml(alt.name)}`
+      }</span>
+      ${
+        isApplied
+          ? `<button type="button" class="btn btn-sm btn-ghost" data-action="restore-outdoor-spot" data-spot-id="${escapeHtml(alt.spotId)}">☀️ 원래대로</button>`
+          : `<button type="button" class="btn btn-sm btn-primary" data-action="apply-indoor-alt" data-alt-id="${escapeHtml(alt.id)}">☔ 실내로 변경</button>`
+      }
+    </div>
+  `;
+}
+
+function renderRainyModeBarAndPanelHtml(activeData, currentDay) {
+  const dest = activeData?.destination || resolveTripDestination(state);
+  if (dest && dest.isOsaka === false) return '';
+  const alts = Array.isArray(activeData?.decemberWeatherGuide?.indoorAlternatives)
+    ? activeData.decemberWeatherGuide.indoorAlternatives
+    : [];
+  if (alts.length === 0) return '';
+
+  const appliedCount = alts.filter((alt) => {
+    const c = state?.customSpotOverrides?.[alt.spotId];
+    return Boolean(c && c.name === alt.name);
+  }).length;
+  const isRainOn = Boolean(weatherUiState.forceRain);
+
+  const sortedAlts = [...alts].sort((a, b) => {
+    const aDayId = findSpotById(a.spotId)?.day?.id || '';
+    const bDayId = findSpotById(b.spotId)?.day?.id || '';
+    const aCurrent = aDayId === currentDay?.id ? 0 : 1;
+    const bCurrent = bDayId === currentDay?.id ? 0 : 1;
+    return aCurrent - bCurrent;
+  });
+
+  const panelHtml = isRainOn
+    ? `
+      <section class="rainy-mode-panel" aria-label="우천 모드 실내 대안 전환">
+        <div class="rainy-mode-panel-head">
+          <div class="small"><strong>☔ 우천 모드 켜짐</strong> · 야외 일정을 인근 실내 맛집·쇼핑으로 바로 바꿀 수 있습니다.</div>
+          <div class="rainy-mode-panel-actions">
+            <button type="button" class="btn btn-sm btn-primary" data-action="apply-all-indoor-alts">☔ 야외 전체 실내로 전환</button>
+            ${
+              appliedCount > 0
+                ? '<button type="button" class="btn btn-sm btn-ghost" data-action="restore-all-outdoor-spots">☀️ 원래 일정 복원</button>'
+                : ''
+            }
+          </div>
+        </div>
+        <div class="rainy-alt-list">
+          ${sortedAlts
+            .map((alt) => {
+              const found = findSpotById(alt.spotId);
+              const dayLabel = found?.day?.shortLabel || '';
+              const origName = found?.spot?.name || alt.spotId;
+              const currentCustom = state?.customSpotOverrides?.[alt.spotId];
+              const isApplied = Boolean(currentCustom && currentCustom.name === alt.name);
+              const altMapUrl = buildGoogleMapsUrl(alt.mapQuery || alt.name, gpsState.coords);
+              return `
+                <article class="rainy-alt-row ${isApplied ? 'is-applied' : ''}" data-rainy-alt-id="${escapeHtml(alt.id)}">
+                  <div class="rainy-alt-row-head">
+                    <span class="small muted">${escapeHtml(dayLabel ? `${dayLabel} · ` : '')}${escapeHtml(origName)}</span>
+                    ${isApplied ? '<span class="badge badge-matcha">✓ 실내 적용됨</span>' : `<span class="badge">${escapeHtml(alt.area || '실내')}</span>`}
+                  </div>
+                  <strong>🏛️ ${escapeHtml(alt.name)}</strong>
+                  ${alt.tip ? `<div class="small muted">${escapeHtml(alt.tip)}</div>` : ''}
+                  <div class="rainy-alt-row-actions">
+                    <a class="btn btn-sm btn-soft" href="${escapeHtml(altMapUrl)}" ${renderMapLinkAttributes({ name: alt.name, mapQuery: alt.mapQuery || alt.name, area: alt.area || '' })} target="_blank" rel="noopener noreferrer">🗺️ 지도</a>
+                    ${
+                      isApplied
+                        ? `<button type="button" class="btn btn-sm btn-ghost" data-action="restore-outdoor-spot" data-spot-id="${escapeHtml(alt.spotId)}">☀️ 원래대로</button>`
+                        : `<button type="button" class="btn btn-sm btn-primary" data-action="apply-indoor-alt" data-alt-id="${escapeHtml(alt.id)}">☔ 실내로 바꾸기</button>`
+                    }
+                  </div>
+                </article>
+              `;
+            })
+            .join('')}
+        </div>
+      </section>
+    `
+    : '';
+
+  return `
+    <div class="rainy-mode-wrap">
+      <div class="rainy-mode-bar" aria-label="우천 모드 전환">
+        <button type="button" class="btn btn-sm ${isRainOn ? 'btn-primary is-active' : 'btn-soft'} rainy-mode-toggle-btn" data-action="toggle-rain-mode" aria-pressed="${String(isRainOn)}">
+          ${isRainOn ? '☔ 우천 모드 ON · 끄기' : '☔ 비 올 때 · 실내 전환'}
+        </button>
+        ${appliedCount > 0 ? `<span class="badge badge-matcha">실내 ${appliedCount}곳 적용됨</span>` : ''}
+      </div>
+      ${panelHtml}
+    </div>
   `;
 }
 
@@ -2935,6 +3094,7 @@ function renderScheduleTab(summary) {
     const showRichSections = isCompactView ? openSpotDetails.has(r.id) : !collapsedSpotDetails.has(r.id);
     const isClinic = r.costCategory === 'clinic';
     const timing = getSpotTimingStatus(currentDay, r, nowMs);
+    const bizStatus = !r.completed && !r.skipped ? getBusinessHoursStatus(r, nowMs) : null;
     const timeShift = recentTimeShiftDayId === currentDay.id ? recentTimeShifts[r.id] || null : null;
     const spotCoords = r.coords || getSpotCoords(r, activeData);
     const distMeters =
@@ -2972,17 +3132,22 @@ function renderScheduleTab(summary) {
       .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
       .join('');
 
-    const summaryLineParts = [
-      r.area,
-      `약 ${r.durationMin}분`,
-      `예상 ${formatJpy(r.estimatedJpy)}`,
-    ];
-    if (r.actualJpy !== null) {
-      summaryLineParts.push(`실제 ${formatJpy(r.actualJpy)}`);
-    }
-    if (r.note) {
-      summaryLineParts.push('📝 메모');
-    }
+    const compactSummaryLine = r.note ? `${r.area} · 📝` : r.area;
+    const expandedMetaChipsHtml = `
+      <div class="spot-expanded-meta">
+        <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
+        ${r.isFixedTime ? '<span class="badge badge-clinic">고정</span>' : ''}
+        <span class="badge">약 ${r.durationMin}분</span>
+        ${distLabel ? `<span class="badge gps-dist-badge">📍 ${escapeHtml(distLabel)}</span>` : ''}
+        ${
+          timeShift
+            ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
+            : r.isAutoAdjusted
+              ? '<span class="badge badge-accent">자동 재조정</span>'
+              : ''
+        }
+      </div>
+    `;
 
     const headerSummaryTriggerHtml = `
       <button
@@ -2994,8 +3159,6 @@ function renderScheduleTab(summary) {
       >
         <div class="spot-meta">
           ${timeHtml}
-          <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
-          ${r.isFixedTime ? '<span class="badge badge-clinic">고정</span>' : ''}
           ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
           ${
             r.completed
@@ -3005,22 +3168,19 @@ function renderScheduleTab(summary) {
               : ''
           }
           ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
-          ${distLabel ? `<span class="badge gps-dist-badge">📍 ${escapeHtml(distLabel)}</span>` : ''}
-          ${timing.isOverdue ? '<span class="badge badge-danger spot-overdue-badge">⏰ 지연</span>' : ''}
           ${
-            timeShift
-              ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
-              : r.isAutoAdjusted
-                ? '<span class="badge badge-accent">자동 재조정</span>'
-                : ''
+            bizStatus
+              ? `<span class="badge biz-status-badge is-${escapeHtml(bizStatus.tone)}" data-biz-status="${escapeHtml(bizStatus.status)}" title="현지(JST) ${escapeHtml(bizStatus.jstTime)} · ${escapeHtml(bizStatus.detail)}">${escapeHtml(bizStatus.label)}</span>`
+              : ''
           }
+          ${timing.isOverdue ? '<span class="badge badge-danger spot-overdue-badge">⏰ 지연</span>' : ''}
           ${conflictBadgesHtml}
         </div>
         <div class="spot-summary-top">
           <h3 class="spot-name">${escapeHtml(r.name)}</h3>
-          <span class="spot-expand-hint">${showRichSections ? '접기 ▲' : '자세히 ▼'}</span>
+          <span class="spot-expand-hint">${showRichSections ? '접기 ▲' : '자세히 ▾'}</span>
         </div>
-        <p class="spot-summary-line">${escapeHtml(summaryLineParts.join(' · '))}</p>
+        <p class="spot-summary-line">${escapeHtml(compactSummaryLine)}</p>
       </button>
     `;
 
@@ -3123,6 +3283,7 @@ function renderScheduleTab(summary) {
     const expandedBodyHtml = showRichSections
       ? `
         <div class="spot-expanded-body">
+          ${expandedMetaChipsHtml}
           <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
           ${transitOptionsHtml}
           ${
@@ -3215,6 +3376,7 @@ function renderScheduleTab(summary) {
               ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
               : ''
           }
+          ${!r.completed && !r.skipped ? renderRainySpotAltStripHtml(r, activeData) : ''}
           <div class="spot-actions is-simple">
             <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
               ${r.completed ? '✓ 완료됨' : '✓ 완료'}
@@ -3698,10 +3860,10 @@ function renderQuickOnboardingCard(summaryData) {
   const reopenFlightWizardBannerHtml =
     !needsFlightStartWizard && !hasConfiguredFlightBooking(state)
       ? `
-        <section class="first-run-cta-bar" data-section-key="reopen-flight-wizard-bar" aria-label="항공권 입력 다시 열기">
+        <section class="first-run-cta-bar is-slim" data-section-key="reopen-flight-wizard-bar" aria-label="항공권 입력 다시 열기">
           <div class="input-row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="small"><strong>✈️ 항공권이 아직 입력되지 않았습니다.</strong> 여러 장 올려 동시 인식할 수 있습니다.</span>
-            <button type="button" class="btn btn-sm btn-primary" data-action="reopen-flight-wizard">✈️ 항공권 입력하기</button>
+            <span class="small"><strong>✈️ 항공권 미입력</strong></span>
+            <button type="button" class="btn btn-sm btn-primary" data-action="reopen-flight-wizard">입력하기</button>
           </div>
         </section>
       `
@@ -3711,12 +3873,10 @@ function renderQuickOnboardingCard(summaryData) {
     ${renderScheduleTopSummaryHtml(summary)}
     ${renderPwaGpsBannerHtml()}
     ${renderNearbyZoneAlertBannerHtml()}
+    ${renderRainyModeBarAndPanelHtml(activeData, currentDay)}
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
-    ${renderWeatherGuideCard(activeData)}
-    ${renderNearbyRecommendationsCard(activeData, currentDay)}
-    ${setupSummarySectionHtml}
     <details class="card card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
       <summary class="card-accordion-summary">
         <span>🗓️ 전체 일정 보기 (${escapeHtml(currentDay.shortLabel)} · ${escapeHtml(currentDay.dateLabel)})</span>
@@ -3777,6 +3937,9 @@ function renderQuickOnboardingCard(summaryData) {
         </section>
       </div>
     </details>
+    ${renderNearbyRecommendationsCard(activeData, currentDay, nowMs)}
+    ${renderWeatherGuideCard(activeData)}
+    ${setupSummarySectionHtml}
     <details class="schedule-tools-accordion" data-details-key="schedule-tools">
       <summary class="schedule-tools-summary">
         <span>🛠️ 보조 도구 (GPS 거리 · 시각 조정 · 카톡 공지)</span>
@@ -7999,7 +8162,11 @@ document.addEventListener('click', (event) => {
       forceRain: !weatherUiState.forceRain,
     };
     render();
-    showToast(weatherUiState.forceRain ? '☔ 비 예보 시뮬레이션을 켰습니다.' : '☔ 비 예보 시뮬레이션을 껐습니다.');
+    showToast(
+      weatherUiState.forceRain
+        ? '☔ 우천 모드를 켰습니다. 야외 스팟을 인근 실내 맛집·쇼핑으로 바로 바꿀 수 있습니다.'
+        : '☀️ 우천 모드를 껐습니다.',
+    );
     return;
   }
 
@@ -8016,6 +8183,33 @@ document.addEventListener('click', (event) => {
     });
     pendingOpenDetailsKeys.add('sched-full-timeline');
     commitState(nextState, `🌧️ 실내 대체 코스 "${alt.name}"을(를) 일정에 적용했습니다.`, { undoable: true });
+    return;
+  }
+
+  if (action === 'restore-outdoor-spot') {
+    const spotId = actionEl.dataset.spotId || '';
+    if (!spotId) return;
+    const nextState = clearCustomSpot(state, spotId);
+    commitState(nextState, '☀️ 원래 야외 일정으로 복원했습니다.', { undoable: true });
+    return;
+  }
+
+  if (action === 'apply-all-indoor-alts') {
+    const res = applyAllIndoorAlternatives(state, getActiveTripData());
+    if (res.appliedCount > 0) {
+      pendingOpenDetailsKeys.add('sched-full-timeline');
+      commitState(res.state, `☔ 야외 스팟 ${res.appliedCount}곳을 인근 실내 대안으로 전환했습니다.`, { undoable: true });
+    } else {
+      showToast('이미 전환 가능한 실내 대안이 모두 적용되어 있습니다.');
+    }
+    return;
+  }
+
+  if (action === 'restore-all-outdoor-spots') {
+    const res = restoreOutdoorSpotsFromIndoor(state, getActiveTripData());
+    if (res.restoredCount > 0) {
+      commitState(res.state, `☀️ 실내 대안 ${res.restoredCount}곳을 원래 일정으로 복원했습니다.`, { undoable: true });
+    }
     return;
   }
 
@@ -8737,6 +8931,33 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'set-nearby-sort') {
+    nearbyRecoUiState = {
+      ...nearbyRecoUiState,
+      sortBy: actionEl.dataset.sort === 'default' ? 'default' : 'distance',
+    };
+    render();
+    return;
+  }
+
+  if (action === 'toggle-now-details') {
+    nowDetailsExpanded = !nowDetailsExpanded;
+    render();
+    return;
+  }
+
+  if (action === 'toggle-nearby-item-detail') {
+    const itemId = actionEl.dataset.itemId || '';
+    if (!itemId) return;
+    if (openNearbyItemDetails.has(itemId)) {
+      openNearbyItemDetails.delete(itemId);
+    } else {
+      openNearbyItemDetails.add(itemId);
+    }
+    render();
+    return;
+  }
+
   if (action === 'set-nearby-food-category') {
     nearbyRecoUiState = {
       ...nearbyRecoUiState,
@@ -8793,6 +9014,8 @@ document.addEventListener('click', (event) => {
       zone: item.zone || zone,
       signature: item.signature || item.highlight || '',
       tip: item.tip || '',
+      sourceRecoId: item.id,
+      businessHours: item.businessHours || null,
     });
     pendingOpenDetailsKeys.add('sched-full-timeline');
     commitState(
