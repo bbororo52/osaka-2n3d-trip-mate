@@ -1310,6 +1310,63 @@ export function partitionDaySpotsByStatus(evaluatedSpots) {
   };
 }
 
+export function partitionChecklistItemsByStatus(items, checkedItems = []) {
+  const list = Array.isArray(items) ? items : [];
+  const checkedSet =
+    checkedItems instanceof Set
+      ? checkedItems
+      : new Set(Array.isArray(checkedItems) ? checkedItems : []);
+  const activeItems = [];
+  const completedItems = [];
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (checkedSet.has(item.id)) {
+      completedItems.push(item);
+    } else {
+      activeItems.push(item);
+    }
+  }
+
+  const totalCount = activeItems.length + completedItems.length;
+  const completedCount = completedItems.length;
+  const activeCount = activeItems.length;
+  const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+
+  return {
+    activeItems,
+    completedItems,
+    totalCount,
+    activeCount,
+    completedCount,
+    percent,
+  };
+}
+
+export function computePreservedScrollY({
+  prevScrollY = 0,
+  prevAnchorTop = null,
+  nextAnchorTop = null,
+  maxScrollY = Number.POSITIVE_INFINITY,
+  maxDelta = 600,
+} = {}) {
+  const baseY = Number.isFinite(Number(prevScrollY)) ? Math.max(0, Number(prevScrollY)) : 0;
+  let targetY = baseY;
+  if (
+    prevAnchorTop !== null &&
+    nextAnchorTop !== null &&
+    Number.isFinite(Number(prevAnchorTop)) &&
+    Number.isFinite(Number(nextAnchorTop))
+  ) {
+    const delta = Number(nextAnchorTop) - Number(prevAnchorTop);
+    if (Math.abs(delta) > 1 && Math.abs(delta) <= maxDelta) {
+      targetY = Math.max(0, baseY + delta);
+    }
+  }
+  const upper = Number.isFinite(Number(maxScrollY)) ? Math.max(0, Number(maxScrollY)) : targetY;
+  return Math.min(targetY, upper);
+}
+
 export function findNearestSpots(
   tripData,
   state,
@@ -3573,6 +3630,402 @@ export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
       } catch {
         return false;
       }
+    },
+  };
+}
+
+export const PROFILE_META_KEY = 'osaka-trip-mate-profiles-v1';
+export const DEFAULT_PROFILE_ID = 'default';
+export const DEFAULT_PROFILE_NAME = '내 기록';
+
+export function getProfileStorageKey(profileId = DEFAULT_PROFILE_ID, baseStorageKey = STORAGE_KEY) {
+  const cleanId = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!cleanId || cleanId === DEFAULT_PROFILE_ID) {
+    return baseStorageKey;
+  }
+  return `${baseStorageKey}::profile::${cleanId}`;
+}
+
+export function createProfileStorageManager(
+  storageLike,
+  { baseStorageKey = STORAGE_KEY, metaKey = PROFILE_META_KEY } = {},
+) {
+  function sanitizeProfileName(raw) {
+    return typeof raw === 'string' ? raw.trim().slice(0, 20) : '';
+  }
+
+  function sanitizeProfileId(raw) {
+    return typeof raw === 'string' ? raw.trim().slice(0, 48) : '';
+  }
+
+  function defaultMeta(now = null) {
+    return {
+      version: 1,
+      activeProfileId: DEFAULT_PROFILE_ID,
+      profiles: [
+        {
+          id: DEFAULT_PROFILE_ID,
+          name: DEFAULT_PROFILE_NAME,
+          updatedAt: typeof now === 'number' && Number.isFinite(now) ? now : null,
+        },
+      ],
+    };
+  }
+
+  function readRaw(key) {
+    if (!storageLike || typeof storageLike.getItem !== 'function') return null;
+    try {
+      return storageLike.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeRaw(key, value) {
+    if (!storageLike || typeof storageLike.setItem !== 'function') {
+      return { ok: false, error: null };
+    }
+    try {
+      storageLike.setItem(key, value);
+      return { ok: true, error: null };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  }
+
+  function saveMeta(meta) {
+    return writeRaw(metaKey, JSON.stringify(meta));
+  }
+
+  function loadMeta() {
+    if (!storageLike || typeof storageLike.getItem !== 'function') {
+      return {
+        meta: defaultMeta(null),
+        available: false,
+        metaRecovered: false,
+        migratedFromLegacy: false,
+      };
+    }
+
+    const rawMeta = readRaw(metaKey);
+    if (!rawMeta) {
+      const hasLegacy = Boolean(readRaw(baseStorageKey));
+      const meta = defaultMeta(hasLegacy ? Date.now() : null);
+      saveMeta(meta);
+      return {
+        meta,
+        available: true,
+        metaRecovered: false,
+        migratedFromLegacy: hasLegacy,
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(rawMeta);
+      const rawProfiles = Array.isArray(parsed?.profiles) ? parsed.profiles : [];
+      const seen = new Set();
+      const profiles = [];
+      for (const item of rawProfiles) {
+        if (!item || typeof item !== 'object') continue;
+        const id = sanitizeProfileId(item.id);
+        const name = sanitizeProfileName(item.name);
+        if (!id || !name || seen.has(id)) continue;
+        seen.add(id);
+        const updatedAt =
+          typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : null;
+        profiles.push({ id, name, updatedAt });
+        if (profiles.length >= 12) break;
+      }
+
+      if (profiles.length === 0) {
+        const hasLegacy = Boolean(readRaw(baseStorageKey));
+        const meta = defaultMeta(hasLegacy ? Date.now() : null);
+        saveMeta(meta);
+        return {
+          meta,
+          available: true,
+          metaRecovered: true,
+          migratedFromLegacy: hasLegacy,
+        };
+      }
+
+      const candidateActive = sanitizeProfileId(parsed?.activeProfileId);
+      const activeProfileId = profiles.some((p) => p.id === candidateActive)
+        ? candidateActive
+        : profiles[0].id;
+      return {
+        meta: {
+          version: 1,
+          activeProfileId,
+          profiles,
+        },
+        available: true,
+        metaRecovered: false,
+        migratedFromLegacy: false,
+      };
+    } catch {
+      const hasLegacy = Boolean(readRaw(baseStorageKey));
+      const meta = defaultMeta(hasLegacy ? Date.now() : null);
+      saveMeta(meta);
+      return {
+        meta,
+        available: true,
+        metaRecovered: true,
+        migratedFromLegacy: hasLegacy,
+      };
+    }
+  }
+
+  function adapterFor(profileId) {
+    return createStorageAdapter(storageLike, getProfileStorageKey(profileId, baseStorageKey));
+  }
+
+  function findProfile(meta, profileId) {
+    return meta.profiles.find((p) => p.id === profileId) || meta.profiles[0];
+  }
+
+  return {
+    getProfiles() {
+      const { meta, available, metaRecovered, migratedFromLegacy } = loadMeta();
+      return {
+        profiles: meta.profiles.map((p) => ({ ...p })),
+        activeProfileId: meta.activeProfileId,
+        activeProfile: { ...findProfile(meta, meta.activeProfileId) },
+        available,
+        metaRecovered,
+        migratedFromLegacy,
+      };
+    },
+
+    getActiveProfileId() {
+      return loadMeta().meta.activeProfileId;
+    },
+
+    loadActiveState(tripData) {
+      const { meta, metaRecovered, migratedFromLegacy } = loadMeta();
+      const activeProfile = findProfile(meta, meta.activeProfileId);
+      const loadRes = adapterFor(activeProfile.id).loadWithStatus(tripData);
+      return {
+        ...loadRes,
+        profileId: activeProfile.id,
+        profile: { ...activeProfile },
+        profiles: meta.profiles.map((p) => ({ ...p })),
+        metaRecovered,
+        migratedFromLegacy,
+      };
+    },
+
+    saveActiveState(state, { now = Date.now() } = {}) {
+      const { meta } = loadMeta();
+      const saveRes = adapterFor(meta.activeProfileId).saveWithStatus(state);
+      if (saveRes.ok) {
+        const nextProfiles = meta.profiles.map((p) =>
+          p.id === meta.activeProfileId ? { ...p, updatedAt: now } : p,
+        );
+        const nextMeta = { ...meta, profiles: nextProfiles };
+        saveMeta(nextMeta);
+        const activeProfile = findProfile(nextMeta, nextMeta.activeProfileId);
+        return {
+          ...saveRes,
+          profileId: nextMeta.activeProfileId,
+          profile: { ...activeProfile },
+          profiles: nextProfiles.map((p) => ({ ...p })),
+        };
+      }
+      const activeProfile = findProfile(meta, meta.activeProfileId);
+      return {
+        ...saveRes,
+        profileId: meta.activeProfileId,
+        profile: { ...activeProfile },
+        profiles: meta.profiles.map((p) => ({ ...p })),
+      };
+    },
+
+    switchProfile(profileId, tripData) {
+      const cleanId = sanitizeProfileId(profileId);
+      const { meta } = loadMeta();
+      const target = meta.profiles.find((p) => p.id === cleanId);
+      if (!target) {
+        return {
+          ok: false,
+          reason: 'not-found',
+          profiles: meta.profiles.map((p) => ({ ...p })),
+        };
+      }
+      const nextMeta = {
+        ...meta,
+        activeProfileId: target.id,
+      };
+      saveMeta(nextMeta);
+      const loadRes = adapterFor(target.id).loadWithStatus(tripData);
+      return {
+        ok: true,
+        ...loadRes,
+        profileId: target.id,
+        profile: { ...target },
+        profiles: nextMeta.profiles.map((p) => ({ ...p })),
+      };
+    },
+
+    createProfile(name, tripData, { copyFromState = null, now = Date.now() } = {}) {
+      const cleanName = sanitizeProfileName(name);
+      if (!cleanName) {
+        return {
+          ok: false,
+          reason: 'empty-name',
+          message: '사람 이름을 입력해 주세요.',
+        };
+      }
+      const { meta } = loadMeta();
+      if (meta.profiles.length >= 12) {
+        return {
+          ok: false,
+          reason: 'limit',
+          message: '프로필은 최대 12명까지 추가할 수 있습니다.',
+        };
+      }
+      const duplicate = meta.profiles.some(
+        (p) => p.name.trim().toLowerCase() === cleanName.toLowerCase(),
+      );
+      if (duplicate) {
+        return {
+          ok: false,
+          reason: 'duplicate-name',
+          message: '이미 같은 이름의 프로필이 있습니다.',
+        };
+      }
+
+      let newId = `p-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      while (meta.profiles.some((p) => p.id === newId)) {
+        newId = `p-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      }
+
+      const initialState = copyFromState
+        ? importStateJson(exportStateJson(copyFromState), tripData)
+        : createInitialState(tripData);
+
+      const saveRes = adapterFor(newId).saveWithStatus(initialState);
+      if (!saveRes.ok) {
+        return {
+          ok: false,
+          reason: saveRes.reason,
+          message: saveRes.message,
+        };
+      }
+
+      const newProfile = {
+        id: newId,
+        name: cleanName,
+        updatedAt: now,
+      };
+      const nextMeta = {
+        ...meta,
+        activeProfileId: newId,
+        profiles: [...meta.profiles, newProfile],
+      };
+      saveMeta(nextMeta);
+
+      return {
+        ok: true,
+        profileId: newId,
+        profile: { ...newProfile },
+        profiles: nextMeta.profiles.map((p) => ({ ...p })),
+        state: initialState,
+        saveResult: saveRes,
+      };
+    },
+
+    renameProfile(profileId, newName) {
+      const cleanId = sanitizeProfileId(profileId);
+      const cleanName = sanitizeProfileName(newName);
+      if (!cleanName) {
+        return {
+          ok: false,
+          reason: 'empty-name',
+          message: '변경할 이름을 입력해 주세요.',
+        };
+      }
+      const { meta } = loadMeta();
+      const target = meta.profiles.find((p) => p.id === cleanId);
+      if (!target) {
+        return {
+          ok: false,
+          reason: 'not-found',
+          message: '이름을 바꿀 프로필을 찾지 못했습니다.',
+        };
+      }
+      const duplicate = meta.profiles.some(
+        (p) => p.id !== cleanId && p.name.trim().toLowerCase() === cleanName.toLowerCase(),
+      );
+      if (duplicate) {
+        return {
+          ok: false,
+          reason: 'duplicate-name',
+          message: '이미 같은 이름의 프로필이 있습니다.',
+        };
+      }
+
+      const nextProfiles = meta.profiles.map((p) =>
+        p.id === cleanId ? { ...p, name: cleanName } : p,
+      );
+      const nextMeta = { ...meta, profiles: nextProfiles };
+      saveMeta(nextMeta);
+      const updatedProfile = nextProfiles.find((p) => p.id === cleanId);
+      return {
+        ok: true,
+        profile: { ...updatedProfile },
+        profiles: nextProfiles.map((p) => ({ ...p })),
+      };
+    },
+
+    deleteProfile(profileId, tripData) {
+      const cleanId = sanitizeProfileId(profileId);
+      const { meta } = loadMeta();
+      if (meta.profiles.length <= 1) {
+        return {
+          ok: false,
+          reason: 'last-profile',
+          message: '최소 1명의 프로필은 유지해야 합니다.',
+        };
+      }
+      const target = meta.profiles.find((p) => p.id === cleanId);
+      if (!target) {
+        return {
+          ok: false,
+          reason: 'not-found',
+          message: '삭제할 프로필을 찾지 못했습니다.',
+        };
+      }
+      adapterFor(target.id).clear();
+
+      const remaining = meta.profiles.filter((p) => p.id !== target.id);
+      const nextActiveId =
+        meta.activeProfileId === target.id ? remaining[0].id : meta.activeProfileId;
+      const nextMeta = {
+        ...meta,
+        activeProfileId: nextActiveId,
+        profiles: remaining,
+      };
+      saveMeta(nextMeta);
+      const loadResult = adapterFor(nextActiveId).loadWithStatus(tripData);
+      const nextActiveProfile = findProfile(nextMeta, nextActiveId);
+      return {
+        ok: true,
+        activeProfileId: nextActiveId,
+        profile: { ...nextActiveProfile },
+        profiles: remaining.map((p) => ({ ...p })),
+        loadResult,
+      };
+    },
+
+    clearActiveProfile() {
+      const { meta } = loadMeta();
+      const cleared = adapterFor(meta.activeProfileId).clear();
+      const nextProfiles = meta.profiles.map((p) =>
+        p.id === meta.activeProfileId ? { ...p, updatedAt: null } : p,
+      );
+      saveMeta({ ...meta, profiles: nextProfiles });
+      return cleared;
     },
   };
 }

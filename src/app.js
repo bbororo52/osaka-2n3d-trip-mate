@@ -11,11 +11,13 @@ import {
   clearManualNowSpot,
   computeChecklistProgress,
   computeClinicChecklistProgress,
+  computePreservedScrollY,
   computeScheduleTimeDiffs,
   computeSettlementTransfers,
   computeSummary,
   computeTransitPassComparison,
   computeTripBalanceReport,
+  createProfileStorageManager,
   createStorageAdapter,
   dismissQuickGuide,
   evaluateDaySchedule,
@@ -41,6 +43,7 @@ import {
   importStateJson,
   maskSensitiveValue,
   parseDayQueryParam,
+  partitionChecklistItemsByStatus,
   partitionDaySpotsByStatus,
   removeCustomAddedSpot,
   removeExtraExpense,
@@ -75,10 +78,17 @@ import {
 } from './core/tripStore.js';
 
 const VALID_HASH_TABS = new Set(['schedule', 'budget', 'flight', 'checklist']);
-const storage = createStorageAdapter(typeof window !== 'undefined' ? window.localStorage : null);
+const profileStore = createProfileStorageManager(
+  typeof window !== 'undefined' ? window.localStorage : null,
+);
 
-const initialLoadResult = storage.loadWithStatus(TRIP_DATA);
+const initialLoadResult = profileStore.loadActiveState(TRIP_DATA);
 let state = initialLoadResult.state;
+let profileState = {
+  activeProfileId: initialLoadResult.profileId,
+  profiles: initialLoadResult.profiles,
+};
+let showProfileAddForm = false;
 let storageHealth = {
   status:
     initialLoadResult.status === 'corrupted' || initialLoadResult.status === 'unavailable'
@@ -96,6 +106,7 @@ let planBSheetSpotId = null;
 let activeFoodCategory = 'all';
 const openSpotDrawers = new Set();
 const openSpotDetails = new Set();
+const collapsedSpotDetails = new Set();
 const tabScrollPositions = {};
 let showSecretEditForm = false;
 let toastTimer = null;
@@ -113,12 +124,17 @@ let activePhraseId = null;
 let editingExpenseId = null;
 let isCompactView = true;
 const expandedPastDays = new Set();
+const expandedCompletedChecklists = new Set();
+let lastRenderedTab = null;
+let pendingScrollAnchorSelector = null;
+let skipNextScrollRestore = false;
 let gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
 let isOffline = typeof navigator !== 'undefined' ? navigator.onLine === false : false;
 let isSwReady = false;
 
 const mainEl = document.getElementById('app-main');
 const headerChipsEl = document.getElementById('header-chips');
+const profileBarEl = document.getElementById('profile-bar');
 const planBSheetEl = document.getElementById('planb-sheet');
 const planBSheetBodyEl = document.getElementById('planb-sheet-body');
 const planBSheetEyebrowEl = document.getElementById('planb-sheet-eyebrow');
@@ -212,8 +228,12 @@ function showToast(message, { undoable = false } = {}) {
 function commitState(nextState, toastMsg = '', { undoable = false } = {}) {
   lastUndoSnapshot = undoable ? { prevState: state } : null;
   state = nextState;
-  const saveResult = storage.saveWithStatus(state);
+  const saveResult = profileStore.saveActiveState(state);
   if (saveResult.ok) {
+    profileState = {
+      activeProfileId: saveResult.profileId,
+      profiles: saveResult.profiles,
+    };
     if (storageHealth.status !== 'corrupted') {
       storageHealth = { status: 'ok', message: '', bannerDismissed: false };
     }
@@ -226,6 +246,80 @@ function commitState(nextState, toastMsg = '', { undoable = false } = {}) {
   }
   render();
   if (toastMsg) showToast(toastMsg, { undoable });
+}
+
+function resetTransientUiForProfileSwitch() {
+  lastUndoSnapshot = null;
+  editingExpenseId = null;
+  planBSheetSpotId = null;
+  activePhraseId = null;
+  pendingResetScope = null;
+  activeDrag = null;
+  showSecretEditForm = false;
+  openSpotDrawers.clear();
+  openSpotDetails.clear();
+  collapsedSpotDetails.clear();
+  expandedPastDays.clear();
+  expandedCompletedChecklists.clear();
+  for (const k of Object.keys(spotExpenseErrors)) delete spotExpenseErrors[k];
+  for (const k of Object.keys(spotExpenseDrafts)) delete spotExpenseDrafts[k];
+  for (const k of Object.keys(tabScrollPositions)) delete tabScrollPositions[k];
+  pendingScrollAnchorSelector = null;
+  skipNextScrollRestore = false;
+  lastRenderedTab = null;
+  clearRecentTimeShifts();
+}
+
+function formatProfileSavedTime(updatedAt) {
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return '';
+  try {
+    const dt = new Date(updatedAt);
+    const hh = String(dt.getHours()).padStart(2, '0');
+    const mm = String(dt.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm} 저장`;
+  } catch {
+    return '';
+  }
+}
+
+function renderProfileBar() {
+  if (!profileBarEl) return;
+  const profiles = Array.isArray(profileState?.profiles) ? profileState.profiles : [];
+  const activeId = profileState?.activeProfileId;
+  const activeProfile = profiles.find((p) => p.id === activeId) || profiles[0];
+  const savedLabel = activeProfile?.updatedAt ? formatProfileSavedTime(activeProfile.updatedAt) : '';
+
+  const pillsHtml = profiles
+    .map((p) => {
+      const isActive = p.id === activeId;
+      return `<button type="button" class="profile-pill ${isActive ? 'is-active' : ''}" data-action="switch-profile" data-profile-id="${escapeHtml(p.id)}" aria-pressed="${String(isActive)}">👤 ${escapeHtml(p.name)}</button>`;
+    })
+    .join('');
+
+  const addFormHtml = showProfileAddForm
+    ? `
+      <form class="profile-add-inline" data-form="add-profile">
+        <input type="text" name="profileName" class="input" maxlength="20" placeholder="사람 이름 (예: 민수)" required />
+        <label class="profile-copy-check">
+          <input type="checkbox" name="copyCurrent" />
+          <span>현재 일정 복사</span>
+        </label>
+        <button type="submit" class="btn btn-sm btn-primary">추가</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-profile-add">취소</button>
+      </form>
+    `
+    : '';
+
+  profileBarEl.innerHTML = `
+    <div class="profile-bar-row">
+      <div class="profile-pills">
+        ${pillsHtml}
+        <button type="button" class="profile-pill profile-pill-add" data-action="toggle-profile-add" aria-expanded="${String(showProfileAddForm)}">+ 사람 추가</button>
+      </div>
+      ${savedLabel ? `<span class="stat-chip">${escapeHtml(activeProfile.name)} · ${escapeHtml(savedLabel)}</span>` : ''}
+    </div>
+    ${addFormHtml}
+  `;
 }
 
 function clearRecentTimeShifts({ rerender = false } = {}) {
@@ -417,10 +511,10 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       <div class="now-top">
         <span class="now-pill">지금 순서 · ${escapeHtml(dayShortLabel)} (${escapeHtml(dayDateLabel)})</span>
         <div class="input-row" style="gap:6px;">
-          ${nowDayExec.currentSpotOrder ? `<span class="badge">${escapeHtml(dayShortLabel)} ${nowDayExec.currentSpotOrder}/${nowDayExec.activeTotal}번째</span>` : ''}
+          ${nowDayExec.currentSpotOrder ? `<span class="badge">${escapeHtml(dayShortLabel)} ${nowDayExec.currentSpotOrder}/${nowDayExec.activeTotal}</span>` : ''}
           ${nowInfo.isManualNow ? '<span class="badge badge-accent">수동 지정</span>' : ''}
-          ${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연 중</span>' : ''}
-          <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)} · ${escapeHtml(resolved.category)}</span>
+          ${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연</span>' : ''}
+          <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)}</span>
         </div>
       </div>
       ${nowProgressHtml}
@@ -429,13 +523,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
         <div class="now-countdown-main">⏱️ ${escapeHtml(countdownMainText)}</div>
         ${milestonesHtml}
       </div>
-      <p class="small muted">🚇 ${escapeHtml(resolved.transitFromPrev)}</p>
-      ${
-        resolved.cautionBadges && resolved.cautionBadges.length > 0
-          ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${resolved.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
-          : ''
-      }
-      <p class="small" style="margin:6px 0 0;">🍽️ ${escapeHtml(resolved.signature)} · ${travelerCount}인 예상 ${formatJpy(resolved.estimatedJpy)} (1인 ${formatJpy(resolved.perPersonEstimatedJpy)})</p>
+      <p class="small muted" style="margin:6px 0 0;">🚇 ${escapeHtml(resolved.transitFromPrev)} · ${travelerCount}인 예상 ${formatJpy(resolved.estimatedJpy)}</p>
       ${
         resolved.warnings.length > 0
           ? `<div class="spot-conflict-box ${resolved.conflictLevel}">⚠️ ${escapeHtml(resolved.warnings.map((w) => `${w.label} (${w.detail})`).join(' · '))}</div>`
@@ -443,9 +531,8 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       }
       <div class="now-actions">
         <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 방문 완료</button>
-        <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵 열기</a>
-        <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(resolved.id)}">${resolved.isFoodSpot && resolved.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}</button>
-        <button type="button" class="btn btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">상세 · 지출</button>
+        <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+        <button type="button" class="btn btn-soft" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">자세히</button>
       </div>
       ${
         nowInfo.isManualNow
@@ -571,8 +658,7 @@ function renderScheduleTab(summary) {
   const renderSpotCardItem = (r) => {
     const isNow = nowInfo && nowInfo.spot.id === r.id;
     const isDrawerOpen = openSpotDrawers.has(r.id);
-    const isDetailsOpen = openSpotDetails.has(r.id);
-    const showRichSections = !isCompactView || isDetailsOpen;
+    const showRichSections = isCompactView ? openSpotDetails.has(r.id) : !collapsedSpotDetails.has(r.id);
     const isClinic = r.costCategory === 'clinic';
     const timing = getSpotTimingStatus(currentDay, r, nowMs);
     const timeShift = recentTimeShiftDayId === currentDay.id ? recentTimeShifts[r.id] || null : null;
@@ -606,24 +692,54 @@ function renderScheduleTab(summary) {
       .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
       .join('');
 
-    const limitHintParts = [`약 ${r.durationMin}분`];
-    if (r.closeTime) limitHintParts.push(`마감 ${r.closeTime}`);
-    if (r.deadlineTime) limitHintParts.push(`데드라인 ${r.deadlineTime}`);
+    const summaryLineParts = [
+      r.area,
+      `약 ${r.durationMin}분`,
+      `예상 ${formatJpy(r.estimatedJpy)}`,
+    ];
+    if (r.actualJpy !== null) {
+      summaryLineParts.push(`실제 ${formatJpy(r.actualJpy)}`);
+    }
+    if (r.note) {
+      summaryLineParts.push('📝 메모');
+    }
 
-    const titleHintText =
-      r.isFoodSpot && r.nearbyCount > 0
-        ? `🍽️ 눌러서 근처 맛집 변경 (${r.nearbyCount}곳) · 직접 수정 · 빼기`
-        : '✏️ 눌러서 대안 교체 · 직접 수정 · 빼기';
-
-    const titleBlockHtml = `
-      <button type="button" class="spot-title-trigger" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
-        <h3 class="spot-name">${escapeHtml(r.name)}</h3>
-        <span class="spot-title-hint">${escapeHtml(titleHintText)}</span>
+    const headerSummaryTriggerHtml = `
+      <button
+        type="button"
+        class="spot-summary-trigger"
+        data-action="toggle-details"
+        data-spot-id="${escapeHtml(r.id)}"
+        aria-expanded="${String(showRichSections)}"
+      >
+        <div class="spot-meta">
+          ${timeHtml}
+          <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
+          ${r.isFixedTime ? '<span class="badge badge-clinic">고정</span>' : ''}
+          ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
+          ${r.completed ? '<span class="badge badge-matcha">완료</span>' : ''}
+          ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
+          ${distLabel ? `<span class="badge gps-dist-badge">📍 ${escapeHtml(distLabel)}</span>` : ''}
+          ${timing.isOverdue ? '<span class="badge badge-danger spot-overdue-badge">⏰ 지연</span>' : ''}
+          ${
+            timeShift
+              ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
+              : r.isAutoAdjusted
+                ? '<span class="badge badge-accent">자동 재조정</span>'
+                : ''
+          }
+          ${conflictBadgesHtml}
+        </div>
+        <div class="spot-summary-top">
+          <h3 class="spot-name">${escapeHtml(r.name)}</h3>
+          <span class="spot-expand-hint">${showRichSections ? '접기 ▲' : '자세히 ▼'}</span>
+        </div>
+        <p class="spot-summary-line">${escapeHtml(summaryLineParts.join(' · '))}</p>
       </button>
     `;
 
     const transitOptionsHtml =
-      showRichSections && !r.skipped && r.transitOptions && r.transitOptions.length > 0
+      !r.skipped && r.transitOptions && r.transitOptions.length > 0
         ? `
           <div class="transit-option-bar" role="group" aria-label="구간 이동 수단 선택">
             ${r.transitOptions
@@ -658,181 +774,156 @@ function renderScheduleTab(summary) {
         : '';
 
     const detailsObj = r.details || {};
-    const detailPanelHtml = isDetailsOpen
+    const detailPanelHtml =
+      detailsObj.address || detailsObj.hours || detailsObj.priceBreakdown || (detailsObj.highlights && detailsObj.highlights.length > 0) || detailsObj.notice
+        ? `
+          <div class="spot-detail-panel">
+            ${detailsObj.address ? `<div class="spot-detail-row"><strong>📍 위치</strong><span>${escapeHtml(detailsObj.address)}</span></div>` : ''}
+            ${detailsObj.hours ? `<div class="spot-detail-row"><strong>🕒 시간</strong><span>${escapeHtml(detailsObj.hours)}</span></div>` : ''}
+            ${detailsObj.priceBreakdown ? `<div class="spot-detail-row"><strong>💴 요금</strong><span>${escapeHtml(detailsObj.priceBreakdown)}</span></div>` : ''}
+            ${
+              Array.isArray(detailsObj.highlights) && detailsObj.highlights.length > 0
+                ? `<ul class="spot-detail-list">${detailsObj.highlights.map((hl) => `<li>${escapeHtml(hl)}</li>`).join('')}</ul>`
+                : ''
+            }
+            ${detailsObj.notice ? `<div class="spot-detail-notice">📌 ${escapeHtml(detailsObj.notice)}</div>` : ''}
+          </div>
+        `
+        : '';
+
+    const drawerHtml = isDrawerOpen
       ? `
-        <div class="spot-detail-panel">
-          ${detailsObj.address ? `<div class="spot-detail-row"><strong>📍 위치</strong><span>${escapeHtml(detailsObj.address)}</span></div>` : ''}
-          ${detailsObj.hours ? `<div class="spot-detail-row"><strong>🕒 시간</strong><span>${escapeHtml(detailsObj.hours)}</span></div>` : ''}
-          ${detailsObj.priceBreakdown ? `<div class="spot-detail-row"><strong>💴 요금</strong><span>${escapeHtml(detailsObj.priceBreakdown)}</span></div>` : ''}
+        <div class="spot-drawer">
+          <div class="quick-chips">
+            <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="1000">+¥1,000</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="3000">+¥3,000</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="5000">+¥5,000</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="use-estimated-expense" data-spot-id="${escapeHtml(r.id)}" data-amount="${r.estimatedJpy}">예상금액 입력</button>
+          </div>
+          ${(() => {
+            const expenseError = spotExpenseErrors[r.id] || '';
+            const expenseInputVal =
+              spotExpenseDrafts[r.id] ?? (r.actualJpy !== null ? String(r.actualJpy) : '');
+            return `
+              <form class="input-row" data-form="spot-expense" data-spot-id="${escapeHtml(r.id)}" novalidate>
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  class="input input-inline ${expenseError ? 'is-invalid' : ''}"
+                  name="amountJpy"
+                  placeholder="${count}인 실제 지출 엔화 (예: 7500)"
+                  value="${escapeHtml(expenseInputVal)}"
+                  aria-invalid="${Boolean(expenseError)}"
+                />
+                <button type="submit" class="btn btn-sm btn-primary">지출 저장</button>
+              </form>
+              ${expenseError ? `<div class="field-error-text" role="alert">⚠️ ${escapeHtml(expenseError)}</div>` : ''}
+            `;
+          })()}
+          <form class="input-row" data-form="spot-note" data-spot-id="${escapeHtml(r.id)}">
+            <input
+              type="text"
+              class="input input-inline"
+              name="note"
+              placeholder="현장 메모 (예: 3인 자리 대기 10분, 영수증 보관)"
+              value="${escapeHtml(r.note)}"
+            />
+            <button type="submit" class="btn btn-sm btn-ghost">메모 저장</button>
+          </form>
+        </div>
+      `
+      : '';
+
+    const expandedBodyHtml = showRichSections
+      ? `
+        <div class="spot-expanded-body">
+          <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
+          ${transitOptionsHtml}
           ${
-            Array.isArray(detailsObj.highlights) && detailsObj.highlights.length > 0
-              ? `<ul class="spot-detail-list">${detailsObj.highlights.map((hl) => `<li>${escapeHtml(hl)}</li>`).join('')}</ul>`
+            r.cautionBadges && r.cautionBadges.length > 0
+              ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${r.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
               : ''
           }
-          ${detailsObj.notice ? `<div class="spot-detail-notice">📌 ${escapeHtml(detailsObj.notice)}</div>` : ''}
+          <p class="spot-signature">${isClinic ? '🏥' : '🍽️'} ${escapeHtml(r.signature)}</p>
+          <div class="spot-price-row">
+            <span>${count}인 예상 ${formatJpy(r.estimatedJpy)} (1인 ${formatJpy(r.perPersonEstimatedJpy)} · ${formatKrw(toKrw(r.perPersonEstimatedJpy))})${
+              r.transitCostJpy > 0 ? ` + 이동 ${formatJpy(r.transitCostJpy)}` : ''
+            }</span>
+            ${
+              r.actualJpy !== null
+                ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (1인 ${formatJpy(r.perPersonActualJpy)})</span>`
+                : ''
+            }
+          </div>
+          ${r.isPlanBApplied || r.isCustomEdited ? `<div class="small muted">원래 일정: ${escapeHtml(r.originalName)}</div>` : ''}
+          ${r.tip ? `<div class="spot-tip">💡 ${escapeHtml(r.tip)}</div>` : ''}
+          ${
+            !r.skipped && r.returnGuide
+              ? `
+                <div class="spot-return-guide ${r.returnGuide.isLateNight ? 'is-late-night' : ''}">
+                  <div><strong>🏨 ${escapeHtml(r.returnGuide.hotelName)} 귀가 안내</strong>${r.returnGuide.isLateNight ? ' <span class="badge badge-amber">23시 이후 심야 귀가</span>' : ''}</div>
+                  <div>🚶 도보 약 ${r.returnGuide.walkMinutes}분 · 🚕 택시 1대 약 ${formatJpy(r.returnGuide.displayTaxiJpy)} (1인 ${formatJpy(r.returnGuide.perPersonTaxiJpy)}${r.returnGuide.isLateNight ? ' · 심야할증 +20% 반영' : ` · 23시 이후 약 ${formatJpy(r.returnGuide.taxiLateNightJpy)}`})</div>
+                  <div class="small muted">🚇 ${escapeHtml(r.returnGuide.lastTrainNote)}</div>
+                </div>
+              `
+              : ''
+          }
+          ${r.note ? `<div class="spot-note-preview">📝 ${escapeHtml(r.note)}</div>` : ''}
+          ${detailPanelHtml}
+          <div class="spot-secondary-actions">
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
+              ${r.isFoodSpot && r.nearbyCount > 0 ? '🍽️ 맛집 변경·편집' : '✏️ 대안 변경·빼기'}
+            </button>
+            ${
+              !isNow
+                ? `<button type="button" class="btn btn-sm btn-soft" data-action="set-now-spot" data-spot-id="${escapeHtml(r.id)}">🎯 지금 일정으로</button>`
+                : nowInfo?.isManualNow
+                  ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-now-spot">↺ 자동 순서</button>'
+                  : ''
+            }
+            <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
+              ${isDrawerOpen ? '▲ 지출·메모 닫기' : '💴 지출·메모'}
+            </button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">
+              ${r.skipped ? '일정 복구' : '건너뛰기'}
+            </button>
+            ${
+              r.isCustomAdded
+                ? `<button type="button" class="btn btn-sm btn-ghost custom-spot-delete-btn" data-action="delete-custom-spot" data-day-id="${escapeHtml(currentDay.id)}" data-spot-id="${escapeHtml(r.id)}">🗑️ 삭제</button>`
+                : ''
+            }
+          </div>
+          ${drawerHtml}
         </div>
       `
       : '';
 
     return `
       <div class="timeline-item" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}">
-        <div class="transit-block">
-          <div class="transit-pill">↳ ${escapeHtml(r.transitFromPrev)}</div>
-          ${transitOptionsHtml}
-        </div>
         <article class="${cardClass}" id="spot-card-${escapeHtml(r.id)}">
           <div class="spot-head">
             <div style="flex:1;min-width:0;">
-              <div class="spot-meta">
-              ${timeHtml}
-              <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
-              ${r.isFixedTime ? '<span class="badge badge-clinic">고정 시각</span>' : ''}
-              ${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}
-              ${r.completed ? '<span class="badge badge-matcha">완료</span>' : ''}
-              ${r.skipped ? '<span class="badge badge-amber">건너뜀</span>' : ''}
-              ${distLabel ? `<span class="badge gps-dist-badge">📍 ${escapeHtml(distLabel)}</span>` : ''}
-              ${timing.isOverdue ? '<span class="badge badge-danger spot-overdue-badge">⏰ 지연 중</span>' : ''}
-              ${
-                timeShift
-                  ? `<span class="badge time-delta-badge is-${escapeHtml(timeShift.direction)}" role="status" aria-live="polite">${escapeHtml(timeShift.label)}</span>`
-                  : r.isAutoAdjusted
-                    ? '<span class="badge badge-accent">자동 재조정</span>'
-                    : ''
-              }
-              ${r.isCustomEdited ? '<span class="badge badge-accent">직접 수정</span>' : ''}
-              ${r.isCustomAdded ? '<span class="badge custom-spot-badge">직접 추가</span>' : ''}
-              ${r.isPlanBApplied ? `<span class="badge badge-accent">${r.isFoodSpot ? '맛집 변경됨' : '대안 적용 중'}</span>` : ''}
-              ${conflictBadgesHtml}
+              ${headerSummaryTriggerHtml}
             </div>
-            ${titleBlockHtml}
-            <p class="spot-area">${escapeHtml(r.area)}${r.isPlanBApplied || r.isCustomEdited ? ` · 원래: ${escapeHtml(r.originalName)}` : ''}${limitHintParts.length ? ` · ${escapeHtml(limitHintParts.join(' / '))}` : ''}</p>
-          </div>
-          <button type="button" class="spot-drag-handle" data-drag-handle="true" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" aria-label="드래그해 일정 순서 변경" title="드래그해 순서 변경">⠿</button>
-        </div>
-
-        ${
-          showRichSections && r.cautionBadges && r.cautionBadges.length > 0
-            ? `<div class="spot-caution-row" aria-label="피크타임 및 휴무 주의">${r.cautionBadges.map((b) => `<span class="caution-badge is-${escapeHtml(b.type)}">${escapeHtml(b.icon)} ${escapeHtml(b.label)}</span>`).join('')}</div>`
-            : ''
-        }
-
-        ${showRichSections ? `<p class="spot-signature">${isClinic ? '🏥' : '🍽️'} ${escapeHtml(r.signature)}</p>` : ''}
-
-        <div class="spot-price-row">
-          <span>${count}인 예상 ${formatJpy(r.estimatedJpy)} (1인 ${formatJpy(r.perPersonEstimatedJpy)} · ${formatKrw(toKrw(r.perPersonEstimatedJpy))})${
-            r.transitCostJpy > 0 ? ` + 이동 ${formatJpy(r.transitCostJpy)}` : ''
-          }</span>
-          ${
-            r.actualJpy !== null
-              ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (1인 ${formatJpy(r.perPersonActualJpy)})</span>`
-              : ''
-          }
-        </div>
-
-        ${showRichSections ? `<div class="spot-tip">💡 ${escapeHtml(r.tip)}</div>` : ''}
-
-        ${
-          showRichSections && !r.skipped && r.returnGuide
-            ? `
-              <div class="spot-return-guide ${r.returnGuide.isLateNight ? 'is-late-night' : ''}">
-                <div><strong>🏨 ${escapeHtml(r.returnGuide.hotelName)} 귀가 안내</strong>${r.returnGuide.isLateNight ? ' <span class="badge badge-amber">23시 이후 심야 귀가</span>' : ''}</div>
-                <div>🚶 도보 약 ${r.returnGuide.walkMinutes}분 · 🚕 택시 1대 약 ${formatJpy(r.returnGuide.displayTaxiJpy)} (1인 ${formatJpy(r.returnGuide.perPersonTaxiJpy)}${r.returnGuide.isLateNight ? ' · 심야할증 +20% 반영' : ` · 23시 이후 약 ${formatJpy(r.returnGuide.taxiLateNightJpy)}`})</div>
-                <div class="small muted">🚇 ${escapeHtml(r.returnGuide.lastTrainNote)}</div>
-              </div>
-            `
-            : ''
-        }
-
-        ${
-          r.warnings.length > 0
-            ? `<div class="spot-conflict-box ${r.conflictLevel}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
-            : ''
-        }
-
-        ${r.note ? `<div class="spot-note-preview">📝 ${escapeHtml(r.note)}</div>` : ''}
-
-        <div class="spot-quick-row">
-          <button type="button" class="btn btn-sm btn-ghost spot-detail-toggle" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${isDetailsOpen}">
-            ${isDetailsOpen ? '▲ 자세히 접기' : isCompactView ? 'ℹ️ 자세히' : 'ℹ️ 장소 상세정보 보기'}
-          </button>
-          ${
-            !isNow
-              ? `<button type="button" class="btn btn-sm btn-soft spot-set-now-btn" data-action="set-now-spot" data-spot-id="${escapeHtml(r.id)}">📍 지금 일정으로</button>`
-              : nowInfo?.isManualNow
-                ? '<button type="button" class="btn btn-sm btn-ghost spot-set-now-btn" data-action="clear-now-spot">↺ 자동 순서 복귀</button>'
+            ${
+              !r.completed && !r.skipped
+                ? `<button type="button" class="spot-drag-handle" data-drag-handle="true" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" aria-label="드래그해 일정 순서 변경" title="드래그해 순서 변경">⠿</button>`
                 : ''
-          }
-        </div>
-        ${detailPanelHtml}
-
-        <div class="spot-actions">
-          <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
-            ${r.completed ? '✓ 완료됨' : '✓ 완료'}
-          </button>
-          <button type="button" class="btn btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
-            ${r.isFoodSpot && r.nearbyCount > 0 ? `🍽️ 맛집 변경·편집` : '✏️ 변경·빼기'}
-          </button>
-          <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" target="_blank" rel="noopener noreferrer">📍 구글맵</a>
-          <button type="button" class="btn btn-ghost" data-action="toggle-drawer" data-spot-id="${escapeHtml(r.id)}">
-            ${isDrawerOpen ? '접기' : '💴 지출·메모'}
-          </button>
+            }
+          </div>
           ${
-            r.isCustomAdded
-              ? `<button type="button" class="btn btn-ghost custom-spot-delete-btn" data-action="delete-custom-spot" data-day-id="${escapeHtml(currentDay.id)}" data-spot-id="${escapeHtml(r.id)}">🗑️ 삭제</button>`
+            r.warnings.length > 0
+              ? `<div class="spot-conflict-box ${r.conflictLevel}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
               : ''
           }
-        </div>
-
-        ${
-          isDrawerOpen
-            ? `
-              <div class="spot-drawer">
-                <div class="quick-chips">
-                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="1000">+¥1,000</button>
-                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="3000">+¥3,000</button>
-                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="5000">+¥5,000</button>
-                  <button type="button" class="btn btn-sm btn-ghost" data-action="use-estimated-expense" data-spot-id="${escapeHtml(r.id)}" data-amount="${r.estimatedJpy}">예상금액 입력</button>
-                </div>
-                ${(() => {
-                  const expenseError = spotExpenseErrors[r.id] || '';
-                  const expenseInputVal =
-                    spotExpenseDrafts[r.id] ?? (r.actualJpy !== null ? String(r.actualJpy) : '');
-                  return `
-                    <form class="input-row" data-form="spot-expense" data-spot-id="${escapeHtml(r.id)}" novalidate>
-                      <input
-                        type="text"
-                        inputmode="numeric"
-                        class="input input-inline ${expenseError ? 'is-invalid' : ''}"
-                        name="amountJpy"
-                        placeholder="${count}인 실제 지출 엔화 (예: 7500)"
-                        value="${escapeHtml(expenseInputVal)}"
-                        aria-invalid="${Boolean(expenseError)}"
-                      />
-                      <button type="submit" class="btn btn-sm btn-primary">지출 저장</button>
-                    </form>
-                    ${expenseError ? `<div class="field-error-text" role="alert">⚠️ ${escapeHtml(expenseError)}</div>` : ''}
-                  `;
-                })()}
-                <form class="input-row" data-form="spot-note" data-spot-id="${escapeHtml(r.id)}">
-                  <input
-                    type="text"
-                    class="input input-inline"
-                    name="note"
-                    placeholder="현장 메모 (예: 3인 자리 대기 10분, 영수증 보관)"
-                    value="${escapeHtml(r.note)}"
-                  />
-                  <button type="submit" class="btn btn-sm btn-ghost">메모 저장</button>
-                </form>
-                <div class="input-row">
-                  <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">
-                    ${r.skipped ? '이 일정 복구하기' : '이 일정 빼기 (자동 재계산)'}
-                  </button>
-                </div>
-              </div>
-            `
-            : ''
-        }
-      </article>
+          <div class="spot-actions is-simple">
+            <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
+              ${r.completed ? '✓ 완료됨' : '✓ 완료'}
+            </button>
+            <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+          </div>
+          ${expandedBodyHtml}
+        </article>
       </div>
     `;
   };
@@ -988,6 +1079,12 @@ function renderQuickOnboardingCard(summary) {
   `;
 }
 
+  const toolsOpenByDefault = Boolean(gpsState.coords) || dayEval.offsetMin !== 0 || dayEval.isCustomOrder;
+  const activeToolBadges = [];
+  if (gpsState.coords) activeToolBadges.push('GPS 켜짐');
+  if (dayEval.offsetMin !== 0) activeToolBadges.push(`시각 ${dayEval.offsetLabel}`);
+  if (dayEval.isCustomOrder) activeToolBadges.push('순서 변경됨');
+
   return `
     ${renderQuickOnboardingCard(summary)}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
@@ -996,22 +1093,30 @@ function renderQuickOnboardingCard(summary) {
     <section class="day-overview">
       <div class="input-row" style="justify-content:space-between;margin-bottom:4px;">
         <h2 style="margin:0;">${escapeHtml(currentDay.shortLabel)} (${escapeHtml(currentDay.dateLabel)}) · ${escapeHtml(currentDay.title)}</h2>
-        <div class="day-overview-actions">
-          <span class="badge badge-accent">첫 방문 관광+먹방</span>
-          <button type="button" class="btn btn-sm btn-soft kakao-copy-btn" data-action="copy-kakao-notice">💬 카톡 일정 복사</button>
-        </div>
+        <span class="badge badge-accent">관광+먹방</span>
       </div>
       <p>📍 ${escapeHtml(currentDay.areaSummary)} — ${escapeHtml(currentDay.theme)}</p>
     </section>
     ${dayCompleteBannerHtml}
-    ${gpsToolbarHtml}
-    ${timeShiftBarHtml}
+    <details class="schedule-tools-accordion" data-details-key="schedule-tools" ${toolsOpenByDefault ? 'open' : ''}>
+      <summary class="schedule-tools-summary">
+        <span>🛠️ 보조 도구 (GPS 거리 · 시각 조정 · 카톡 공지)</span>
+        <span class="small muted">${activeToolBadges.length > 0 ? escapeHtml(activeToolBadges.join(' · ')) : '열어보기 ▼'}</span>
+      </summary>
+      <div class="schedule-tools-body">
+        ${gpsToolbarHtml}
+        ${timeShiftBarHtml}
+        <div>
+          <button type="button" class="btn btn-sm btn-soft kakao-copy-btn" data-action="copy-kakao-notice">💬 카톡 일정 공지 복사</button>
+        </div>
+      </div>
+    </details>
     ${conflictBannerHtml}
     ${scheduleViewBarHtml}
     ${pastSpotsSectionHtml}
     <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${timelineHtml}</section>
     <section class="custom-spot-add-card" aria-label="이 일차에 새 스팟 추가">
-      <details class="custom-spot-add-details">
+      <details class="custom-spot-add-details" data-details-key="custom-spot-add-${escapeHtml(currentDay.id)}">
         <summary class="custom-spot-add-summary">➕ ${escapeHtml(currentDay.shortLabel)}에 카페·식당·쇼핑 직접 추가</summary>
         <form class="custom-spot-form-grid" data-form="add-custom-spot" data-day-id="${escapeHtml(currentDay.id)}">
           <label class="field-label">
@@ -1702,7 +1807,7 @@ function renderFlightTab() {
   const checkedSet = new Set(state.checkedItems || []);
   const clinicChecklistHtml = clinicProgress.total
     ? `
-      <div class="clinic-checklist-box">
+      <div class="clinic-checklist-box" data-section-key="clinic-checklist">
         <div class="input-row" style="justify-content:space-between;margin-bottom:6px;">
           <strong class="small">🩺 슬림클리닉 3단계 체크리스트 (준비·냉장·귀국)</strong>
           <span class="badge badge-clinic">${clinicProgress.completed}/${clinicProgress.total} (${clinicProgress.percent}%)</span>
@@ -1712,32 +1817,51 @@ function renderFlightTab() {
         </div>
         <div class="list-stack">
           ${clinicProgress.stages
-            .map(
-              (group) => `
+            .map((group, idx) => {
+              const stageGroupId = `clinic-stage-${idx}`;
+              const stagePart = partitionChecklistItemsByStatus(group.items, state.checkedItems);
+              const isStageExpanded = expandedCompletedChecklists.has(stageGroupId);
+              const renderStageBtn = (item) => {
+                const checked = checkedSet.has(item.id);
+                return `
+                  <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
+                    <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
+                    <span>
+                      <div class="check-title">${escapeHtml(item.label)}</div>
+                      <div class="check-hint">${escapeHtml(item.hint)}</div>
+                    </span>
+                  </button>
+                `;
+              };
+              const activeHtml =
+                stagePart.activeCount > 0
+                  ? stagePart.activeItems.map(renderStageBtn).join('')
+                  : '<p class="small muted" style="margin:2px 0;">✅ 이 단계 항목을 모두 완료했습니다.</p>';
+              const completedToggleHtml =
+                stagePart.completedCount > 0
+                  ? `
+                    <div class="completed-collapse-bar is-compact">
+                      <span class="small">✅ 완료 ${stagePart.completedCount}건</span>
+                      <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-completed-checklist" data-group-id="${escapeHtml(stageGroupId)}" aria-expanded="${String(isStageExpanded)}">
+                        ${isStageExpanded ? '▲ 접기' : '▼ 펼쳐보기'}
+                      </button>
+                    </div>
+                    ${isStageExpanded ? `<div class="completed-collapse-list">${stagePart.completedItems.map(renderStageBtn).join('')}</div>` : ''}
+                  `
+                  : '';
+              return `
                 <div class="clinic-stage-group">
                   <div class="clinic-stage-title">
                     <span>${escapeHtml(group.stage)}</span>
                     <span class="small muted">${group.completed}/${group.total}</span>
                   </div>
                   <div class="list-stack">
-                    ${group.items
-                      .map((item) => {
-                        const checked = checkedSet.has(item.id);
-                        return `
-                          <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
-                            <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
-                            <span>
-                              <div class="check-title">${escapeHtml(item.label)}</div>
-                              <div class="check-hint">${escapeHtml(item.hint)}</div>
-                            </span>
-                          </button>
-                        `;
-                      })
-                      .join('')}
+                    ${activeHtml}
+                    ${completedToggleHtml}
                   </div>
                 </div>
-              `,
-            )
+              `;
+            })
             .join('')}
         </div>
       </div>
@@ -1827,7 +1951,12 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         </div>
       </div>
 
-      <div class="transit-day-list">${dayRowsHtml}</div>
+      <details class="inline-details" data-details-key="flight-transit-days">
+        <summary class="inline-details-summary">📅 일차별 지하철 상세 비교 보기</summary>
+        <div class="inline-details-body">
+          <div class="transit-day-list">${dayRowsHtml}</div>
+        </div>
+      </details>
 
       <div class="transit-total-banner">
         <div class="transit-compare-row">
@@ -1917,114 +2046,157 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     ${renderTransitPassComparisonCard(getActiveTripData(), state)}
 
     <section class="card">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <div>
-          <h2 class="section-title" style="margin-bottom:2px;">성인 남자 3명 확정 숙소 (헨나 호텔 오사카 난바 · 2박)</h2>
-          <p class="small muted" style="margin:0;">기본 확정 숙소가 자동 입력되어 있습니다. 다른 후보 비교나 메모 수정 후 바로 구글맵을 열 수 있습니다.</p>
+          <h2 class="section-title" style="margin-bottom:2px;">🏨 ${escapeHtml(acc.name || '확정 숙소')}</h2>
+          <p class="small muted" style="margin:0;">${escapeHtml(acc.area)} · ${escapeHtml(acc.checkIn)} ~ ${escapeHtml(acc.checkOut)}</p>
         </div>
         ${
           accMapUrl
-            ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" target="_blank" rel="noopener noreferrer">📍 내 숙소 구글맵</a>`
+            ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
             : '<span class="badge">주소 입력 시 구글맵 활성화</span>'
         }
       </div>
+      ${acc.memo ? `<p class="small muted" style="margin:4px 0 0;">💡 ${escapeHtml(acc.memo)}</p>` : ''}
 
-      <div class="rec-grid">${recAccCards}</div>
-
-      <form class="form-grid" data-form="accommodation">
-        <label class="field-label">
-          확정 숙소명
-          <input type="text" name="name" class="input" placeholder="예: 미마루 오사카 난바 스테이션" value="${escapeHtml(acc.name)}" />
-        </label>
-        <label class="field-label">
-          권역 / 가까운 역
-          <input type="text" name="area" class="input" value="${escapeHtml(acc.area)}" />
-        </label>
-        <label class="field-label">
-          주소 또는 구글맵 검색어
-          <input type="text" name="address" class="input" placeholder="영문/일본어 주소 또는 호텔명" value="${escapeHtml(acc.address)}" />
-        </label>
-        <label class="field-label">
-          체크인 예정
-          <input type="text" name="checkIn" class="input" value="${escapeHtml(acc.checkIn)}" />
-        </label>
-        <label class="field-label">
-          체크아웃 예정
-          <input type="text" name="checkOut" class="input" value="${escapeHtml(acc.checkOut)}" />
-        </label>
-        <label class="field-label">
-          숙소 메모 (냉장고·보관·비밀번호)
-          <input type="text" name="memo" class="input" value="${escapeHtml(acc.memo)}" />
-        </label>
-        <div style="display:flex;align-items:flex-end;">
-          <button type="submit" class="btn btn-matcha" style="width:100%;">숙소 저장</button>
+      <details class="inline-details" data-details-key="flight-acc-edit">
+        <summary class="inline-details-summary">✏️ 다른 숙소 비교 · 숙소 정보 수정</summary>
+        <div class="inline-details-body">
+          <div class="rec-grid">${recAccCards}</div>
+          <form class="form-grid" data-form="accommodation">
+            <label class="field-label">
+              확정 숙소명
+              <input type="text" name="name" class="input" placeholder="예: 미마루 오사카 난바 스테이션" value="${escapeHtml(acc.name)}" />
+            </label>
+            <label class="field-label">
+              권역 / 가까운 역
+              <input type="text" name="area" class="input" value="${escapeHtml(acc.area)}" />
+            </label>
+            <label class="field-label">
+              주소 또는 구글맵 검색어
+              <input type="text" name="address" class="input" placeholder="영문/일본어 주소 또는 호텔명" value="${escapeHtml(acc.address)}" />
+            </label>
+            <label class="field-label">
+              체크인 예정
+              <input type="text" name="checkIn" class="input" value="${escapeHtml(acc.checkIn)}" />
+            </label>
+            <label class="field-label">
+              체크아웃 예정
+              <input type="text" name="checkOut" class="input" value="${escapeHtml(acc.checkOut)}" />
+            </label>
+            <label class="field-label">
+              숙소 메모 (냉장고·보관·비밀번호)
+              <input type="text" name="memo" class="input" value="${escapeHtml(acc.memo)}" />
+            </label>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="submit" class="btn btn-matcha" style="width:100%;">숙소 저장</button>
+            </div>
+          </form>
         </div>
-      </form>
+      </details>
     </section>
 
     <section class="card">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
+      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <div>
-          <h2 class="section-title" style="margin-bottom:2px;">슬림클리닉 마운자로 예약 (12/9 수 13:00 · 3명 확정)</h2>
-          <p class="small muted" style="margin:0;">신사이바시점(AND미용외과 케이즈 빌딩 10층) 기준이며 우메다점 예약 시 아래에서 1탭 전환할 수 있습니다.</p>
+          <h2 class="section-title" style="margin-bottom:2px;">🏥 ${escapeHtml(clinic.name || '슬림클리닉 예약')}</h2>
+          <p class="small muted" style="margin:0;">${escapeHtml(clinic.visitTime)} · ${escapeHtml(clinic.area)}</p>
         </div>
         ${
           clinicMapUrl
-            ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" target="_blank" rel="noopener noreferrer">📍 예약 병원 구글맵</a>`
+            ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
             : '<span class="badge badge-clinic">사전 예약 필수</span>'
         }
       </div>
 
-      <div class="notice-banner" style="margin-bottom:12px;">
-        <strong>⚠️ 병원 방문 · 냉장 보관 · 국내 반입 필수 확인</strong>
-        <ul>${noticeList}</ul>
-      </div>
-
       ${clinicChecklistHtml}
 
-      <div class="rec-grid">${recClinicCards}</div>
+      <details class="inline-details" data-details-key="flight-clinic-edit">
+        <summary class="inline-details-summary">✏️ 지점 전환(우메다) · 주의사항 · 예약 수정</summary>
+        <div class="inline-details-body">
+          <div class="notice-banner" style="margin:10px 0 12px;">
+            <strong>⚠️ 병원 방문 · 냉장 보관 · 국내 반입 필수 확인</strong>
+            <ul>${noticeList}</ul>
+          </div>
 
-      <form class="form-grid" data-form="clinic-booking">
-        <label class="field-label">
-          예약 확정 클리닉명
-          <input type="text" name="name" class="input" placeholder="예약한 병원 이름 입력" value="${escapeHtml(clinic.name)}" />
-        </label>
-        <label class="field-label">
-          권역 / 출구
-          <input type="text" name="area" class="input" value="${escapeHtml(clinic.area)}" />
-        </label>
-        <label class="field-label">
-          예약 날짜·시간
-          <input type="text" name="visitTime" class="input" value="${escapeHtml(clinic.visitTime)}" />
-        </label>
-        <label class="field-label">
-          병원 주소 또는 구글맵 검색어
-          <input type="text" name="address" class="input" placeholder="구글맵에 열릴 병원명/주소" value="${escapeHtml(clinic.address)}" />
-        </label>
-        <label class="field-label">
-          예상 진료·처방 총액 (JPY)
-          <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="${Number(clinic.estimatedJpy || 0)}" />
-        </label>
-        <label class="field-label">
-          준비 메모 (여권·처방전·보냉백)
-          <input type="text" name="memo" class="input" value="${escapeHtml(clinic.memo)}" />
-        </label>
-        <div style="display:flex;align-items:flex-end;">
-          <button type="submit" class="btn btn-clinic" style="width:100%;">병원 정보 저장</button>
+          <div class="rec-grid">${recClinicCards}</div>
+
+          <form class="form-grid" data-form="clinic-booking">
+            <label class="field-label">
+              예약 확정 클리닉명
+              <input type="text" name="name" class="input" placeholder="예약한 병원 이름 입력" value="${escapeHtml(clinic.name)}" />
+            </label>
+            <label class="field-label">
+              권역 / 출구
+              <input type="text" name="area" class="input" value="${escapeHtml(clinic.area)}" />
+            </label>
+            <label class="field-label">
+              예약 날짜·시간
+              <input type="text" name="visitTime" class="input" value="${escapeHtml(clinic.visitTime)}" />
+            </label>
+            <label class="field-label">
+              병원 주소 또는 구글맵 검색어
+              <input type="text" name="address" class="input" placeholder="구글맵에 열릴 병원명/주소" value="${escapeHtml(clinic.address)}" />
+            </label>
+            <label class="field-label">
+              예상 진료·처방 총액 (JPY)
+              <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="${Number(clinic.estimatedJpy || 0)}" />
+            </label>
+            <label class="field-label">
+              준비 메모 (여권·처방전·보냉백)
+              <input type="text" name="memo" class="input" value="${escapeHtml(clinic.memo)}" />
+            </label>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="submit" class="btn btn-clinic" style="width:100%;">병원 정보 저장</button>
+            </div>
+          </form>
         </div>
-      </form>
+      </details>
     </section>
   `;
 }
 
-function renderChecklistGroup(title, items, groupProgress) {
+function renderChecklistGroup(groupId, title, items, groupProgress) {
   const checkedSet = new Set(state.checkedItems);
-  const doneCount = groupProgress ? groupProgress.completed : items.filter((item) => checkedSet.has(item.id)).length;
-  const totalCount = groupProgress ? groupProgress.total : items.length;
-  const percent = groupProgress ? groupProgress.percent : (totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0);
+  const part = partitionChecklistItemsByStatus(items, checkedSet);
+  const doneCount = groupProgress ? groupProgress.completed : part.completedCount;
+  const totalCount = groupProgress ? groupProgress.total : part.totalCount;
+  const percent = groupProgress ? groupProgress.percent : part.percent;
+  const isCompletedExpanded = expandedCompletedChecklists.has(groupId);
+
+  const renderCheckItemBtn = (item) => {
+    const checked = checkedSet.has(item.id);
+    return `
+      <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
+        <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
+        <span>
+          <div class="check-title">${escapeHtml(item.label)}</div>
+          <div class="check-hint">${escapeHtml(item.hint)}</div>
+        </span>
+      </button>
+    `;
+  };
+
+  const activeItemsHtml =
+    part.activeCount > 0
+      ? part.activeItems.map(renderCheckItemBtn).join('')
+      : '<p class="small muted" style="margin:4px 0;">✅ 이 그룹의 모든 준비물을 완료했습니다!</p>';
+
+  const completedSectionHtml =
+    part.completedCount > 0
+      ? `
+        <div class="completed-collapse-bar">
+          <span class="small">✅ <strong>완료 ${part.completedCount}건</strong></span>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-completed-checklist" data-group-id="${escapeHtml(groupId)}" aria-expanded="${String(isCompletedExpanded)}">
+            ${isCompletedExpanded ? '▲ 접기' : '▼ 펼쳐보기'}
+          </button>
+        </div>
+        ${isCompletedExpanded ? `<div class="completed-collapse-list">${part.completedItems.map(renderCheckItemBtn).join('')}</div>` : ''}
+      `
+      : '';
 
   return `
-    <section class="card">
+    <section class="card" data-section-key="checklist-${escapeHtml(groupId)}">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <h2 class="section-title" style="margin:0;">${escapeHtml(title)}</h2>
         <span class="badge badge-matcha">${doneCount}/${totalCount} (${percent}%)</span>
@@ -2033,21 +2205,9 @@ function renderChecklistGroup(title, items, groupProgress) {
         <div class="progress-fill matcha" style="width:${percent}%;"></div>
       </div>
       <div class="list-stack">
-        ${items
-          .map((item) => {
-            const checked = checkedSet.has(item.id);
-            return `
-              <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
-                <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
-                <span>
-                  <div class="check-title">${escapeHtml(item.label)}</div>
-                  <div class="check-hint">${escapeHtml(item.hint)}</div>
-                </span>
-              </button>
-            `;
-          })
-          .join('')}
+        ${activeItemsHtml}
       </div>
+      ${completedSectionHtml}
     </section>
   `;
 }
@@ -2128,29 +2288,11 @@ function renderChecklistTab() {
     )
     .join('');
 
+  const activeProfileName =
+    (profileState.profiles.find((p) => p.id === profileState.activeProfileId) || profileState.profiles[0])?.name ||
+    '내 기록';
+
   return `
-    <section class="card phrase-card-section" aria-label="식당 카페 일본어 회화 카드">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🗣️ 식당·카페 1탭 큰 글씨 일본어 회화</h2>
-          <p class="small muted" style="margin:2px 0 0;">카드를 누르면 직원에게 바로 보여줄 수 있는 전체화면 큰 일본어가 뜹니다.</p>
-        </div>
-        <span class="badge badge-accent">${travelerCount}명 기준</span>
-      </div>
-      <div class="phrase-grid">${phraseCardsHtml}</div>
-    </section>
-
-    <section class="card sos-card" aria-label="현지 긴급 SOS 및 일본어 주소 카드">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🚨 현지 긴급 SOS · 일본어 주소</h2>
-          <p class="small muted" style="margin:2px 0 0;">긴급 통화(110·119·영사관·호텔) 및 택시 기사님용 일본어 주소 1탭 복사</p>
-        </div>
-        <span class="badge badge-accent">현장 1탭</span>
-      </div>
-      <div class="sos-list">${sosItemsHtml}</div>
-    </section>
-
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <div>
@@ -2165,83 +2307,162 @@ function renderChecklistTab() {
       <p class="small muted" style="margin:8px 0 0;">${clProgress.remaining === 0 ? '모든 출국·귀국 필수 준비물을 완료했습니다!' : `남은 준비물 ${clProgress.remaining}개 (여권·eSIM·돼지코·위탁 15kg 확인)`}</p>
     </section>
 
-    ${renderChecklistGroup('출발 전 필수 체크리스트 (여권 · eSIM · 돼지코 · 병원)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
-    ${renderChecklistGroup('현지 · 냉장 보관 · 귀국 체크리스트 (위탁 15kg · 면세)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
+    ${renderChecklistGroup('preTrip', '출발 전 필수 체크리스트 (여권 · eSIM · 돼지코 · 병원)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
+    ${renderChecklistGroup('inTrip', '현지 · 냉장 보관 · 귀국 체크리스트 (위탁 15kg · 면세)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
 
-    <section class="card">
-      <h2 class="section-title">오사카 현지 핵심 정보 (심플 요약)</h2>
-      <div class="list-stack" style="margin-bottom:10px;">${transitHtml}</div>
-      <div class="tel-grid" style="margin-bottom:10px;">${emergencyHtml}</div>
-      <div class="notice-banner">
-        <strong>면세 · 수하물 · 냉장 핵심 규칙</strong>
-        <ul>${essentialsHtml}</ul>
+    <details class="card card-accordion phrase-card-section" data-details-key="cl-phrases" aria-label="식당 카페 일본어 회화 카드">
+      <summary class="card-accordion-summary">
+        <span>🗣️ 식당·카페 1탭 큰 글씨 일본어 회화</span>
+        <span class="badge badge-accent">${travelerCount}명 기준 · 눌러서 열기</span>
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0 0 10px;">카드를 누르면 직원에게 바로 보여줄 수 있는 전체화면 큰 일본어가 뜹니다.</p>
+        <div class="phrase-grid">${phraseCardsHtml}</div>
       </div>
-    </section>
+    </details>
 
-    <section class="card trip-settings-card" aria-label="여행 기본 설정 및 동행자 이름">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">⚙️ 여행 설정 · 동행자 프리셋</h2>
-          <p class="small muted" style="margin:2px 0 0;">동행자 이름을 저장하면 예산·정산 1탭 선택과 최소 송금 계산에 바로 반영됩니다.</p>
+    <details class="card card-accordion sos-card" data-details-key="cl-sos" aria-label="현지 긴급 SOS 및 일본어 주소 카드">
+      <summary class="card-accordion-summary">
+        <span>🚨 현지 긴급 SOS · 일본어 주소</span>
+        <span class="badge badge-accent">110 · 119 · 영사관 · 호텔 · 병원</span>
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0 0 10px;">긴급 통화(110·119·영사관·호텔) 및 택시 기사님용 일본어 주소 1탭 복사</p>
+        <div class="sos-list">${sosItemsHtml}</div>
+      </div>
+    </details>
+
+    <details class="card card-accordion" data-details-key="cl-quickguide">
+      <summary class="card-accordion-summary">
+        <span>ℹ️ 오사카 현지 핵심 정보 (교통 · 긴급번호 · 면세 규칙)</span>
+        <span class="small muted">펼쳐보기 ▼</span>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="list-stack" style="margin-bottom:10px;">${transitHtml}</div>
+        <div class="tel-grid" style="margin-bottom:10px;">${emergencyHtml}</div>
+        <div class="notice-banner">
+          <strong>면세 · 수하물 · 냉장 핵심 규칙</strong>
+          <ul>${essentialsHtml}</ul>
         </div>
+      </div>
+    </details>
+
+    <details class="card card-accordion profile-manage-card" data-details-key="cl-profiles" aria-label="사람별 기록 관리">
+      <summary class="card-accordion-summary">
+        <span>👥 사람별 기록 관리</span>
+        <span class="badge badge-accent">사용 중: ${escapeHtml(activeProfileName)}</span>
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0 0 10px;">사람마다 마지막으로 수정한 일정·지출·체크리스트가 따로 저장되며, 다시 접속하면 마지막으로 쓰던 사람 화면이 그대로 복원됩니다.</p>
+        <div class="profile-manage-list">
+          ${profileState.profiles
+            .map((p) => {
+              const isActive = p.id === profileState.activeProfileId;
+              const savedText = p.updatedAt ? formatProfileSavedTime(p.updatedAt) : '아직 저장 내역 없음';
+              return `
+                <div class="profile-manage-row ${isActive ? 'is-active' : ''}">
+                  <form class="profile-rename-form" data-form="rename-profile" data-profile-id="${escapeHtml(p.id)}">
+                    <input type="text" name="profileName" class="input" maxlength="20" value="${escapeHtml(p.name)}" aria-label="${escapeHtml(p.name)} 이름" required />
+                    <button type="submit" class="btn btn-sm btn-soft">이름 변경</button>
+                  </form>
+                  <div class="profile-manage-actions">
+                    <span class="small muted">${escapeHtml(savedText)}</span>
+                    ${
+                      isActive
+                        ? '<span class="badge badge-matcha">선택됨</span>'
+                        : `<button type="button" class="btn btn-sm btn-primary" data-action="switch-profile" data-profile-id="${escapeHtml(p.id)}">이 기록으로 전환</button>`
+                    }
+                    ${
+                      profileState.profiles.length > 1
+                        ? `<button type="button" class="btn btn-sm btn-ghost" data-action="delete-profile" data-profile-id="${escapeHtml(p.id)}">삭제</button>`
+                        : ''
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+        <form class="profile-add-inline" data-form="add-profile">
+          <input type="text" name="profileName" class="input" maxlength="20" placeholder="새 사람 이름 입력 (예: 민수)" required />
+          <label class="profile-copy-check">
+            <input type="checkbox" name="copyCurrent" />
+            <span>현재 기록 복사해서 추가</span>
+          </label>
+          <button type="submit" class="btn btn-sm btn-primary">+ 사람 추가</button>
+        </form>
+      </div>
+    </details>
+
+    <details class="card card-accordion trip-settings-card" data-details-key="cl-settings" aria-label="여행 기본 설정 및 동행자 이름">
+      <summary class="card-accordion-summary">
+        <span>⚙️ 여행 설정 · 동행자 프리셋 (${travelerCount}명 · 100엔=${ratePer100}원)</span>
         ${renderStorageBadge()}
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0 0 10px;">동행자 이름을 저장하면 예산·정산 1탭 선택과 최소 송금 계산에 바로 반영됩니다.</p>
+        <form class="form-grid" data-form="integrated-settings">
+          <label class="field-label">
+            여행 인원 (명)
+            <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${travelerCount}" required />
+          </label>
+          <label class="field-label">
+            100엔당 원화 (KRW)
+            <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
+          </label>
+          <label class="field-label">
+            ${travelerCount}인 총 여행 예산 (JPY)
+            <input type="number" name="totalBudgetJpy" class="input" min="0" step="1000" value="${state.settings.totalBudgetJpy}" required />
+          </label>
+          <label class="field-label">
+            동행자 1
+            <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
+          </label>
+          <label class="field-label">
+            동행자 2
+            <input type="text" name="companion2" class="input" placeholder="예: 민수" value="${escapeHtml(companions[1] || '')}" />
+          </label>
+          <label class="field-label">
+            동행자 3
+            <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
+          </label>
+          <div class="input-row" style="grid-column:1 / -1;justify-content:space-between;">
+            <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 온보딩 다시 보기</button>
+            <button type="submit" class="btn btn-primary">설정 저장</button>
+          </div>
+        </form>
       </div>
-      <form class="form-grid" data-form="integrated-settings">
-        <label class="field-label">
-          여행 인원 (명)
-          <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${travelerCount}" required />
-        </label>
-        <label class="field-label">
-          100엔당 원화 (KRW)
-          <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
-        </label>
-        <label class="field-label">
-          ${travelerCount}인 총 여행 예산 (JPY)
-          <input type="number" name="totalBudgetJpy" class="input" min="0" step="1000" value="${state.settings.totalBudgetJpy}" required />
-        </label>
-        <label class="field-label">
-          동행자 1
-          <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
-        </label>
-        <label class="field-label">
-          동행자 2
-          <input type="text" name="companion2" class="input" placeholder="예: 민수" value="${escapeHtml(companions[1] || '')}" />
-        </label>
-        <label class="field-label">
-          동행자 3
-          <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
-        </label>
-        <div class="input-row" style="grid-column:1 / -1;justify-content:space-between;">
-          <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 온보딩 다시 보기</button>
-          <button type="submit" class="btn btn-primary">설정 저장</button>
-        </div>
-      </form>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2 class="section-title">데이터 백업 · 복원 · 초기화</h2>
-      <p class="small muted">모든 체크·지출·Plan B·숙소·병원 기록은 이 브라우저에 자동 저장됩니다. 일행 3명이 같은 일정/정산을 나눌 때 JSON으로 내보낼 수 있습니다.</p>
-      <div class="input-row" style="margin-bottom:12px;">
-        <button type="button" class="btn btn-primary" data-action="export-download">⬇️ JSON 백업 파일 저장</button>
-        <button type="button" class="btn btn-soft" data-action="export-copy">📋 JSON 복사</button>
+    <details class="card card-accordion" data-details-key="cl-backup">
+      <summary class="card-accordion-summary">
+        <span>💾 데이터 백업 · 복원 · 초기화</span>
+        <span class="small muted">JSON 내보내기 / 초기화 ▼</span>
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0 0 10px;">모든 체크·지출·Plan B·숙소·병원 기록은 이 브라우저에 자동 저장됩니다. 일행 3명이 같은 일정/정산을 나눌 때 JSON으로 내보낼 수 있습니다.</p>
+        <div class="input-row" style="margin-bottom:12px;">
+          <button type="button" class="btn btn-primary" data-action="export-download">⬇️ JSON 백업 파일 저장</button>
+          <button type="button" class="btn btn-soft" data-action="export-copy">📋 JSON 복사</button>
+        </div>
+
+        <form class="list-stack" data-form="import-json">
+          <label class="field-label">
+            JSON 파일 불러오기 또는 붙여넣기 복원
+            <input type="file" accept="application/json,.json" id="import-file-input" class="input" />
+          </label>
+          <textarea name="jsonText" id="import-json-text" class="textarea" placeholder='여기에 백업 JSON을 붙여넣고 "복원 적용"을 누르세요.'></textarea>
+          <div class="input-row" style="justify-content:flex-start;">
+            <button type="submit" class="btn btn-matcha">복원 적용</button>
+          </div>
+          <div class="reset-actions-grid" aria-label="기록 선택 초기화">
+            <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="visits">방문 기록만 초기화</button>
+            <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="expenses">지출 내역만 초기화</button>
+            <button type="button" class="btn btn-danger" data-action="open-reset-modal" data-reset-scope="all">전체 초기화</button>
+          </div>
+        </form>
       </div>
-
-      <form class="list-stack" data-form="import-json">
-        <label class="field-label">
-          JSON 파일 불러오기 또는 붙여넣기 복원
-          <input type="file" accept="application/json,.json" id="import-file-input" class="input" />
-        </label>
-        <textarea name="jsonText" id="import-json-text" class="textarea" placeholder='여기에 백업 JSON을 붙여넣고 "복원 적용"을 누르세요.'></textarea>
-        <div class="input-row" style="justify-content:flex-start;">
-          <button type="submit" class="btn btn-matcha">복원 적용</button>
-        </div>
-        <div class="reset-actions-grid" aria-label="기록 선택 초기화">
-          <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="visits">방문 기록만 초기화</button>
-          <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="expenses">지출 내역만 초기화</button>
-          <button type="button" class="btn btn-danger" data-action="open-reset-modal" data-reset-scope="all">전체 초기화</button>
-        </div>
-      </form>
-    </section>
+    </details>
   `;
 }
 
@@ -2579,6 +2800,35 @@ function renderFatalErrorFallback(err) {
   }
 }
 
+function escapeSelectorValue(value) {
+  const str = String(value ?? '');
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(str);
+  }
+  return str.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+}
+
+function captureInteractionAnchor(sourceEl) {
+  if (!sourceEl || !mainEl || !mainEl.contains(sourceEl)) return null;
+  const detailsEl = sourceEl.closest('details[data-details-key]');
+  if (detailsEl && detailsEl.dataset.detailsKey) {
+    return `details[data-details-key="${escapeSelectorValue(detailsEl.dataset.detailsKey)}"]`;
+  }
+  const sectionEl = sourceEl.closest('[data-section-key]');
+  if (sectionEl && sectionEl.dataset.sectionKey) {
+    return `[data-section-key="${escapeSelectorValue(sectionEl.dataset.sectionKey)}"]`;
+  }
+  const spotCardEl = sourceEl.closest('article.spot-card[id]');
+  if (spotCardEl && spotCardEl.id) {
+    return `#${escapeSelectorValue(spotCardEl.id)}`;
+  }
+  const formEl = sourceEl.closest('form[data-form]');
+  if (formEl && formEl.dataset.form) {
+    return `form[data-form="${escapeSelectorValue(formEl.dataset.form)}"]`;
+  }
+  return null;
+}
+
 function render() {
   if (hasFatalRenderError) return;
   try {
@@ -2586,7 +2836,29 @@ function render() {
     const activeData = getActiveTripData();
     const summary = computeSummary(activeData, state);
     renderHeaderChips(summary);
+    renderProfileBar();
     renderNav();
+
+    const hasSkeleton = Boolean(mainEl.querySelector('.boot-skeleton'));
+    const isSameTab = !hasSkeleton && lastRenderedTab === state.activeTab;
+    const shouldPreserveScroll = isSameTab && !skipNextScrollRestore && typeof window !== 'undefined';
+    const openDetailsKeys = isSameTab
+      ? new Set(
+          Array.from(mainEl.querySelectorAll('details[data-details-key][open]')).map(
+            (el) => el.dataset.detailsKey,
+          ),
+        )
+      : new Set();
+
+    const anchorSelector = pendingScrollAnchorSelector;
+    const prevScrollY = shouldPreserveScroll ? window.scrollY || window.pageYOffset || 0 : 0;
+    const prevAnchorEl =
+      shouldPreserveScroll && anchorSelector ? mainEl.querySelector(anchorSelector) : null;
+    const prevAnchorTop = prevAnchorEl ? prevAnchorEl.getBoundingClientRect().top : null;
+    const prevMainHeight = shouldPreserveScroll ? mainEl.offsetHeight || 0 : 0;
+    if (shouldPreserveScroll && prevMainHeight > 0) {
+      mainEl.style.minHeight = `${prevMainHeight}px`;
+    }
 
     const bannerHtml = renderStorageStatusBanner();
     if (state.activeTab === 'schedule') {
@@ -2599,6 +2871,44 @@ function render() {
       mainEl.innerHTML = bannerHtml + renderChecklistTab();
     }
 
+    if (isSameTab && openDetailsKeys.size > 0) {
+      for (const el of mainEl.querySelectorAll('details[data-details-key]')) {
+        if (openDetailsKeys.has(el.dataset.detailsKey)) {
+          el.open = true;
+        }
+      }
+    }
+
+    if (shouldPreserveScroll) {
+      const nextAnchorEl = anchorSelector ? mainEl.querySelector(anchorSelector) : null;
+      const nextAnchorTop = nextAnchorEl ? nextAnchorEl.getBoundingClientRect().top : null;
+      mainEl.style.minHeight = '';
+      const maxScrollY = Math.max(
+        0,
+        (document.documentElement?.scrollHeight || document.body?.scrollHeight || 0) - window.innerHeight,
+      );
+      const targetY = computePreservedScrollY({
+        prevScrollY,
+        prevAnchorTop,
+        nextAnchorTop,
+        maxScrollY,
+      });
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => {
+          if (Math.abs((window.scrollY || window.pageYOffset || 0) - targetY) > 2) {
+            window.scrollTo({ top: targetY, behavior: 'auto' });
+          }
+        });
+      }
+    } else {
+      mainEl.style.minHeight = '';
+    }
+
+    pendingScrollAnchorSelector = null;
+    skipNextScrollRestore = false;
+    lastRenderedTab = state.activeTab;
+
     renderPlanBSheet();
     renderResetConfirmModal();
     renderPhraseOverlay();
@@ -2606,6 +2916,9 @@ function render() {
     recentCompletedSpotId = null;
     recentPromotedNowSpotId = null;
   } catch (err) {
+    if (mainEl) mainEl.style.minHeight = '';
+    pendingScrollAnchorSelector = null;
+    skipNextScrollRestore = false;
     renderFatalErrorFallback(err);
   }
 }
@@ -2645,6 +2958,7 @@ document.addEventListener('click', (event) => {
   if (!actionEl) return;
 
   const { action } = actionEl.dataset;
+  pendingScrollAnchorSelector = captureInteractionAnchor(actionEl);
 
   if (action === 'copy-page-link') {
     const dayNum = getDayQueryNumber(state.activeDayId);
@@ -2689,6 +3003,7 @@ document.addEventListener('click', (event) => {
     }
     openSpotDrawers.delete(spotId);
     openSpotDetails.delete(spotId);
+    collapsedSpotDetails.delete(spotId);
     commitScheduleChangeWithDiff(
       spotId,
       removeCustomAddedSpot(state, dayId, spotId, targetDay?.spots || null),
@@ -2826,6 +3141,8 @@ document.addEventListener('click', (event) => {
 
   if (action === 'set-view-mode') {
     isCompactView = actionEl.dataset.mode !== 'detailed';
+    openSpotDetails.clear();
+    collapsedSpotDetails.clear();
     render();
     return;
   }
@@ -2845,6 +3162,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'select-day') {
+    pendingScrollAnchorSelector = null;
     clearRecentTimeShifts();
     commitState(setActiveDay(state, actionEl.dataset.dayId));
     return;
@@ -2866,6 +3184,19 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'toggle-completed-checklist') {
+    const groupId = actionEl.dataset.groupId || '';
+    if (groupId) {
+      if (expandedCompletedChecklists.has(groupId)) {
+        expandedCompletedChecklists.delete(groupId);
+      } else {
+        expandedCompletedChecklists.add(groupId);
+      }
+      render();
+    }
+    return;
+  }
+
   if (action === 'focus-day-spot') {
     const { dayId, spotId } = actionEl.dataset;
     if (dayId !== recentTimeShiftDayId) {
@@ -2874,7 +3205,9 @@ document.addEventListener('click', (event) => {
     if (state.completedSpotIds.includes(spotId) || state.skippedSpotIds.includes(spotId)) {
       expandedPastDays.add(dayId);
     }
-    openSpotDrawers.add(spotId);
+    openSpotDetails.add(spotId);
+    collapsedSpotDetails.delete(spotId);
+    skipNextScrollRestore = true;
     commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId));
     const target = document.getElementById(`spot-card-${spotId}`);
     if (target) {
@@ -2891,14 +3224,19 @@ document.addEventListener('click', (event) => {
     const nextState = toggleSpotComplete(state, spotId);
     const nextNowId = getNowSpot(activeData, nextState)?.spot?.id || null;
     if (!wasDone) {
+      openSpotDetails.delete(spotId);
+      openSpotDrawers.delete(spotId);
+      collapsedSpotDetails.add(spotId);
       recentCompletedSpotId = spotId;
       if (nextNowId && nextNowId !== prevNowId) {
         recentPromotedNowSpotId = nextNowId;
       }
+    } else {
+      collapsedSpotDetails.delete(spotId);
     }
     commitState(
       nextState,
-      wasDone ? '완료 체크를 해제했습니다.' : '방문 완료! 다음 순서가 자동 갱신됩니다.',
+      wasDone ? '완료 체크를 해제했습니다.' : '방문 완료! 지난 일정에 접혔습니다.',
       { undoable: true },
     );
     return;
@@ -2907,10 +3245,17 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-skip') {
     const { spotId } = actionEl.dataset;
     const wasSkipped = state.skippedSpotIds.includes(spotId);
+    if (!wasSkipped) {
+      openSpotDetails.delete(spotId);
+      openSpotDrawers.delete(spotId);
+      collapsedSpotDetails.add(spotId);
+    } else {
+      collapsedSpotDetails.delete(spotId);
+    }
     commitScheduleChangeWithDiff(
       spotId,
       toggleSpotSkip(state, spotId),
-      wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시했습니다.',
+      wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시해 접었습니다.',
       { undoable: true },
     );
     return;
@@ -2929,10 +3274,16 @@ document.addEventListener('click', (event) => {
 
   if (action === 'toggle-details') {
     const { spotId } = actionEl.dataset;
-    if (openSpotDetails.has(spotId)) {
-      openSpotDetails.delete(spotId);
+    if (isCompactView) {
+      if (openSpotDetails.has(spotId)) {
+        openSpotDetails.delete(spotId);
+      } else {
+        openSpotDetails.add(spotId);
+      }
+    } else if (collapsedSpotDetails.has(spotId)) {
+      collapsedSpotDetails.delete(spotId);
     } else {
-      openSpotDetails.add(spotId);
+      collapsedSpotDetails.add(spotId);
     }
     render();
     return;
@@ -3004,6 +3355,13 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-skip-from-sheet') {
     const { spotId } = actionEl.dataset;
     const wasSkipped = state.skippedSpotIds.includes(spotId);
+    if (!wasSkipped) {
+      openSpotDetails.delete(spotId);
+      openSpotDrawers.delete(spotId);
+      collapsedSpotDetails.add(spotId);
+    } else {
+      collapsedSpotDetails.delete(spotId);
+    }
     planBSheetSpotId = null;
     commitScheduleChangeWithDiff(
       spotId,
@@ -3232,17 +3590,81 @@ document.addEventListener('click', (event) => {
     editingExpenseId = null;
     lastUndoSnapshot = null;
     expandedPastDays.clear();
+    expandedCompletedChecklists.clear();
     for (const k of Object.keys(spotExpenseErrors)) delete spotExpenseErrors[k];
     for (const k of Object.keys(spotExpenseDrafts)) delete spotExpenseDrafts[k];
     clearRecentTimeShifts();
     openSpotDrawers.clear();
     openSpotDetails.clear();
+    collapsedSpotDetails.clear();
     for (const k of Object.keys(tabScrollPositions)) {
       delete tabScrollPositions[k];
     }
     showSecretEditForm = false;
-    storage.clear();
-    commitState(resetTripState(TRIP_DATA), '모든 여행 기록을 초기화했습니다.');
+    pendingScrollAnchorSelector = null;
+    profileStore.clearActiveProfile();
+    commitState(resetTripState(TRIP_DATA), '현재 사람 프로필의 모든 여행 기록을 초기화했습니다.');
+    return;
+  }
+
+  if (action === 'toggle-profile-add') {
+    showProfileAddForm = !showProfileAddForm;
+    renderProfileBar();
+    return;
+  }
+
+  if (action === 'switch-profile') {
+    const targetId = actionEl.dataset.profileId || '';
+    if (!targetId || targetId === profileState.activeProfileId) return;
+    profileStore.saveActiveState(state);
+    const res = profileStore.switchProfile(targetId, TRIP_DATA);
+    if (!res.ok) {
+      showToast('선택한 사람 기록으로 전환하지 못했습니다.');
+      return;
+    }
+    resetTransientUiForProfileSwitch();
+    showProfileAddForm = false;
+    state = res.state;
+    profileState = {
+      activeProfileId: res.profileId,
+      profiles: res.profiles,
+    };
+    storageHealth = {
+      status: res.status === 'corrupted' || res.status === 'unavailable' ? res.status : 'ok',
+      message: res.message || '',
+      bannerDismissed: false,
+    };
+    render();
+    showToast(`👤 ${res.profile.name} 기록으로 전환했습니다.`);
+    return;
+  }
+
+  if (action === 'delete-profile') {
+    const targetId = actionEl.dataset.profileId || '';
+    const target = profileState.profiles.find((p) => p.id === targetId);
+    const targetName = target ? target.name : '선택한 프로필';
+    const res = profileStore.deleteProfile(targetId, TRIP_DATA);
+    if (!res.ok) {
+      showToast(res.message || '프로필을 삭제할 수 없습니다.');
+      return;
+    }
+    resetTransientUiForProfileSwitch();
+    showProfileAddForm = false;
+    state = res.loadResult.state;
+    profileState = {
+      activeProfileId: res.activeProfileId,
+      profiles: res.profiles,
+    };
+    storageHealth = {
+      status:
+        res.loadResult.status === 'corrupted' || res.loadResult.status === 'unavailable'
+          ? res.loadResult.status
+          : 'ok',
+      message: res.loadResult.message || '',
+      bannerDismissed: false,
+    };
+    render();
+    showToast(`🗑️ ${targetName} 기록을 삭제하고 ${res.profile.name} 기록으로 전환했습니다.`);
     return;
   }
 
@@ -3260,6 +3682,7 @@ document.addEventListener('submit', (event) => {
 
   const formType = form.dataset.form;
   const formData = new FormData(form);
+  pendingScrollAnchorSelector = captureInteractionAnchor(form);
 
   if (formType === 'add-custom-spot') {
     const { dayId } = form.dataset;
@@ -3454,6 +3877,47 @@ document.addEventListener('submit', (event) => {
       }),
       '마운자로 클리닉 예약 정보를 저장했습니다.',
     );
+    return;
+  }
+
+  if (formType === 'add-profile') {
+    const name = String(formData.get('profileName') || '');
+    const copyCurrent = Boolean(formData.get('copyCurrent'));
+    profileStore.saveActiveState(state);
+    const res = profileStore.createProfile(name, TRIP_DATA, {
+      copyFromState: copyCurrent ? state : null,
+    });
+    if (!res.ok) {
+      showToast(res.message || '프로필 추가에 실패했습니다.');
+      return;
+    }
+    resetTransientUiForProfileSwitch();
+    showProfileAddForm = false;
+    state = res.state;
+    profileState = {
+      activeProfileId: res.profileId,
+      profiles: res.profiles,
+    };
+    storageHealth = { status: 'ok', message: '', bannerDismissed: false };
+    render();
+    showToast(`👤 ${res.profile.name} 기록을 만들고 전환했습니다.`);
+    return;
+  }
+
+  if (formType === 'rename-profile') {
+    const profileId = form.dataset.profileId || '';
+    const nextName = String(formData.get('profileName') || '');
+    const res = profileStore.renameProfile(profileId, nextName);
+    if (!res.ok) {
+      showToast(res.message || '프로필 이름을 변경하지 못했습니다.');
+      return;
+    }
+    profileState = {
+      activeProfileId: profileState.activeProfileId,
+      profiles: res.profiles,
+    };
+    render();
+    showToast(`✏️ 프로필 이름을 "${res.profile.name}"(으)로 변경했습니다.`);
     return;
   }
 
@@ -3660,6 +4124,7 @@ if (typeof document !== 'undefined') {
       dragState.spotId,
       reorderDaySpots(state, dragState.dayId, nextOrder, getDayAllSpots(day, state)),
       '일정 순서를 변경하고 시각·이동 경로를 자동 재계산했습니다!',
+      { undoable: true },
     );
   };
 
@@ -3703,11 +4168,23 @@ if (typeof window !== 'undefined') {
     'serviceWorker' in navigator &&
     typeof navigator.serviceWorker.register === 'function'
   ) {
+    const hadExistingController = Boolean(navigator.serviceWorker.controller);
+    let swReloadedOnce = false;
+    if (typeof navigator.serviceWorker.addEventListener === 'function') {
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadExistingController || swReloadedOnce) return;
+        swReloadedOnce = true;
+        window.location.reload();
+      });
+    }
     navigator.serviceWorker
       .register('./sw.js')
-      .then(() => {
+      .then((reg) => {
         isSwReady = true;
         render();
+        if (reg && typeof reg.update === 'function') {
+          reg.update().catch(() => {});
+        }
       })
       .catch(() => {
         // ignore SW registration failure in unsupported contexts

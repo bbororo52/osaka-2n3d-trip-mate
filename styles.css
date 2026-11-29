@@ -143,6 +143,7 @@ a {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  overflow-anchor: none;
 }
 
 .card {
@@ -2729,4 +2730,319 @@ a {
   overflow-wrap: anywhere;
   word-break: keep-all;
 }
+
+/* ===== 사람별 프로필 저장·전환 UI ===== */
+.profile-bar {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(35, 31, 32, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.profile-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.profile-pill {
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+
+.profile-pill.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.profile-pill-add {
+  border-style: dashed;
+  background: var(--surface-muted);
+}
+
+.profile-add-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.profile-add-inline .input {
+  flex: 1 1 150px;
+  min-height: 44px;
+}
+
+.profile-copy-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.84rem;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.profile-manage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.profile-manage-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.profile-manage-row.is-active {
+  border-color: rgba(217, 78, 40, 0.45);
+  background: #fff6f1;
+}
+
+.profile-rename-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 200px;
+}
+
+.profile-rename-form .input {
+  flex: 1 1 120px;
+  min-height: 44px;
+}
+
+.profile-manage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.profile-manage-actions .btn,
+.profile-rename-form .btn,
+.profile-add-inline .btn {
+  min-height: 44px;
+}
+
+/* ===== 완료 항목 자동 접기 & 초심플 눌러서 자세히 보기 UI ===== */
+.completed-collapse-bar {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border);
+  background: var(--surface-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.completed-collapse-bar.is-compact {
+  padding: 6px 10px;
+}
+
+.completed-collapse-bar .btn {
+  min-height: 44px;
+}
+
+.completed-collapse-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  opacity: 0.85;
+}
+
+.spot-summary-trigger {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.spot-summary-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.spot-expand-hint {
+  flex: 0 0 auto;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+  padding-top: 2px;
+}
+
+.spot-summary-line {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+
+.spot-actions.is-simple {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.spot-actions.is-simple .btn {
+  flex: 1 1 120px;
+  min-height: 44px;
+}
+
+.spot-expanded-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spot-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spot-secondary-actions .btn {
+  min-height: 44px;
+}
+
+.schedule-tools-accordion {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  margin-bottom: 10px;
+}
+
+.schedule-tools-summary {
+  padding: 10px 14px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.88rem;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+
+.schedule-tools-summary::-webkit-details-marker {
+  display: none;
+}
+
+.schedule-tools-body {
+  padding: 0 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-accordion {
+  padding: 0;
+  overflow: hidden;
+}
+
+.card-accordion-summary {
+  padding: 14px 16px;
+  min-height: 48px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 700;
+}
+
+.card-accordion-summary::-webkit-details-marker {
+  display: none;
+}
+
+.card-accordion-body {
+  padding: 0 16px 16px;
+}
+
+.inline-details {
+  margin-top: 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+}
+
+.inline-details-summary {
+  padding: 10px 12px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.86rem;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+
+.inline-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.inline-details-body {
+  padding: 0 12px 12px;
+}
+
+
 

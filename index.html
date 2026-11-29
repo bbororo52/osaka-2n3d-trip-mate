@@ -27,6 +27,65 @@
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23d94e28'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='34'%3E%F0%9F%8D%9C%3C/text%3E%3C/svg%3E"
     />
+    <style>
+      body {
+        margin: 0;
+        background: #faf7f2;
+        color: #231f20;
+        font-family: 'Pretendard Variable', 'Pretendard', 'Noto Sans KR', system-ui, -apple-system, sans-serif;
+      }
+      .boot-skeleton {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .boot-skel-card {
+        background: #ffffff;
+        border: 1px solid #eadfd3;
+        border-radius: 16px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .boot-skel-hero {
+        border-color: rgba(217, 78, 40, 0.25);
+        background: linear-gradient(180deg, #fffaf6 0%, #ffffff 100%);
+      }
+      .boot-skel-note {
+        margin: 0;
+        font-size: 0.88rem;
+        font-weight: 600;
+        color: #6b635e;
+      }
+      .boot-skel-bar {
+        height: 14px;
+        border-radius: 8px;
+        background: linear-gradient(90deg, #f3ece3 25%, #faf6f0 50%, #f3ece3 75%);
+        background-size: 200% 100%;
+        animation: boot-shimmer 1.3s ease-in-out infinite;
+      }
+      .boot-skel-bar.is-sm { width: 42%; height: 12px; }
+      .boot-skel-bar.is-md { width: 72%; }
+      .boot-skel-bar.is-lg { width: 92%; height: 18px; }
+      .boot-skel-row {
+        display: flex;
+        gap: 8px;
+      }
+      .boot-skel-btn {
+        flex: 1;
+        height: 44px;
+        border-radius: 12px;
+        background: #f3ece3;
+      }
+      @keyframes boot-shimmer {
+        0% { background-position: 200% 0; }
+        100% { background-position: -200% 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-skel-bar { animation: none; }
+      }
+    </style>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -42,6 +101,7 @@
             <div class="header-chips" id="header-chips" aria-live="polite"></div>
           </div>
         </div>
+        <div class="profile-bar" id="profile-bar" aria-label="사람별 기록 전환"></div>
       </header>
 
       <nav class="top-nav" aria-label="주요 메뉴">
@@ -63,11 +123,37 @@
         </a>
       </nav>
 
-      <main id="app-main" class="app-main"></main>
+      <main id="app-main" class="app-main">
+        <div class="boot-skeleton" role="status" aria-live="polite" aria-label="오사카 여행 일정표 불러오는 중">
+          <section class="boot-skel-card boot-skel-hero">
+            <p class="boot-skel-note">🍜 오사카 2박 3일 일정과 저장 기록을 불러오는 중입니다...</p>
+            <div class="boot-skel-bar is-lg"></div>
+            <div class="boot-skel-bar is-md"></div>
+            <div class="boot-skel-row">
+              <div class="boot-skel-btn"></div>
+              <div class="boot-skel-btn"></div>
+            </div>
+          </section>
+          <section class="boot-skel-card" aria-hidden="true">
+            <div class="boot-skel-bar is-sm"></div>
+            <div class="boot-skel-bar is-lg"></div>
+            <div class="boot-skel-bar is-md"></div>
+          </section>
+          <section class="boot-skel-card" aria-hidden="true">
+            <div class="boot-skel-bar is-sm"></div>
+            <div class="boot-skel-bar is-lg"></div>
+            <div class="boot-skel-bar is-md"></div>
+          </section>
+          <section class="boot-skel-card" aria-hidden="true">
+            <div class="boot-skel-bar is-sm"></div>
+            <div class="boot-skel-bar is-lg"></div>
+          </section>
+        </div>
+      </main>
       <script>
         if (window.location.protocol === 'file:') {
           var appMain = document.getElementById('app-main');
-          if (appMain && !appMain.innerHTML.trim()) {
+          if (appMain && (!appMain.innerHTML.trim() || appMain.querySelector('.boot-skeleton'))) {
             appMain.innerHTML =
               '<section class="card">' +
               '<h2 class="section-title">PC에서 파일(file://)로 직접 열면 중간 화면이 비어 보입니다</h2>' +
