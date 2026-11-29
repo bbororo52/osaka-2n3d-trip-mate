@@ -2074,9 +2074,7 @@ function buildTripHeaderSummaryData(summary) {
         : `${summary.travelerCount}인 잔액 ${formatJpy(summary.remainingBudgetJpy)} (1인 ${formatJpy(summary.perPerson.remainingJpy)})`;
   const networkChip = isOffline
     ? '<span class="stat-chip is-offline-badge" role="status">📴 오프라인 · 지도 클릭 시 주소 복사</span>'
-    : isSwReady
-      ? '<span class="stat-chip">📶 오프라인 준비됨</span>'
-      : '';
+    : '';
 
   const chipsHtml = tripEntered
     ? `
@@ -2089,7 +2087,13 @@ function buildTripHeaderSummaryData(summary) {
       ${networkChip}
     `;
 
-  return { eyebrowText, titleText, chipsHtml };
+  const scheduleChipsHtml = (
+    tripEntered
+      ? networkChip
+      : `<span class="stat-chip">✈️ 항공권 미입력</span>${networkChip}`
+  ).trim();
+
+  return { eyebrowText, titleText, chipsHtml, scheduleChipsHtml };
 }
 
 let scheduleHeroSlideIndex = 0;
@@ -2122,7 +2126,7 @@ function syncScheduleHeroRotation() {
 }
 
 function renderScheduleTopSummaryHtml(summary) {
-  const { eyebrowText, titleText, chipsHtml } = buildTripHeaderSummaryData(summary);
+  const { eyebrowText, titleText, scheduleChipsHtml } = buildTripHeaderSummaryData(summary);
   const slidesHtml =
     !isOffline && Array.isArray(SCHEDULE_HERO_PHOTOS)
       ? SCHEDULE_HERO_PHOTOS.map(
@@ -2137,7 +2141,7 @@ function renderScheduleTopSummaryHtml(summary) {
       <div class="schedule-hero-content">
         <p class="header-eyebrow">${escapeHtml(eyebrowText)}</p>
         <h2 class="header-title">${escapeHtml(titleText)}</h2>
-        <div class="header-chips" aria-live="polite">${chipsHtml}</div>
+        <div class="header-chips" aria-live="polite">${scheduleChipsHtml}</div>
       </div>
     </section>
   `;
@@ -3152,13 +3156,34 @@ function renderRainySpotAltStripHtml(spot, activeData) {
   `;
 }
 
-function renderRainyModeBarAndPanelHtml(activeData, currentDay) {
+function renderRainyModeBarAndPanelHtml(activeData, currentDay, summary = null) {
   const dest = activeData?.destination || resolveTripDestination(state);
-  if (dest && dest.isOsaka === false) return '';
   const alts = Array.isArray(activeData?.decemberWeatherGuide?.indoorAlternatives)
     ? activeData.decemberWeatherGuide.indoorAlternatives
     : [];
-  if (alts.length === 0) return '';
+  const hasRainyToggle = !(dest && dest.isOsaka === false) && alts.length > 0;
+  const progressHtml =
+    summary && hasUserTripPlan(state)
+      ? `
+        <div class="schedule-inline-progress" role="progressbar" aria-label="일정 진행률" aria-valuenow="${summary.progressPercent}" aria-valuemin="0" aria-valuemax="100">
+          <div class="schedule-inline-progress-track" aria-hidden="true">
+            <div class="progress-fill matcha" style="${renderProgressFillStyle(summary.progressPercent)}"></div>
+          </div>
+          <span class="schedule-inline-progress-text">진행 ${summary.completedCount}/${summary.totalSpots} <strong class="schedule-inline-progress-pct">${summary.progressPercent}%</strong></span>
+        </div>
+      `
+      : '';
+
+  if (!hasRainyToggle) {
+    if (!progressHtml) return '';
+    return `
+      <div class="rainy-mode-wrap">
+        <div class="rainy-mode-bar is-progress-only" aria-label="일정 진행률">
+          ${progressHtml}
+        </div>
+      </div>
+    `;
+  }
 
   const appliedCount = alts.filter((alt) => {
     const c = state?.customSpotOverrides?.[alt.spotId];
@@ -3224,11 +3249,14 @@ function renderRainyModeBarAndPanelHtml(activeData, currentDay) {
 
   return `
     <div class="rainy-mode-wrap">
-      <div class="rainy-mode-bar" aria-label="우천 모드 전환">
-        <button type="button" class="btn btn-sm ${isRainOn ? 'btn-primary is-active' : 'btn-soft'} rainy-mode-toggle-btn" data-action="toggle-rain-mode" aria-pressed="${String(isRainOn)}">
-          ${isRainOn ? '☔ 우천 모드 ON · 끄기' : '☔ 비 올 때 · 실내 전환'}
-        </button>
-        ${appliedCount > 0 ? `<span class="badge badge-matcha">실내 ${appliedCount}곳 적용됨</span>` : ''}
+      <div class="rainy-mode-bar" aria-label="우천 모드 전환 및 진행률">
+        <div class="rainy-mode-bar-left">
+          <button type="button" class="btn btn-sm ${isRainOn ? 'btn-primary is-active' : 'btn-soft'} rainy-mode-toggle-btn" data-action="toggle-rain-mode" aria-pressed="${String(isRainOn)}">
+            ${isRainOn ? '☔ 우천 모드 ON · 끄기' : '☔ 비 올 때 · 실내 전환'}
+          </button>
+          ${appliedCount > 0 ? `<span class="badge badge-matcha">실내 ${appliedCount}곳 적용됨</span>` : ''}
+        </div>
+        ${progressHtml}
       </div>
       ${panelHtml}
     </div>
@@ -4185,7 +4213,7 @@ function renderQuickOnboardingCard(summaryData) {
     ${quickIntroHtml}
     ${renderPwaGpsBannerHtml()}
     ${renderNearbyZoneAlertBannerHtml()}
-    ${renderRainyModeBarAndPanelHtml(activeData, currentDay)}
+    ${renderRainyModeBarAndPanelHtml(activeData, currentDay, summary)}
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
