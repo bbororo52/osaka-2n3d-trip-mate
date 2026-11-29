@@ -1,4 +1,10 @@
-import { FOOD_CATEGORIES, TRIP_DATA, getTripDataForPreset } from './data/tripData.js';
+import {
+  FOOD_CATEGORIES,
+  SIGHTSEEING_CATEGORIES,
+  TRIP_DATA,
+  ZONE_LABELS,
+  getTripDataForPreset,
+} from './data/tripData.js';
 import {
   AIRPORT_CITY_MAP,
   DEFAULT_PROFILE_ID,
@@ -55,6 +61,7 @@ import {
   createTripSyncClient,
   detectArrivedSpot,
   detectInAppBrowser,
+  detectNearbyZoneAlert,
   dismissQuickGuide,
   escapeHtml,
   evaluateDaySchedule,
@@ -78,6 +85,8 @@ import {
   getFlightAttachments,
   getNearbyFoodCategories,
   getNearbyFoodOptions,
+  getNearbyRecommendations,
+  resolveNearbyContext,
   getWizardDraftExtraPassengerCount,
   getNextTrainDepartures,
   getNowSpot,
@@ -294,6 +303,28 @@ let arrivalWatchStatusText = '';
 let pendingArrivalSpot = null;
 const arrivalCooldownMap = new Map();
 const ARRIVAL_COOLDOWN_MS = 15 * 60 * 1000;
+const GPS_AUTO_PREF_KEY = 'osaka-trip-mate:gps-auto-v1';
+const NEARBY_ALERTS_PREF_KEY = 'osaka-trip-mate:nearby-alerts-v1';
+const NEARBY_RECO_COOLDOWN_MS = 30 * 60 * 1000;
+let deferredInstallPrompt = null;
+let pwaInstallDismissed = false;
+let gpsBannerDismissed = false;
+let nearbyRecoAlertsEnabled = (() => {
+  try {
+    return safeLocalStorage ? safeLocalStorage.getItem(NEARBY_ALERTS_PREF_KEY) !== 'off' : true;
+  } catch {
+    return true;
+  }
+})();
+const nearbyZoneCooldownMap = new Map();
+let lastNearbyZoneAlert = null;
+let nearbyRecoUiState = {
+  anchor: 'destination',
+  kind: 'all',
+  foodCategory: 'all',
+  spotId: null,
+  zone: null,
+};
 const flightCostDrafts = {
   'flight-cost': { scope: 'total' },
   'basic-info-sheet': { scope: 'total' },
@@ -448,6 +479,7 @@ function buildAppRelativeUrl(tabId, dayId = state.activeDayId) {
   }
   params.delete('arrivalSpot');
   params.delete('arrivalDay');
+  params.delete('nearbyZone');
   const basePath = typeof window !== 'undefined' ? window.location.pathname : '/';
   return `${basePath}?${params.toString()}#${tabId}`;
 }
@@ -2428,6 +2460,229 @@ async function fetchOsakaLiveWeather() {
   render();
 }
 
+function isStandalonePwa() {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) return true;
+    if (window.navigator && window.navigator.standalone === true) return true;
+  } catch {
+    // ignore matchMedia error
+  }
+  return false;
+}
+
+function isIosSafari() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = String(navigator.userAgent || '');
+  return /iPhone|iPad|iPod/i.test(ua) && /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS/i.test(ua);
+}
+
+function readGpsAutoPref() {
+  try {
+    const store = getSafeBrowserStorage(typeof window !== 'undefined' ? window : null);
+    return store ? store.getItem(GPS_AUTO_PREF_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+function saveGpsAutoPref(value) {
+  try {
+    const store = getSafeBrowserStorage(typeof window !== 'undefined' ? window : null);
+    if (store) {
+      store.setItem(GPS_AUTO_PREF_KEY, value);
+    }
+  } catch {
+    // ignore storage error
+  }
+}
+
+function saveNearbyAlertsPref(enabled) {
+  try {
+    const store = getSafeBrowserStorage(typeof window !== 'undefined' ? window : null);
+    if (store) {
+      store.setItem(NEARBY_ALERTS_PREF_KEY, enabled ? 'on' : 'off');
+    }
+  } catch {
+    // ignore storage error
+  }
+}
+
+function renderPwaGpsBannerHtml() {
+  const showInstallBtn = !isStandalonePwa() && (Boolean(deferredInstallPrompt) || isIosSafari());
+  const showGpsBtn = !arrivalWatchEnabled;
+  if (gpsBannerDismissed && !deferredInstallPrompt) return '';
+  if (!showInstallBtn && (!showGpsBtn || gpsBannerDismissed)) return '';
+  if (pwaInstallDismissed && !showGpsBtn) return '';
+
+  return `
+    <section class="pwa-gps-banner" aria-label="앱 설치 및 GPS 자동 알림 설정">
+      <div class="pwa-gps-banner-main">
+        <strong class="small">📲 앱 설치 · 📍 GPS 자동 알림</strong>
+        <span class="small muted">${
+          showGpsBtn
+            ? '한 번 켜두면 페이지 열 때마다 자동으로 켜져 도착·근처 맛집 알림을 보내드립니다.'
+            : '홈 화면에 앱(PWA)으로 설치하면 여행 중 더 빠르게 열 수 있습니다.'
+        }</span>
+      </div>
+      <div class="pwa-gps-banner-actions">
+        ${
+          showGpsBtn
+            ? '<button type="button" class="btn btn-sm btn-primary" data-action="enable-gps-and-alerts">🔔 GPS·알림 자동 켜기</button>'
+            : ''
+        }
+        ${
+          showInstallBtn && !pwaInstallDismissed
+            ? '<button type="button" class="btn btn-sm btn-soft" data-action="trigger-pwa-install">📲 앱(PWA) 설치</button>'
+            : ''
+        }
+        <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-pwa-install" aria-label="안내 닫기">✕</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderNearbyZoneAlertBannerHtml() {
+  if (!lastNearbyZoneAlert) return '';
+  const alert = lastNearbyZoneAlert;
+  const previewParts = [];
+  if (alert.topFood?.name) previewParts.push(`🍜 ${alert.topFood.name}`);
+  if (alert.topSight?.name) previewParts.push(`👀 ${alert.topSight.name}`);
+  return `
+    <section class="nearby-zone-alert-banner" role="status" aria-live="polite" aria-label="주변 권역 맛집 및 볼거리 알림">
+      <div class="nearby-zone-alert-main">
+        <strong class="small">📍 ${escapeHtml(alert.zoneLabel)} 근처 도착! (${escapeHtml(alert.distanceLabel)})</strong>
+        <div class="small muted">${escapeHtml(previewParts.join(' · ') || '주변 추천 맛집·볼거리를 확인하세요.')}</div>
+      </div>
+      <div class="nearby-zone-alert-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-action="open-nearby-for-zone" data-zone="${escapeHtml(alert.zone)}">🍽️ 추천 펼쳐보기</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-nearby-alert" aria-label="추천 알림 닫기">✕</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderNearbyRecommendationsCard(activeData, currentDay) {
+  const dest = activeData?.destination || resolveTripDestination(state);
+  if (dest && dest.isOsaka === false) {
+    return '';
+  }
+  const reco = getNearbyRecommendations(activeData, state, {
+    anchor: nearbyRecoUiState.anchor,
+    kind: nearbyRecoUiState.kind,
+    foodCategory: nearbyRecoUiState.foodCategory,
+    userCoords: gpsState.coords,
+    spotId: nearbyRecoUiState.spotId,
+    zone: nearbyRecoUiState.zone,
+  });
+  const ctx = reco.context || {};
+  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
+  const activeDayLabel = currentDay?.shortLabel || '현재 일차';
+  const foodCategories = Array.isArray(activeData?.foodCategories) && activeData.foodCategories.length > 0
+    ? activeData.foodCategories
+    : FOOD_CATEGORIES;
+  const foodCategoryLabelMap = Object.fromEntries(foodCategories.map((c) => [c.id, `${c.icon} ${c.label}`]));
+  const sightCategoryLabelMap = Object.fromEntries(SIGHTSEEING_CATEGORIES.map((c) => [c.id, `${c.icon} ${c.label}`]));
+  const zoneLabelsMap = activeData?.zoneLabels || ZONE_LABELS;
+  const zoneOptionsHtml = Object.entries(zoneLabelsMap)
+    .map(
+      ([zKey, zLabel]) =>
+        `<option value="${escapeHtml(zKey)}" ${ctx.zone === zKey ? 'selected' : ''}>${escapeHtml(zLabel)}</option>`,
+    )
+    .join('');
+
+  const cardsHtml =
+    reco.items.length > 0
+      ? reco.items
+          .map((item) => {
+            const isFood = item.itemType === 'food';
+            const catLabel = isFood
+              ? foodCategoryLabelMap[item.foodCategory] || '🍽️ 맛집'
+              : sightCategoryLabelMap[item.sightCategory] || '👀 구경';
+            const priceLabel =
+              Number(item.estimatedJpy || 0) > 0
+                ? `예상 ${formatJpy(item.estimatedJpy)} (1인 ${formatJpy(item.perPersonJpy)})`
+                : '무료 / 자유';
+            const subLine = isFood ? item.signature || '' : item.highlight || '';
+            const timeLine = isFood
+              ? item.closeTime
+                ? `영업 ~${item.closeTime}`
+                : ''
+              : item.openHours || item.bestTime || '';
+            const mapLinkAttrs = renderMapLinkAttributes({
+              name: item.name,
+              address: item.area || '',
+              mapQuery: item.mapQuery || item.name,
+              area: item.area || '',
+            });
+            return `
+              <article class="nearby-reco-item" data-nearby-item-id="${escapeHtml(item.id)}" data-nearby-item-type="${escapeHtml(item.itemType)}">
+                <div class="nearby-reco-head">
+                  <div class="nearby-reco-title-wrap">
+                    <span class="badge ${isFood ? 'badge-accent' : 'badge-matcha'}">${escapeHtml(catLabel)}</span>
+                    <strong>${escapeHtml(item.name)}</strong>
+                  </div>
+                  ${item.walkHint ? `<span class="small muted">${escapeHtml(item.walkHint)}</span>` : ''}
+                </div>
+                ${subLine ? `<div class="small">${escapeHtml(subLine)}</div>` : ''}
+                <div class="small muted">${escapeHtml([item.area, timeLine, priceLabel].filter(Boolean).join(' · '))}</div>
+                ${item.tip ? `<div class="small muted">💡 ${escapeHtml(item.tip)}</div>` : ''}
+                <div class="nearby-reco-actions">
+                  <a class="btn btn-sm btn-soft" href="${escapeHtml(item.mapUrl)}" ${mapLinkAttrs} target="_blank" rel="noopener noreferrer">🗺️ 구글맵</a>
+                  <button type="button" class="btn btn-sm btn-primary" data-action="add-nearby-reco-to-day" data-item-type="${escapeHtml(item.itemType)}" data-item-id="${escapeHtml(item.id)}" data-zone="${escapeHtml(item.zone || ctx.zone)}">➕ ${escapeHtml(activeDayLabel)} 일정에 추가</button>
+                </div>
+              </article>
+            `;
+          })
+          .join('')
+      : '<p class="small muted" style="margin:6px 0;">선택한 조건에 맞는 추천이 없습니다. 전체 필터를 눌러 보세요.</p>';
+
+  return `
+    <details class="card card-accordion info-card-accordion nearby-reco-card" id="nearby-reco-section" data-section-key="nearby-reco" data-details-key="sched-nearby-reco" aria-label="숙소·목적지 근처 맛집 및 구경거리 추천">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🍽️ 숙소·목적지 근처 맛집 & 볼거리</div>
+          <div class="info-card-summary-sub">${escapeHtml(ctx.title || '오사카 주변 추천')}</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge badge-accent">맛집 ${reco.totalFoodCount} · 볼거리 ${reco.totalSightCount}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="nearby-anchor-tabs" role="group" aria-label="추천 기준 선택">
+          <button type="button" class="btn btn-sm ${ctx.anchor === 'accommodation' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="accommodation" aria-pressed="${String(ctx.anchor === 'accommodation')}">🏨 숙소 근처</button>
+          <button type="button" class="btn btn-sm ${ctx.anchor === 'destination' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="destination" aria-pressed="${String(ctx.anchor === 'destination')}">📍 목적지 근처</button>
+          <button type="button" class="btn btn-sm ${ctx.anchor === 'gps' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="gps" aria-pressed="${String(ctx.anchor === 'gps')}">📡 내 위치</button>
+          <select class="input nearby-zone-select" data-action="select-nearby-zone" aria-label="권역 직접 선택">${zoneOptionsHtml}</select>
+        </div>
+        <p class="small muted" style="margin:4px 0 8px;">${escapeHtml(ctx.subtitle || '')} (${travelerCount}인 기준)</p>
+        <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
+          <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
+          <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집 (${reco.totalFoodCount})</button>
+          <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경하기 좋은 곳 (${reco.totalSightCount})</button>
+        </div>
+        ${
+          nearbyRecoUiState.kind !== 'sight'
+            ? `
+              <div class="phrase-filter-bar" role="group" aria-label="맛집 메뉴 필터" style="margin-top:6px;">
+                ${foodCategories
+                  .map(
+                    (cat) => `
+                      <button type="button" class="btn btn-sm ${nearbyRecoUiState.foodCategory === cat.id ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-food-category" data-food-category="${escapeHtml(cat.id)}" aria-pressed="${String(nearbyRecoUiState.foodCategory === cat.id)}">${escapeHtml(cat.icon)} ${escapeHtml(cat.label)}</button>
+                    `,
+                  )
+                  .join('')}
+              </div>
+            `
+            : ''
+        }
+        <div class="nearby-reco-grid">${cardsHtml}</div>
+      </div>
+    </details>
+  `;
+}
+
 function renderWeatherGuideCard(activeData) {
   const advice = resolveDecemberWeatherAdvice(weatherUiState.liveData, activeData, {
     forceRain: weatherUiState.forceRain,
@@ -2881,6 +3136,9 @@ function renderScheduleTab(summary) {
             <button type="button" class="btn btn-sm btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(r.id)}">
               ${r.isFoodSpot && r.nearbyCount > 0 ? '🍽️ 맛집 변경·편집' : '✏️ 대안 변경·빼기'}
             </button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="open-nearby-for-spot" data-spot-id="${escapeHtml(r.id)}">
+              🍽️ 주변 추천
+            </button>
             ${
               !isNow
                 ? `<button type="button" class="btn btn-sm btn-soft" data-action="set-now-spot" data-spot-id="${escapeHtml(r.id)}">🎯 지금 일정으로</button>`
@@ -2988,6 +3246,20 @@ function renderScheduleTab(summary) {
           ${arrivalWatchEnabled ? '🟢 도착 감지 중 · 끄기' : '🔔 도착 자동 알림 켜기'}
         </button>
       </div>
+      <div class="arrival-watch-bar">
+        <div style="min-width:0;flex:1 1 190px;">
+          <div class="small"><strong>🍽️ 근처 맛집·볼거리 알림 (550m)</strong></div>
+          <div class="small muted">오사카 주요 권역 근처에 들어가면 추천 맛집·구경거리를 알림으로 띄웁니다.</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-soft ${nearbyRecoAlertsEnabled ? 'is-active' : ''}" data-action="toggle-nearby-reco-alerts" aria-pressed="${String(nearbyRecoAlertsEnabled)}">
+          ${nearbyRecoAlertsEnabled ? '🟢 근처 맛집·볼거리 알림 켜짐' : '🍽️ 근처 맛집·볼거리 알림 켜기'}
+        </button>
+      </div>
+      ${
+        !isStandalonePwa()
+          ? '<div class="input-row" style="justify-content:flex-end;"><button type="button" class="btn btn-sm btn-soft" data-action="trigger-pwa-install">📲 홈 화면에 앱(PWA) 설치</button></div>'
+          : ''
+      }
       ${gpsState.error ? `<div class="small" style="color:var(--danger);">⚠️ ${escapeHtml(gpsState.error)}</div>` : ''}
       ${
         nearest
@@ -3403,10 +3675,13 @@ function renderQuickOnboardingCard(summaryData) {
 
   return `
     ${renderScheduleTopSummaryHtml(summary)}
+    ${renderPwaGpsBannerHtml()}
+    ${renderNearbyZoneAlertBannerHtml()}
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
     ${renderWeatherGuideCard(activeData)}
+    ${renderNearbyRecommendationsCard(activeData, currentDay)}
     ${setupSummarySectionHtml}
     <details class="card card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
       <summary class="card-accordion-summary">
@@ -5349,6 +5624,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
             <p class="small muted" style="margin:2px 0 0;">${escapeHtml(accSummarySub)}</p>
           </div>
           <div class="input-row">
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-nearby-for-accommodation">🍽️ 숙소 근처 맛집·볼거리</button>
             <button type="button" class="btn btn-sm btn-soft" data-action="open-locker-memos">🔐 코인라커 메모</button>
             ${
               accMapUrl
@@ -6685,6 +6961,64 @@ function showArrivalNotification(arrived) {
   }
 }
 
+function showNearbyRecommendationNotification(nearbyAlert) {
+  if (!nearbyAlert) return;
+  const previewNames = [];
+  if (nearbyAlert.topFood?.name) previewNames.push(`🍜 ${nearbyAlert.topFood.name}`);
+  if (nearbyAlert.topSight?.name) previewNames.push(`👀 ${nearbyAlert.topSight.name}`);
+  const summaryLine = previewNames.join(' · ') || '주변 추천 맛집과 구경거리를 확인하세요.';
+  showToast(`📍 ${nearbyAlert.zoneLabel} 근처! ${nearbyAlert.topFood?.name || nearbyAlert.topSight?.name || ''} 등 추천을 확인하세요.`);
+
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+
+  const title = `📍 ${nearbyAlert.zoneLabel} 근처 맛집·볼거리 추천`;
+  const body = `${summaryLine} (${nearbyAlert.distanceLabel})`;
+  const options = {
+    body,
+    icon: './icons/icon-192.png',
+    badge: './icons/icon-192.png',
+    tag: `nearby-reco-${nearbyAlert.zone}`,
+    renotify: true,
+    data: {
+      kind: 'nearby-reco',
+      zone: nearbyAlert.zone,
+      itemId: nearbyAlert.topFood?.id || nearbyAlert.topSight?.id || '',
+      itemType: nearbyAlert.topFood ? 'food' : 'sight',
+      mapUrl: nearbyAlert.mapUrl || '',
+    },
+    actions: [
+      { action: 'view', title: '🍽️ 추천 보기' },
+      { action: 'map', title: '🗺️ 길찾기' },
+    ],
+  };
+
+  if (swRegistration && typeof swRegistration.showNotification === 'function') {
+    swRegistration.showNotification(title, options).catch(() => {
+      try {
+        const n = new Notification(title, { body, icon: './icons/icon-192.png', tag: options.tag });
+        n.onclick = () => {
+          window.focus?.();
+          handleNearbyRecoNotificationAction({ zone: nearbyAlert.zone });
+        };
+      } catch {
+        // ignore notification failure
+      }
+    });
+    return;
+  }
+
+  try {
+    const n = new Notification(title, { body, icon: './icons/icon-192.png', tag: options.tag });
+    n.onclick = () => {
+      window.focus?.();
+      handleNearbyRecoNotificationAction({ zone: nearbyAlert.zone });
+    };
+  } catch {
+    // ignore notification failure
+  }
+}
+
 function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
   if (!pos || !pos.coords) return;
   const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
@@ -6696,6 +7030,7 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
     error: '',
   };
 
+  const activeData = getActiveTripData();
   if (arrivalWatchEnabled || fromWatch) {
     const nowMs = Date.now();
     const excludedSpotIds = [];
@@ -6710,7 +7045,7 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
       excludedSpotIds.push(pendingArrivalSpot.spotId);
     }
 
-    const arrived = detectArrivedSpot(getActiveTripData(), state, coords, {
+    const arrived = detectArrivedSpot(activeData, state, coords, {
       radiusMeters: 120,
       maxAccuracyMeters: 250,
       accuracyMeters,
@@ -6723,6 +7058,29 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
       openArrivalConfirmModal(arrived);
       return;
     }
+
+    if (nearbyRecoAlertsEnabled) {
+      const excludedZones = [];
+      for (const [z, ts] of nearbyZoneCooldownMap.entries()) {
+        if (nowMs - ts < NEARBY_RECO_COOLDOWN_MS) {
+          excludedZones.push(z);
+        } else {
+          nearbyZoneCooldownMap.delete(z);
+        }
+      }
+      const nearbyAlert = detectNearbyZoneAlert(activeData, state, coords, {
+        radiusMeters: 550,
+        maxAccuracyMeters: 250,
+        accuracyMeters,
+        excludedZones,
+      });
+      if (nearbyAlert) {
+        nearbyZoneCooldownMap.set(nearbyAlert.zone, nowMs);
+        lastNearbyZoneAlert = nearbyAlert;
+        showNearbyRecommendationNotification(nearbyAlert);
+      }
+    }
+
     if (accuracyMeters !== null && accuracyMeters > 250) {
       arrivalWatchStatusText = `GPS 오차(${Math.round(accuracyMeters)}m)가 커서 정확한 위치 수신을 기다리는 중입니다.`;
     } else {
@@ -6732,7 +7090,7 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
   render();
 }
 
-function stopArrivalWatch({ silent = false } = {}) {
+function stopArrivalWatch({ silent = false, persistOff = false } = {}) {
   if (
     arrivalWatchId !== null &&
     typeof navigator !== 'undefined' &&
@@ -6748,22 +7106,37 @@ function stopArrivalWatch({ silent = false } = {}) {
   arrivalWatchId = null;
   arrivalWatchEnabled = false;
   arrivalWatchStatusText = '';
+  if (persistOff) {
+    saveGpsAutoPref('off');
+  }
   if (!silent) {
     render();
   }
 }
 
-async function startArrivalWatch() {
+async function startArrivalWatch({ silent = false, isAuto = false, requestNotification = true } = {}) {
   if (
     typeof navigator === 'undefined' ||
     !navigator.geolocation ||
     typeof navigator.geolocation.watchPosition !== 'function'
   ) {
-    showToast('이 브라우저는 GPS 위치 감지를 지원하지 않습니다.');
+    if (!silent) {
+      showToast('이 브라우저는 GPS 위치 감지를 지원하지 않습니다.');
+    }
     return;
   }
 
-  if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+  if (!isAuto) {
+    saveGpsAutoPref('on');
+  }
+
+  if (
+    requestNotification &&
+    !isAuto &&
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    Notification.permission === 'default'
+  ) {
     try {
       await Notification.requestPermission();
     } catch {
@@ -6786,17 +7159,78 @@ async function startArrivalWatch() {
       stopArrivalWatch({ silent: true });
       gpsState = { ...gpsState, status: 'error', error: msg };
       render();
-      showToast(msg);
+      if (!silent || (err && err.code === 1)) {
+        showToast(msg);
+      }
     },
     { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 },
   );
 
-  const hasNotif = typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
-  showToast(
-    hasNotif
-      ? '🔔 도착 자동 알림을 켰습니다. 앱이 열린 상태에서 반경 120m 도착 시 알려드립니다.'
-      : '📍 도착 감지를 켰습니다. 알림 권한이 없으면 화면 확인 창으로 바로 안내합니다.',
-  );
+  if (!silent) {
+    const hasNotif = typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+    showToast(
+      hasNotif
+        ? '🔔 도착·근처 맛집 자동 알림을 켰습니다. 다음부터는 앱을 열면 GPS가 자동으로 켜집니다.'
+        : '📍 도착·근처 추천 감지를 켰습니다. 다음부터는 앱을 열면 GPS가 자동으로 켜집니다.',
+    );
+  }
+}
+
+function tryAutoStartGpsWatch({ fromVisibility = false } = {}) {
+  if (arrivalWatchEnabled) return;
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.geolocation ||
+    typeof navigator.geolocation.watchPosition !== 'function'
+  ) {
+    return;
+  }
+  const pref = readGpsAutoPref();
+  if (pref === 'off') return;
+  if (pref === 'on') {
+    startArrivalWatch({ silent: true, isAuto: true, requestNotification: false });
+    return;
+  }
+  if (!fromVisibility && typeof navigator.permissions?.query === 'function') {
+    navigator.permissions
+      .query({ name: 'geolocation' })
+      .then((status) => {
+        if (status?.state === 'granted' && !arrivalWatchEnabled && readGpsAutoPref() !== 'off') {
+          startArrivalWatch({ silent: true, isAuto: true, requestNotification: false });
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function openNearbyRecoSection({ anchor = 'destination', spotId = null, zone = null } = {}) {
+  nearbyRecoUiState = {
+    ...nearbyRecoUiState,
+    anchor,
+    spotId: spotId || null,
+    zone: zone || null,
+  };
+  pendingOpenDetailsKeys.add('sched-nearby-reco');
+  if (state.activeTab !== 'schedule') {
+    state = setActiveTab(state, 'schedule');
+    profileStore.saveActiveState(state);
+  }
+  render();
+  const section = document.getElementById('nearby-reco-section');
+  if (section) {
+    if ('open' in section) section.open = true;
+    if (typeof section.scrollIntoView === 'function') {
+      section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    }
+  }
+}
+
+function handleNearbyRecoNotificationAction({ zone = '' } = {}) {
+  if (zone) {
+    openNearbyRecoSection({ anchor: 'zone', zone });
+  } else {
+    openNearbyRecoSection({ anchor: gpsState.coords ? 'gps' : 'destination' });
+  }
 }
 
 function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayId = '' } = {}) {
@@ -8119,11 +8553,163 @@ document.addEventListener('click', (event) => {
 
   if (action === 'toggle-arrival-watch') {
     if (arrivalWatchEnabled) {
-      stopArrivalWatch();
+      stopArrivalWatch({ persistOff: true });
       showToast('🔕 도착 자동 알림을 껐습니다.');
     } else {
       startArrivalWatch();
     }
+    return;
+  }
+
+  if (action === 'enable-gps-and-alerts') {
+    nearbyRecoAlertsEnabled = true;
+    saveNearbyAlertsPref(true);
+    gpsBannerDismissed = true;
+    startArrivalWatch();
+    return;
+  }
+
+  if (action === 'toggle-nearby-reco-alerts') {
+    nearbyRecoAlertsEnabled = !nearbyRecoAlertsEnabled;
+    saveNearbyAlertsPref(nearbyRecoAlertsEnabled);
+    render();
+    showToast(
+      nearbyRecoAlertsEnabled
+        ? '🍽️ 근처 맛집·볼거리 알림을 켰습니다.'
+        : '🔕 근처 맛집·볼거리 알림을 껐습니다.',
+    );
+    return;
+  }
+
+  if (action === 'trigger-pwa-install') {
+    if (deferredInstallPrompt && typeof deferredInstallPrompt.prompt === 'function') {
+      const promptEvent = deferredInstallPrompt;
+      deferredInstallPrompt = null;
+      Promise.resolve(promptEvent.prompt())
+        .then(() => promptEvent.userChoice)
+        .then((choice) => {
+          if (choice?.outcome === 'accepted') {
+            pwaInstallDismissed = true;
+            showToast('📲 홈 화면에 앱 설치를 시작했습니다.');
+          }
+          render();
+        })
+        .catch(() => {
+          render();
+        });
+      return;
+    }
+    if (isIosSafari()) {
+      showToast('📲 Safari 하단 공유(↑) → "홈 화면에 추가"를 누르면 앱처럼 설치됩니다.');
+      return;
+    }
+    showToast('📲 브라우저 메뉴(⋮)에서 "홈 화면에 추가" 또는 "앱 설치"를 눌러 주세요.');
+    return;
+  }
+
+  if (action === 'dismiss-pwa-install') {
+    pwaInstallDismissed = true;
+    gpsBannerDismissed = true;
+    render();
+    return;
+  }
+
+  if (action === 'dismiss-nearby-alert') {
+    lastNearbyZoneAlert = null;
+    render();
+    return;
+  }
+
+  if (action === 'set-nearby-anchor') {
+    const anchor = actionEl.dataset.anchor || 'destination';
+    nearbyRecoUiState = {
+      ...nearbyRecoUiState,
+      anchor,
+      ...(anchor !== 'zone' ? { zone: null } : {}),
+    };
+    if (anchor === 'gps' && !gpsState.coords && navigator?.geolocation?.getCurrentPosition) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => handleGpsPositionUpdate(pos, { fromWatch: false }),
+        () => render(),
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 },
+      );
+    }
+    render();
+    return;
+  }
+
+  if (action === 'set-nearby-kind') {
+    nearbyRecoUiState = {
+      ...nearbyRecoUiState,
+      kind: actionEl.dataset.kind || 'all',
+    };
+    render();
+    return;
+  }
+
+  if (action === 'set-nearby-food-category') {
+    nearbyRecoUiState = {
+      ...nearbyRecoUiState,
+      foodCategory: actionEl.dataset.foodCategory || 'all',
+    };
+    render();
+    return;
+  }
+
+  if (action === 'open-nearby-for-accommodation') {
+    openNearbyRecoSection({ anchor: 'accommodation' });
+    return;
+  }
+
+  if (action === 'open-nearby-for-spot') {
+    openNearbyRecoSection({ anchor: 'destination', spotId: actionEl.dataset.spotId || null });
+    return;
+  }
+
+  if (action === 'open-nearby-for-zone') {
+    openNearbyRecoSection({ anchor: 'zone', zone: actionEl.dataset.zone || '' });
+    return;
+  }
+
+  if (action === 'add-nearby-reco-to-day') {
+    const itemType = actionEl.dataset.itemType === 'sight' ? 'sight' : 'food';
+    const itemId = actionEl.dataset.itemId || '';
+    const zone = actionEl.dataset.zone || '';
+    const activeData = getActiveTripData();
+    const pool =
+      itemType === 'sight'
+        ? activeData?.nearbySightseeingPool?.[zone] || []
+        : activeData?.nearbyFoodPool?.[zone] || [];
+    const item = pool.find((entry) => entry && entry.id === itemId);
+    if (!item) return;
+
+    const spotType =
+      itemType === 'food'
+        ? item.foodCategory === 'cafe'
+          ? 'cafe'
+          : 'restaurant'
+        : item.sightCategory === 'shopping'
+          ? 'shopping'
+          : 'sightseeing';
+    const targetDayId = state.activeDayId || 'day1';
+    const targetDay = activeData?.days?.find((d) => d.id === targetDayId);
+    const nextState = addCustomAddedSpot(state, targetDayId, {
+      name: item.name,
+      spotType,
+      durationMin: Number(item.durationMin) || 60,
+      estimatedJpy: Number(item.estimatedJpy) || 0,
+      mapQuery: item.mapQuery || item.name,
+      area: item.area || '',
+      zone: item.zone || zone,
+      signature: item.signature || item.highlight || '',
+      tip: item.tip || '',
+    });
+    pendingOpenDetailsKeys.add('sched-full-timeline');
+    commitState(
+      nextState,
+      `➕ "${item.name}"을(를) ${targetDay?.shortLabel || '현재 일차'} 일정에 추가했습니다.`,
+      { undoable: true },
+    );
     return;
   }
 
@@ -9921,6 +10507,19 @@ document.addEventListener('change', (event) => {
     return;
   }
 
+  if (event.target && event.target.dataset?.action === 'select-nearby-zone') {
+    const nextZone = String(event.target.value || '').trim();
+    if (nextZone) {
+      nearbyRecoUiState = {
+        ...nearbyRecoUiState,
+        anchor: 'zone',
+        zone: nextZone,
+      };
+      render();
+    }
+    return;
+  }
+
   if (event.target && event.target.id === 'import-file-input') {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -10247,6 +10846,7 @@ const initialBootParams =
   typeof window !== 'undefined' ? new URLSearchParams(window.location.search || '') : null;
 const initialArrivalSpot = initialBootParams ? initialBootParams.get('arrivalSpot') || '' : '';
 const initialArrivalDay = initialBootParams ? initialBootParams.get('arrivalDay') || '' : '';
+const initialNearbyZone = initialBootParams ? initialBootParams.get('nearbyZone') || '' : '';
 const initialQueryDay =
   typeof window !== 'undefined' ? parseDayQueryParam(window.location.search, getActiveTripData().days) : null;
 const initialHashTab = getTabFromHash();
@@ -10419,19 +11019,33 @@ if (typeof window !== 'undefined') {
   let lastVisibilitySyncAt = 0;
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && tripSyncClient && !isOffline) {
-        const now = Date.now();
-        if (now - lastVisibilitySyncAt >= 3000) {
-          lastVisibilitySyncAt = now;
-          tripSyncClient.flushPending(TRIP_DATA, { silent: true });
+      if (document.visibilityState === 'visible') {
+        if (!isOffline) {
+          tryAutoStartGpsWatch({ fromVisibility: true });
+        }
+        if (tripSyncClient && !isOffline) {
+          const now = Date.now();
+          if (now - lastVisibilitySyncAt >= 3000) {
+            lastVisibilitySyncAt = now;
+            tripSyncClient.flushPending(TRIP_DATA, { silent: true });
+          }
         }
       }
     });
   }
 
-  // 웹(브라우저) 전용: 앱 설치 안내를 띄우지 않는다.
+  // PWA 설치 프롬프트 캡처 및 설치 완료 안내
   window.addEventListener('beforeinstallprompt', (event) => {
     event.preventDefault();
+    deferredInstallPrompt = event;
+    render();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    pwaInstallDismissed = true;
+    showToast('📲 앱이 홈 화면에 설치되었습니다!');
+    render();
   });
 
   if (
@@ -10456,6 +11070,8 @@ if (typeof window !== 'undefined') {
       navigator.serviceWorker.addEventListener('message', (event) => {
         if (event.data?.type === 'ARRIVAL_NOTIFICATION_ACTION') {
           handleArrivalNotificationAction(event.data);
+        } else if (event.data?.type === 'NEARBY_RECO_NOTIFICATION_ACTION') {
+          handleNearbyRecoNotificationAction(event.data);
         }
       });
     }
@@ -10578,7 +11194,10 @@ try {
         spotId: initialArrivalSpot,
         dayId: initialArrivalDay,
       });
+    } else if (initialNearbyZone) {
+      handleNearbyRecoNotificationAction({ zone: initialNearbyZone });
     }
+    tryAutoStartGpsWatch();
     if (activeSyncRoomCode) {
       connectSyncRoom(activeSyncRoomCode, { pushInitialIfEmpty: false });
     }

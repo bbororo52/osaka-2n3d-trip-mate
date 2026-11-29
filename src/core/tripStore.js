@@ -3431,6 +3431,16 @@ function buildCustomSpotTypeMeta(rawType) {
       defaultSignature: '직접 추가한 쇼핑 스팟',
     };
   }
+  if (value === 'sightseeing' || value === '구경' || value === '명소' || value === '관광') {
+    return {
+      spotType: 'sightseeing',
+      category: '구경',
+      costCategory: 'other',
+      isFoodSpot: false,
+      foodCategory: '',
+      defaultSignature: '직접 추가한 구경·명소 스팟',
+    };
+  }
   return {
     spotType: 'restaurant',
     category: '먹방',
@@ -3502,14 +3512,14 @@ function normalizeCustomSpot(rawSpot, dayId, fallbackIdx = 0) {
 export function addCustomAddedSpot(
   state,
   dayId,
-  { name, spotType = 'restaurant', time = '', durationMin = 45, estimatedJpy = 0, mapQuery = '' } = {},
+  { name, spotType = 'restaurant', time = '', durationMin = 45, estimatedJpy = 0, mapQuery = '', area = '', zone = '', signature = '', tip = '' } = {},
 ) {
   const targetDayId = typeof dayId === 'string' ? dayId.trim() : '';
   if (!targetDayId) return state;
 
   const id = `custom-${targetDayId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const spot = normalizeCustomSpot(
-    { id, name, spotType, time, durationMin, estimatedJpy, mapQuery },
+    { id, name, spotType, time, durationMin, estimatedJpy, mapQuery, area, zone, signature, tip },
     targetDayId,
     0,
   );
@@ -9501,4 +9511,266 @@ export function createBookingFormDraftStore(storage = null) {
     clearAllDrafts,
     pruneOrphans,
   };
+}
+
+export const DEFAULT_ZONE_LABELS = {
+  'dotonbori-namba': '도톤보리·난바',
+  'shinsaibashi-horie': '신사이바시·호리에',
+  umeda: '우메다',
+  'kuromon-namba': '구로몬·니폰바시',
+  shinsekai: '신세카이·텐노지',
+  castle: '오사카성·모리노미야',
+  airport: '간사이공항·린쿠',
+};
+
+function getAvailableNearbyZones(tripData) {
+  const foodPool = tripData?.nearbyFoodPool && typeof tripData.nearbyFoodPool === 'object' ? tripData.nearbyFoodPool : {};
+  const sightPool =
+    tripData?.nearbySightseeingPool && typeof tripData.nearbySightseeingPool === 'object'
+      ? tripData.nearbySightseeingPool
+      : {};
+  const zoneCoordsMap =
+    tripData?.zoneCoords && typeof tripData.zoneCoords === 'object' ? tripData.zoneCoords : DEFAULT_ZONE_COORDS;
+  return Object.keys(zoneCoordsMap).filter(
+    (z) =>
+      (Array.isArray(foodPool[z]) && foodPool[z].length > 0) ||
+      (Array.isArray(sightPool[z]) && sightPool[z].length > 0),
+  );
+}
+
+export function resolveNearbyContext(
+  tripData,
+  state,
+  { anchor = 'destination', userCoords = null, spotId = null, zone = null } = {},
+) {
+  const zoneLabels = {
+    ...DEFAULT_ZONE_LABELS,
+    ...(tripData?.zoneLabels && typeof tripData.zoneLabels === 'object' ? tripData.zoneLabels : {}),
+  };
+  const zoneCoordsMap = {
+    ...DEFAULT_ZONE_COORDS,
+    ...(tripData?.zoneCoords && typeof tripData.zoneCoords === 'object' ? tripData.zoneCoords : {}),
+  };
+  const availableZones = getAvailableNearbyZones(tripData);
+
+  if (anchor === 'zone' && typeof zone === 'string' && zoneCoordsMap[zone]) {
+    const zoneLabel = zoneLabels[zone] || zone;
+    return {
+      anchor: 'zone',
+      zone,
+      zoneLabel,
+      configured: true,
+      hasGps: isValidCoord(userCoords),
+      title: `📍 ${zoneLabel} 권역 추천`,
+      subtitle: `${zoneLabel} 일대 추천 맛집·구경하기 좋은 곳`,
+      originCoords: { ...zoneCoordsMap[zone] },
+    };
+  }
+
+  if (anchor === 'accommodation') {
+    const acc = state?.accommodation && typeof state.accommodation === 'object' ? state.accommodation : {};
+    const configured = hasConfiguredAccommodation(state);
+    const accText = configured ? [acc.name, acc.area, acc.address].filter(Boolean).join(' ') : '';
+    const inferred = inferOsakaZoneFromText(accText, 'shinsaibashi-horie');
+    const resolvedZone = availableZones.includes(inferred.zone) ? inferred.zone : 'shinsaibashi-horie';
+    const zoneLabel = zoneLabels[resolvedZone] || resolvedZone;
+    const accName = typeof acc.name === 'string' && acc.name.trim() ? acc.name.trim() : typeof acc.area === 'string' ? acc.area.trim() : '';
+    return {
+      anchor: 'accommodation',
+      zone: resolvedZone,
+      zoneLabel,
+      configured,
+      hasGps: isValidCoord(userCoords),
+      title: configured && accName ? `🏨 ${accName} 근처 (${zoneLabel})` : `🏨 숙소 권역 추천 (${zoneLabel})`,
+      subtitle: configured
+        ? `${[acc.area, acc.address].filter(Boolean).join(' · ') || zoneLabel} 주변 맛집·구경거리`
+        : '숙소를 등록하면 숙소 위치에 맞춰 주변 맛집·구경거리를 자동 추천합니다.',
+      originCoords: zoneCoordsMap[resolvedZone] ? { ...zoneCoordsMap[resolvedZone] } : inferred.coords,
+    };
+  }
+
+  if (anchor === 'gps') {
+    if (isValidCoord(userCoords) && availableZones.length > 0) {
+      let bestZone = availableZones[0];
+      let bestDist = Infinity;
+      for (const z of availableZones) {
+        const coords = zoneCoordsMap[z];
+        const dist = calculateDistanceMeters(userCoords, coords);
+        if (dist !== null && dist < bestDist) {
+          bestDist = dist;
+          bestZone = z;
+        }
+      }
+      const zoneLabel = zoneLabels[bestZone] || bestZone;
+      const distanceMeters = Number.isFinite(bestDist) ? bestDist : 0;
+      const distanceLabel = formatDistanceLabel(distanceMeters);
+      return {
+        anchor: 'gps',
+        zone: bestZone,
+        zoneLabel,
+        configured: true,
+        hasGps: true,
+        distanceMeters,
+        distanceLabel,
+        title: `📡 내 현재 위치 근처 (${zoneLabel})`,
+        subtitle: `${zoneLabel} 중심에서 ${distanceLabel} · 지금 가기 좋은 곳`,
+        originCoords: { lat: userCoords.lat, lng: userCoords.lng },
+      };
+    }
+    const fallbackDest = resolveNearbyContext(tripData, state, { anchor: 'destination', userCoords: null, spotId });
+    return {
+      ...fallbackDest,
+      anchor: 'gps',
+      hasGps: false,
+      subtitle: 'GPS를 켜면 현재 내 위치 기준 가장 가까운 맛집·구경거리를 바로 보여줍니다.',
+    };
+  }
+
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  let targetSpot = null;
+  if (typeof spotId === 'string' && spotId.trim()) {
+    for (const day of days) {
+      const evaluated = evaluateDaySchedule(day, state, tripData);
+      const found = (evaluated.spots || []).find((s) => s && s.id === spotId.trim());
+      if (found) {
+        targetSpot = found;
+        break;
+      }
+    }
+  }
+  if (!targetSpot) {
+    targetSpot = getNowSpot(tripData, state)?.spot || null;
+  }
+  if (!targetSpot && days.length > 0) {
+    const activeDay = days.find((d) => d && d.id === state?.activeDayId) || days[0];
+    const evaluated = evaluateDaySchedule(activeDay, state, tripData);
+    targetSpot = (evaluated.spots || []).find((s) => s && !s.skipped) || (evaluated.spots || [])[0] || null;
+  }
+
+  const rawZone = typeof targetSpot?.zone === 'string' ? targetSpot.zone.trim() : '';
+  const inferred = inferOsakaZoneFromText(
+    [targetSpot?.name, targetSpot?.area, targetSpot?.address].filter(Boolean).join(' '),
+    'dotonbori-namba',
+  );
+  const resolvedZone = availableZones.includes(rawZone)
+    ? rawZone
+    : availableZones.includes(inferred.zone)
+      ? inferred.zone
+      : availableZones[0] || 'dotonbori-namba';
+  const zoneLabel = zoneLabels[resolvedZone] || resolvedZone;
+  const spotName = typeof targetSpot?.name === 'string' ? targetSpot.name.trim() : '';
+
+  return {
+    anchor: 'destination',
+    zone: resolvedZone,
+    zoneLabel,
+    configured: Boolean(targetSpot),
+    hasGps: isValidCoord(userCoords),
+    spotId: targetSpot?.id || '',
+    spotName,
+    title: spotName ? `📍 ${spotName} 근처 (${zoneLabel})` : `📍 주요 목적지 근처 (${zoneLabel})`,
+    subtitle: `${zoneLabel} 일대 추천 맛집·구경하기 좋은 곳`,
+    originCoords: targetSpot?.coords || (zoneCoordsMap[resolvedZone] ? { ...zoneCoordsMap[resolvedZone] } : null),
+  };
+}
+
+export function getNearbyRecommendations(
+  tripData,
+  state,
+  { anchor = 'destination', kind = 'all', foodCategory = 'all', userCoords = null, spotId = null, zone = null } = {},
+) {
+  const context = resolveNearbyContext(tripData, state, { anchor, userCoords, spotId, zone });
+  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
+  const foodPool = tripData?.nearbyFoodPool && typeof tripData.nearbyFoodPool === 'object' ? tripData.nearbyFoodPool : {};
+  const sightPool =
+    tripData?.nearbySightseeingPool && typeof tripData.nearbySightseeingPool === 'object'
+      ? tripData.nearbySightseeingPool
+      : {};
+
+  const rawFoods = Array.isArray(foodPool[context.zone]) ? foodPool[context.zone] : [];
+  const rawSights = Array.isArray(sightPool[context.zone]) ? sightPool[context.zone] : [];
+
+  const mapItem = (item, itemType) => ({
+    ...item,
+    itemType,
+    zone: item.zone || context.zone,
+    estimatedJpy: Number(item.estimatedJpy || 0),
+    perPersonJpy: Math.round(Number(item.estimatedJpy || 0) / travelerCount),
+    mapUrl: buildGoogleMapsUrl(item.mapQuery || item.name, userCoords),
+  });
+
+  const allFoods = rawFoods.map((item) => mapItem(item, 'food'));
+  const foods =
+    foodCategory && foodCategory !== 'all'
+      ? allFoods.filter((item) => item.foodCategory === foodCategory)
+      : allFoods;
+  const sights = rawSights.map((item) => mapItem(item, 'sight'));
+
+  const items = kind === 'food' ? foods : kind === 'sight' ? sights : [...foods, ...sights];
+  return {
+    context,
+    foods,
+    sights,
+    totalFoodCount: allFoods.length,
+    totalSightCount: sights.length,
+    items,
+  };
+}
+
+export function detectNearbyZoneAlert(
+  tripData,
+  state,
+  userCoords,
+  { radiusMeters = 550, maxAccuracyMeters = 250, accuracyMeters = null, excludedZones = [] } = {},
+) {
+  if (!isValidCoord(userCoords)) return null;
+  if (accuracyMeters !== null && accuracyMeters !== undefined) {
+    const acc = Number(accuracyMeters);
+    if (!Number.isFinite(acc) || acc > maxAccuracyMeters) return null;
+  }
+
+  const maxRadius = Number(radiusMeters) > 0 ? Number(radiusMeters) : 550;
+  const excludedSet = new Set(Array.isArray(excludedZones) ? excludedZones : Array.from(excludedZones || []));
+  const zoneLabels = {
+    ...DEFAULT_ZONE_LABELS,
+    ...(tripData?.zoneLabels && typeof tripData.zoneLabels === 'object' ? tripData.zoneLabels : {}),
+  };
+  const zoneCoordsMap = {
+    ...DEFAULT_ZONE_COORDS,
+    ...(tripData?.zoneCoords && typeof tripData.zoneCoords === 'object' ? tripData.zoneCoords : {}),
+  };
+  const availableZones = getAvailableNearbyZones(tripData);
+  const foodPool = tripData?.nearbyFoodPool && typeof tripData.nearbyFoodPool === 'object' ? tripData.nearbyFoodPool : {};
+  const sightPool =
+    tripData?.nearbySightseeingPool && typeof tripData.nearbySightseeingPool === 'object'
+      ? tripData.nearbySightseeingPool
+      : {};
+
+  let best = null;
+  for (const z of availableZones) {
+    if (excludedSet.has(z)) continue;
+    const coords = zoneCoordsMap[z];
+    const distanceMeters = calculateDistanceMeters(userCoords, coords);
+    if (distanceMeters === null || distanceMeters > maxRadius) continue;
+    if (!best || distanceMeters < best.distanceMeters) {
+      const foods = Array.isArray(foodPool[z]) ? foodPool[z] : [];
+      const sights = Array.isArray(sightPool[z]) ? sightPool[z] : [];
+      const topFood = foods[0] || null;
+      const topSight = sights[0] || null;
+      const firstTarget = topFood || topSight;
+      if (!firstTarget) continue;
+      best = {
+        zone: z,
+        zoneLabel: zoneLabels[z] || z,
+        distanceMeters,
+        distanceLabel: formatDistanceLabel(distanceMeters),
+        topFood,
+        topSight,
+        foodCount: foods.length,
+        sightCount: sights.length,
+        mapUrl: buildGoogleMapsUrl(firstTarget.mapQuery || firstTarget.name, userCoords),
+      };
+    }
+  }
+  return best;
 }

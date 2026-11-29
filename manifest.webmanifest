@@ -1,13 +1,17 @@
 {
+  "id": "./",
   "name": "일본 여행 가이드",
   "short_name": "일본 여행 가이드",
   "description": "항공권·숙소에 맞춰 시작지부터 자동 구성되는 일본 여행 일정·동선·예산·회화 동행 가이드",
   "start_url": "./",
   "scope": "./",
-  "display": "browser",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait-primary",
   "background_color": "#faf7f2",
   "theme_color": "#d94e28",
   "lang": "ko",
+  "categories": ["travel", "navigation", "lifestyle"],
   "icons": [
     {
       "src": "./icons/icon-192.png",
@@ -20,6 +24,26 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "오늘 일정",
+      "short_name": "일정",
+      "url": "./#schedule",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "예산·정산",
+      "short_name": "예산",
+      "url": "./#budget",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "항공·숙소",
+      "short_name": "항공·숙소",
+      "url": "./#flight",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }
