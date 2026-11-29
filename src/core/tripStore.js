@@ -62,25 +62,119 @@ function sanitizeCompanionNames(raw) {
   return cleaned;
 }
 
-function cloneDefaultAccommodation(tripData) {
+const ATTACHMENT_SLOTS = ['flight', 'accommodation', 'clinic'];
+
+function cloneEmptyAccommodation() {
   return {
-    name: tripData?.defaultAccommodation?.name || '',
-    area: tripData?.defaultAccommodation?.area || '',
-    address: tripData?.defaultAccommodation?.address || '',
-    checkIn: tripData?.defaultAccommodation?.checkIn || '',
-    checkOut: tripData?.defaultAccommodation?.checkOut || '',
-    memo: tripData?.defaultAccommodation?.memo || '',
+    name: '',
+    area: '',
+    address: '',
+    checkIn: '',
+    checkOut: '',
+    memo: '',
   };
 }
 
-function cloneDefaultClinicBooking(tripData) {
+function cloneEmptyClinicBooking() {
   return {
-    name: tripData?.defaultClinicBooking?.name || '',
-    area: tripData?.defaultClinicBooking?.area || '',
-    visitTime: tripData?.defaultClinicBooking?.visitTime || '',
-    address: tripData?.defaultClinicBooking?.address || '',
-    estimatedJpy: Number(tripData?.defaultClinicBooking?.estimatedJpy || 0),
-    memo: tripData?.defaultClinicBooking?.memo || '',
+    name: '',
+    area: '',
+    visitTime: '',
+    address: '',
+    estimatedJpy: 0,
+    memo: '',
+  };
+}
+
+function cloneEmptyTripPeriod() {
+  return {
+    startDate: '',
+    endDate: '',
+  };
+}
+
+const KO_WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
+
+function isIsoDateString(val) {
+  if (typeof val !== 'string') return false;
+  const m = val.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+function addDaysToIsoDate(isoDate, deltaDays) {
+  if (!isIsoDateString(isoDate) || !Number.isFinite(Number(deltaDays))) return '';
+  const [year, month, day] = isoDate.trim().split('-').map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day + Math.round(Number(deltaDays))));
+  const yy = String(d.getUTCFullYear()).padStart(4, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function sanitizeTripPeriod(rawPeriod) {
+  const startRaw = typeof rawPeriod?.startDate === 'string' ? rawPeriod.startDate.trim() : '';
+  const endRaw = typeof rawPeriod?.endDate === 'string' ? rawPeriod.endDate.trim() : '';
+  const startDate = isIsoDateString(startRaw) ? startRaw : '';
+  let endDate = isIsoDateString(endRaw) ? endRaw : '';
+  if (startDate && (!endDate || endDate < startDate)) {
+    endDate = addDaysToIsoDate(startDate, 2);
+  }
+  return { startDate, endDate };
+}
+
+export function formatKoreanDateLabel(isoDate) {
+  if (!isIsoDateString(isoDate)) return '';
+  const [year, month, day] = isoDate.trim().split('-').map(Number);
+  const weekday = KO_WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+  return `${month}/${day} (${weekday})`;
+}
+
+export function formatHeaderPeriodLabel(tripPeriod, dayCount = 3) {
+  const clean = sanitizeTripPeriod(tripPeriod);
+  if (!clean.startDate) return '기간 미설정';
+  const [sy, sm, sd] = clean.startDate.split('-').map(Number);
+  const sw = KO_WEEKDAYS[new Date(Date.UTC(sy, sm - 1, sd)).getUTCDay()];
+  const endIso = clean.endDate || addDaysToIsoDate(clean.startDate, Math.max(0, dayCount - 1));
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const ew = KO_WEEKDAYS[new Date(Date.UTC(ey, em - 1, ed)).getUTCDay()];
+  return `${sm}.${sd}(${sw}) ~ ${em}.${ed}(${ew})`;
+}
+
+export function hasConfiguredTripPeriod(state) {
+  return isIsoDateString(state?.tripPeriod?.startDate);
+}
+
+export function hasConfiguredAccommodation(state) {
+  const acc = state?.accommodation;
+  if (!acc || typeof acc !== 'object') return false;
+  return Boolean(
+    (typeof acc.name === 'string' && acc.name.trim()) ||
+      (typeof acc.address === 'string' && acc.address.trim()) ||
+      (typeof acc.area === 'string' && acc.area.trim()),
+  );
+}
+
+export function hasConfiguredClinic(state) {
+  const clinic = state?.clinicBooking;
+  if (!clinic || typeof clinic !== 'object') return false;
+  return Boolean(
+    (typeof clinic.name === 'string' && clinic.name.trim()) ||
+      (typeof clinic.address === 'string' && clinic.address.trim()) ||
+      (typeof clinic.visitTime === 'string' && clinic.visitTime.trim()),
+  );
+}
+
+export function createEmptyBookingAttachments() {
+  return {
+    flight: null,
+    accommodation: null,
+    clinic: null,
   };
 }
 
@@ -93,7 +187,14 @@ function sanitizeBookingAttachmentMeta(raw) {
   const width = Number.isFinite(Number(raw.width)) && Number(raw.width) >= 0 ? Math.round(Number(raw.width)) : 0;
   const height = Number.isFinite(Number(raw.height)) && Number(raw.height) >= 0 ? Math.round(Number(raw.height)) : 0;
   const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0 ? Math.round(Number(raw.updatedAt)) : 0;
-  if (!fileName && !sizeBytes && !updatedAt) return null;
+  const rawDataUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl.trim() : '';
+  const dataUrl =
+    rawDataUrl &&
+    rawDataUrl.length <= 450000 &&
+    /^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(rawDataUrl)
+      ? rawDataUrl
+      : '';
+  if (!fileName && !sizeBytes && !updatedAt && !dataUrl) return null;
   return {
     fileName: fileName || '예약 확인서.jpg',
     mimeType,
@@ -101,7 +202,21 @@ function sanitizeBookingAttachmentMeta(raw) {
     width,
     height,
     updatedAt,
+    ...(dataUrl ? { dataUrl } : {}),
   };
+}
+
+function sanitizeOptionalBudgetKrw(raw, fallback = null) {
+  if (raw === undefined) return fallback;
+  if (raw === null) return null;
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/[,\s원]/g, '').trim();
+    if (!cleaned) return null;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : fallback;
 }
 
 export function createInitialState(tripData) {
@@ -135,25 +250,24 @@ export function createInitialState(tripData) {
     extraExpenses: [],
     spotNotes: {},
     checkedItems: [],
+    tripPeriod: cloneEmptyTripPeriod(),
     settings: {
       exchangeRate: defaultRate,
       totalBudgetJpy: defaultBudget,
+      totalBudgetKrw: null,
       travelerCount: defaultTravelers,
       companionNames: [],
       flightCostKrw: 0,
     },
-    accommodation: cloneDefaultAccommodation(tripData),
-    clinicBooking: cloneDefaultClinicBooking(tripData),
+    accommodation: cloneEmptyAccommodation(),
+    clinicBooking: cloneEmptyClinicBooking(),
     bookingSecrets: {
       passengerName: '',
       agencyRef: '',
       ticketNo: '',
       airlineRef: '',
     },
-    bookingAttachments: {
-      flight: null,
-      clinic: null,
-    },
+    bookingAttachments: createEmptyBookingAttachments(),
     showSensitive: false,
   };
 }
@@ -725,6 +839,7 @@ export function getLateNightReturnGuide({
   travelerCount = 3,
   isFoodSpot = false,
   spotId = '',
+  hotelName = '',
 } = {}) {
   const EVENING_SPOT_IDS = new Set(['d1-dinner', 'd1-snack', 'd2-dinner']);
   const isEveningId = EVENING_SPOT_IDS.has(spotId);
@@ -746,9 +861,10 @@ export function getLateNightReturnGuide({
   const taxiBaseJpy = info.baseTaxiJpy;
   const taxiLateNightJpy = Math.round((taxiBaseJpy * 1.2) / 100) * 100;
   const displayTaxiJpy = isLateNight ? taxiLateNightJpy : taxiBaseJpy;
+  const resolvedHotelName = typeof hotelName === 'string' && hotelName.trim() ? hotelName.trim() : '숙소';
 
   return {
-    hotelName: '헨나 호텔 오사카 난바',
+    hotelName: resolvedHotelName,
     areaLabel: info.areaLabel,
     walkMinutes: info.walkMin,
     taxiBaseJpy,
@@ -759,7 +875,7 @@ export function getLateNightReturnGuide({
     isLateNight,
     endTime: endMin !== null ? formatMinutesToTime(endMin) : '',
     lastTrainNote: info.lastTrainNote,
-    summaryText: `헨나 호텔 도보 약 ${info.walkMin}분 · 23시 이후 심야할증(+20%) 택시 1대 약 ¥${taxiLateNightJpy.toLocaleString('ko-KR')} (1인 약 ¥${Math.round(taxiLateNightJpy / count).toLocaleString('ko-KR')})`,
+    summaryText: `${resolvedHotelName} 도보 약 ${info.walkMin}분 · 23시 이후 심야할증(+20%) 택시 1대 약 ¥${taxiLateNightJpy.toLocaleString('ko-KR')} (1인 약 ¥${Math.round(taxiLateNightJpy / count).toLocaleString('ko-KR')})`,
   };
 }
 
@@ -882,6 +998,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     travelerCount,
     isFoodSpot: Boolean(spot.isFoodSpot),
     spotId: spot.id,
+    hotelName: hasConfiguredAccommodation(state) ? state.accommodation.name : '',
   });
 
   return {
@@ -954,8 +1071,338 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   };
 }
 
+const ZONE_INFERENCE_RULES = [
+  { zone: 'umeda', re: /우메다|히가시우메다|오사카역|梅田|曾根崎|sonezaki|umeda|kita-ku/i },
+  { zone: 'shinsaibashi-horie', re: /신사이바시|니시신사이바시|미나미센바|아메리카무라|아메무라|호리에|헨나|心斎橋|西心斎橋|南船場|堀江|shinsaibashi|minamisenba|nishishinsaibashi|henn/i },
+  { zone: 'kuromon-namba', re: /구로몬|니폰바시|닛폰바시|흑문|黒門|日本橋|nipponbashi|kuromon/i },
+  { zone: 'dotonbori-namba', re: /난바|난카이|도톤보리|센니치마에|難波|道頓堀|千日前|namba|dotonbori|nanba/i },
+  { zone: 'shinsekai', re: /신세카이|텐노지|츠텐카쿠|도부쓰엔|에비스초|新世界|天王寺|通天閣|shinsekai|tennoji/i },
+  { zone: 'castle', re: /오사카성|모리노미야|다니마치|大阪城|森ノ宮|osaka\s*castle/i },
+  { zone: 'airport', re: /간사이|공항|린쿠|関西|kansai\s*airport|kix/i },
+];
+
+export function inferOsakaZoneFromText(rawText, fallback = 'shinsaibashi-horie') {
+  const text = typeof rawText === 'string' ? rawText : '';
+  for (const rule of ZONE_INFERENCE_RULES) {
+    if (rule.re.test(text)) {
+      return {
+        zone: rule.zone,
+        coords: DEFAULT_ZONE_COORDS[rule.zone] ? { ...DEFAULT_ZONE_COORDS[rule.zone] } : null,
+      };
+    }
+  }
+  const safeZone = DEFAULT_ZONE_COORDS[fallback] ? fallback : 'shinsaibashi-horie';
+  return {
+    zone: safeZone,
+    coords: { ...DEFAULT_ZONE_COORDS[safeZone] },
+  };
+}
+
+function extractTimeFromBookingText(rawText, fallback = null) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return fallback;
+  const text = rawText.trim();
+  const ampmMatch = text.match(/(오전|오후|AM|PM|午前|午後)\s*(\d{1,2}):(\d{2})/i);
+  if (ampmMatch) {
+    const marker = ampmMatch[1].toUpperCase();
+    let hour = Number(ampmMatch[2]);
+    const min = Number(ampmMatch[3]);
+    if (Number.isInteger(hour) && Number.isInteger(min) && min >= 0 && min <= 59) {
+      if ((marker === '오후' || marker === 'PM' || marker === '午後') && hour < 12) hour += 12;
+      if ((marker === '오전' || marker === 'AM' || marker === '午前') && hour === 12) hour = 0;
+      if (hour >= 0 && hour <= 23) {
+        return `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+      }
+    }
+  }
+  const match = text.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  if (match) {
+    return `${String(Number(match[1])).padStart(2, '0')}:${match[2]}`;
+  }
+  return fallback;
+}
+
+function extractIsoDateFromBookingText(rawText, fallbackYear = 2026) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return '';
+  const text = rawText.trim();
+  const ymdMatch = text.match(/(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})일?/);
+  if (ymdMatch) {
+    const cand = `${ymdMatch[1]}-${String(Number(ymdMatch[2])).padStart(2, '0')}-${String(Number(ymdMatch[3])).padStart(2, '0')}`;
+    if (isIsoDateString(cand)) return cand;
+  }
+  const mdMatch = text.match(/(?:^|\D)(\d{1,2})\s*(?:\/|\.|월|月)\s*(\d{1,2})\s*(?:일|日)?(?:\s*\(|$|\D)/);
+  if (mdMatch) {
+    const cand = `${fallbackYear}-${String(Number(mdMatch[1])).padStart(2, '0')}-${String(Number(mdMatch[2])).padStart(2, '0')}`;
+    if (isIsoDateString(cand)) return cand;
+  }
+  return '';
+}
+
+function extractAllIsoDatesFromBookingText(rawText, fallbackYear = 2026) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return [];
+  const text = rawText.trim();
+  const results = [];
+  const seen = new Set();
+  const ymdGlobal = /(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})일?/g;
+  for (const m of text.matchAll(ymdGlobal)) {
+    const cand = `${m[1]}-${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`;
+    if (isIsoDateString(cand) && !seen.has(cand)) {
+      seen.add(cand);
+      results.push(cand);
+    }
+  }
+  if (results.length === 0) {
+    const mdGlobal = /(?<![\d.])(\d{1,2})\s*(?:\/|\.|월|月)\s*(\d{1,2})\s*(?:일|日)?(?![\d:])/g;
+    for (const m of text.matchAll(mdGlobal)) {
+      const month = Number(m[1]);
+      const day = Number(m[2]);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const cand = `${fallbackYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        if (isIsoDateString(cand) && !seen.has(cand)) {
+          seen.add(cand);
+          results.push(cand);
+        }
+      }
+    }
+  }
+  return results;
+}
+
+export function resolveDayDatesForState(tripData, state) {
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const cleanPeriod = sanitizeTripPeriod(state?.tripPeriod);
+  const configured = isIsoDateString(cleanPeriod.startDate);
+  return days.map((day, idx) => {
+    const isoDate = configured ? addDaysToIsoDate(cleanPeriod.startDate, idx) : '';
+    const dateLabel = configured ? formatKoreanDateLabel(isoDate) : '날짜 미설정';
+    return {
+      id: day?.id || `day${idx + 1}`,
+      shortLabel: day?.shortLabel || `Day ${idx + 1}`,
+      isoDate,
+      dateLabel,
+      isPeriodConfigured: configured,
+    };
+  });
+}
+
+function getSpotBookingRequirement(spot) {
+  if (!spot || typeof spot !== 'object') return '';
+  if (typeof spot.requiresBooking === 'string' && spot.requiresBooking.trim()) {
+    return spot.requiresBooking.trim();
+  }
+  if (spot.id === 'd1-checkin' || spot.id === 'd3-checkout') return 'accommodation';
+  if (spot.id === 'd2-clinic') return 'clinic';
+  if (spot.id === 'd2-fridge-drop') return 'clinic-accommodation';
+  return '';
+}
+
+function isBookingSpotEnabled(spot, state) {
+  const req = getSpotBookingRequirement(spot);
+  if (!req) return true;
+  if (state?.customSpotOverrides?.[spot.id]) return true;
+  if (req === 'accommodation') return hasConfiguredAccommodation(state);
+  if (req === 'clinic') return hasConfiguredClinic(state);
+  if (req === 'clinic-accommodation') {
+    return hasConfiguredClinic(state) && hasConfiguredAccommodation(state);
+  }
+  return true;
+}
+
+function hydrateDynamicBookingSpot(spot, state) {
+  if (!spot || typeof spot !== 'object') return spot;
+  const req = getSpotBookingRequirement(spot);
+  if (!req) return spot;
+
+  const acc = state?.accommodation || {};
+  const clinic = state?.clinicBooking || {};
+  const accName = (typeof acc.name === 'string' && acc.name.trim()) || '입력한 숙소';
+  const accArea = (typeof acc.area === 'string' && acc.area.trim()) || accName;
+  const accAddress = (typeof acc.address === 'string' && acc.address.trim()) || accName;
+  const accZoneInfo = inferOsakaZoneFromText(`${accName} ${accArea} ${accAddress}`, spot.zone || 'shinsaibashi-horie');
+
+  const clinicName = (typeof clinic.name === 'string' && clinic.name.trim()) || '예약 병원';
+  const clinicArea = (typeof clinic.area === 'string' && clinic.area.trim()) || clinicName;
+  const clinicAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || clinicName;
+  const clinicZoneInfo = inferOsakaZoneFromText(
+    `${clinicName} ${clinicArea} ${clinicAddress}`,
+    spot.zone || 'shinsaibashi-horie',
+  );
+
+  if (spot.id === 'd1-checkin') {
+    const checkInTime = extractTimeFromBookingText(acc.checkIn, spot.time || '18:00');
+    const zoneChanged = accZoneInfo.zone !== (spot.zone || '');
+    const zoneTransit = estimateZoneTransit('dotonbori-namba', accZoneInfo.zone);
+    return {
+      ...spot,
+      time: checkInTime,
+      zone: accZoneInfo.zone,
+      coords: accZoneInfo.coords || spot.coords,
+      name: `${accName} 체크인 & 객실 냉장고 확인`,
+      area: accArea,
+      transitFromPrev: zoneChanged
+        ? `난카이 난바역 → ${accArea} (${zoneTransit.text} · 약 ${zoneTransit.minutes}분)`
+        : spot.transitFromPrev,
+      signature: acc.checkIn
+        ? `체크인 ${acc.checkIn} · 객실 냉장고 전원 확인`
+        : `${accName} 체크인 · 객실 냉장고 전원 확인`,
+      tip: acc.memo ? `숙소 메모: ${acc.memo}` : '입실 직후 객실 냉장고 작동 상태를 확인하고 가볍게 이동하세요.',
+      mapQuery: accAddress,
+      details: {
+        ...(spot.details || {}),
+        address: accAddress,
+        hours: acc.checkIn ? `체크인 ${acc.checkIn}` : spot.details?.hours || '',
+      },
+      transitOptions: zoneChanged ? [] : spot.transitOptions,
+      _bookingZoneChanged: zoneChanged,
+      _bookingTimeChanged: checkInTime !== spot.time,
+    };
+  }
+
+  if (spot.id === 'd3-checkout') {
+    const checkOutTime = extractTimeFromBookingText(acc.checkOut, spot.time || '09:00');
+    const zoneChanged = accZoneInfo.zone !== (spot.zone || '');
+    const toNambaTransit = estimateZoneTransit(accZoneInfo.zone, 'dotonbori-namba');
+    return {
+      ...spot,
+      time: checkOutTime,
+      zone: accZoneInfo.zone,
+      coords: accZoneInfo.coords || spot.coords,
+      name: `${accName} 체크아웃 · 짐 보관/공항 이동 준비`,
+      area: accArea,
+      transitFromPrev: zoneChanged
+        ? `${accName} → 난카이 난바역 (${toNambaTransit.text} · 약 ${toNambaTransit.minutes}분)`
+        : spot.transitFromPrev,
+      mapQuery: accAddress,
+      details: {
+        ...(spot.details || {}),
+        address: accAddress,
+        hours: acc.checkOut ? `체크아웃 ${acc.checkOut}` : spot.details?.hours || '',
+      },
+      transitOptions: zoneChanged ? [] : spot.transitOptions,
+      _bookingZoneChanged: zoneChanged,
+      _bookingTimeChanged: checkOutTime !== spot.time,
+    };
+  }
+
+  if (spot.id === 'd2-clinic') {
+    const visitTime = extractTimeFromBookingText(clinic.visitTime, spot.time || '13:00');
+    const zoneChanged = clinicZoneInfo.zone !== (spot.zone || '');
+    const estimatedJpy =
+      Number.isFinite(Number(clinic.estimatedJpy)) && Number(clinic.estimatedJpy) >= 0
+        ? Math.round(Number(clinic.estimatedJpy))
+        : Number(spot.estimatedJpy || 0);
+    return {
+      ...spot,
+      time: visitTime,
+      isFixedTime: true,
+      zone: clinicZoneInfo.zone,
+      coords: clinicZoneInfo.coords || spot.coords,
+      name: `${clinicName}${visitTime ? ` [${visitTime} 예약]` : ''}`,
+      area: clinicArea,
+      estimatedJpy,
+      signature: clinic.visitTime ? `예약 일시 ${clinic.visitTime}` : `${visitTime} 병원 방문 예약`,
+      tip: clinic.memo ? `병원 메모: ${clinic.memo}` : '여권 원본과 예약 확인서를 지참해 10분 전까지 도착하세요.',
+      mapQuery: clinicAddress,
+      details: {
+        ...(spot.details || {}),
+        address: clinicAddress,
+        hours: clinic.visitTime ? `예약 ${clinic.visitTime}` : `${visitTime} 예약`,
+        priceBreakdown: `예상 진료·처방 ¥${estimatedJpy.toLocaleString('ko-KR')}`,
+      },
+      transitOptions: zoneChanged ? [] : spot.transitOptions,
+      _bookingZoneChanged: zoneChanged,
+      _bookingTimeChanged: visitTime !== spot.time,
+    };
+  }
+
+  if (spot.id === 'd2-fridge-drop') {
+    const returnTransit = estimateZoneTransit(clinicZoneInfo.zone, accZoneInfo.zone);
+    const zoneChanged = accZoneInfo.zone !== (spot.zone || '') || clinicZoneInfo.zone !== 'shinsaibashi-horie';
+    return {
+      ...spot,
+      zone: accZoneInfo.zone,
+      coords: accZoneInfo.coords || spot.coords,
+      name: `${accName} 복귀 · 냉장 보관 및 휴식`,
+      area: accArea,
+      transitFromPrev: `${clinicName} → ${accName} (${returnTransit.text} · 약 ${returnTransit.minutes}분)`,
+      mapQuery: accAddress,
+      details: {
+        ...(spot.details || {}),
+        address: accAddress,
+      },
+      transitOptions: zoneChanged ? [] : spot.transitOptions,
+      _bookingZoneChanged: zoneChanged,
+    };
+  }
+
+  return spot;
+}
+
+export function resolveEffectiveTripData(tripData, state) {
+  if (!tripData || typeof tripData !== 'object') return tripData;
+  const resolvedDates = resolveDayDatesForState(tripData, state);
+  const dateByDayId = new Map(resolvedDates.map((d) => [d.id, d]));
+  const hasAcc = hasConfiguredAccommodation(state);
+  const hasClinic = hasConfiguredClinic(state);
+  const accName = hasAcc ? state.accommodation.name.trim() || '숙소' : '숙소';
+  const clinicName = hasClinic ? state.clinicBooking.name.trim() || '예약 병원' : '';
+
+  const days = (Array.isArray(tripData.days) ? tripData.days : []).map((day) => {
+    const info = dateByDayId.get(day.id);
+    let title = day.title || '';
+    let areaSummary = day.areaSummary || '';
+    let theme = day.theme || '';
+
+    if (day.id === 'day1') {
+      title = hasAcc ? `도착 & ${accName} 체크인 · 도톤보리 크루즈 · 먹방` : '오사카 도착 · 도톤보리 크루즈 · 오코노미야키';
+      areaSummary = hasAcc ? `간사이공항 T1 → ${accName} · 도톤보리 · 먹방` : '간사이공항 T1 → 난바 · 도톤보리 리버 크루즈 · 먹방';
+      theme = hasAcc
+        ? `입국 후 ${accName} 체크인 뒤 도톤보리 야경 크루즈와 대표 먹방 즐기기`
+        : '입국 후 난바·도톤보리 야경 크루즈와 오사카 대표 먹방을 여유롭게 즐기기';
+    } else if (day.id === 'day2') {
+      if (hasClinic && hasAcc) {
+        title = `오사카성 · ${clinicName} · ${accName} 복귀 & 우메다 야경`;
+        areaSummary = `오사카성 → ${clinicName} → ${accName} → 우메다 · 야키니쿠`;
+      } else if (hasClinic) {
+        title = `오사카성 · 점심 · ${clinicName} · 우메다 야경`;
+        areaSummary = `오사카성 → 점심 → ${clinicName} → 우메다 공중정원 · 야키니쿠`;
+      } else {
+        title = '오사카성 천수각 · 신사이바시 점심 · 우메다 스카이빌딩 야경';
+        areaSummary = '오사카성 → 신사이바시 → 우메다 공중정원 · 야키니쿠';
+        theme = '오전 오사카성 산책 후 신사이바시 점심과 우메다 야경 코스로 알차게 이동';
+      }
+    } else if (day.id === 'day3') {
+      title = hasAcc ? `${accName} 체크아웃 · 구로몬시장 · 간사이공항 출국` : '구로몬시장 · 난바 쇼핑 · 간사이공항 출국';
+      areaSummary = hasAcc ? `${accName} → 난카이 난바역 · 구로몬시장 → 간사이공항 T1` : '난카이 난바역 · 구로몬시장 · 쇼핑 → 간사이공항 T1';
+      theme = hasAcc
+        ? `아침 ${accName} 체크아웃 후 구로몬시장을 둘러보고 11:30 공항 열차 데드라인 사수`
+        : '구로몬시장·난바 쇼핑을 마치고 11:30 난카이 난바역 공항 열차 데드라인 사수';
+    }
+
+    return {
+      ...day,
+      isoDate: info ? info.isoDate : '',
+      dateLabel: info ? info.dateLabel : '날짜 미설정',
+      title,
+      areaSummary,
+      theme,
+    };
+  });
+
+  const periodLabel = formatHeaderPeriodLabel(state?.tripPeriod, days.length || 3);
+  return {
+    ...tripData,
+    meta: {
+      ...(tripData.meta || {}),
+      dateRange: periodLabel,
+    },
+    days,
+  };
+}
+
 export function getDayAllSpots(day, state) {
-  const baseSpots = Array.isArray(day?.spots) ? day.spots : [];
+  const baseSpots = (Array.isArray(day?.spots) ? day.spots : [])
+    .filter((spot) => isBookingSpotEnabled(spot, state))
+    .map((spot) => hydrateDynamicBookingSpot(spot, state));
   const dayId = day?.id;
   const addedSpots = dayId && Array.isArray(state?.customAddedSpots?.[dayId]) ? state.customAddedSpots[dayId] : [];
   if (addedSpots.length === 0) {
@@ -1003,6 +1450,9 @@ export function evaluateDaySchedule(day, state, tripData = null) {
   const firstBaseSpotMin = defaultAllSpots.length > 0 ? parseTimeToMinutes(defaultAllSpots[0].time) : null;
   const isCustomOrder = Boolean(Array.isArray(state?.daySpotOrders?.[dayId]) && state.daySpotOrders[dayId].length > 0);
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
+  const rawSpotIndexById = new Map(
+    (Array.isArray(day?.spots) ? day.spots : []).map((rawSpot, rawIdx) => [rawSpot.id, rawIdx]),
+  );
 
   const resolvedSpots = [];
   let prevActive = null;
@@ -1011,7 +1461,15 @@ export function evaluateDaySchedule(day, state, tripData = null) {
   for (let idx = 0; idx < orderedSpots.length; idx += 1) {
     const spot = orderedSpots[idx];
     const isOrderChangedHere = !defaultAllSpots[idx] || defaultAllSpots[idx].id !== spot.id;
-    if (isOrderChangedHere) {
+    const rawIdx = rawSpotIndexById.get(spot.id);
+    const prevRawIdx = prevActive ? rawSpotIndexById.get(prevActive.id) : undefined;
+    const omittedBetweenInRaw =
+      prevActive &&
+      rawIdx !== undefined &&
+      prevRawIdx !== undefined &&
+      rawIdx - prevRawIdx > 1;
+    const droppedLeadingRawSpot = !prevActive && rawIdx !== undefined && rawIdx > 0;
+    if (isOrderChangedHere || omittedBetweenInRaw || droppedLeadingRawSpot || spot._bookingZoneChanged) {
       segmentDirty = true;
     }
 
@@ -1122,6 +1580,8 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       };
       segmentDirty =
         c.changedSchedule ||
+        Boolean(spot._bookingZoneChanged) ||
+        Boolean(spot._bookingTimeChanged) ||
         (Boolean(spot.transitCostIncludedInSpot) && transitDeltaMin !== 0) ||
         isOrderChangedHere;
       continue;
@@ -1181,7 +1641,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     });
     resolvedSpots.push(view);
 
-    if (c.changedSchedule || transitDeltaMin !== 0) {
+    if (c.changedSchedule || spot._bookingZoneChanged || spot._bookingTimeChanged || transitDeltaMin !== 0) {
       segmentDirty = true;
     }
     prevActive = {
@@ -1639,22 +2099,26 @@ export function getSpotTimingStatus(day, resolvedSpot, nowMs = Date.now()) {
 }
 
 export function getUpcomingKeyDeadlines(tripData, state, nowMs = Date.now(), excludeSpotId = null) {
+  const effectiveTrip = resolveEffectiveTripData(tripData, state);
+  const clinicLabel = hasConfiguredClinic(state)
+    ? `🏥 ${state.clinicBooking.name.trim() || '예약 병원'}`
+    : '🏥 예약 병원';
   const milestones = [
-    { spotId: 'd2-clinic', label: '🏥 슬림클리닉' },
+    { spotId: 'd2-clinic', label: clinicLabel },
     { spotId: 'd3-airport-move', label: '✈️ 공항 출발' },
   ];
-  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const days = Array.isArray(effectiveTrip?.days) ? effectiveTrip.days : [];
   const evalByDay = new Map();
   const result = [];
 
   for (const milestone of milestones) {
     if (milestone.spotId === excludeSpotId) continue;
     for (const day of days) {
-      if (!day || !Array.isArray(day.spots)) continue;
-      if (!day.spots.some((s) => s.id === milestone.spotId)) continue;
+      const daySpots = getDayAllSpots(day, state);
+      if (!daySpots.some((s) => s.id === milestone.spotId)) continue;
       let evaluated = evalByDay.get(day.id);
       if (!evaluated) {
-        evaluated = evaluateDaySchedule(day, state, tripData);
+        evaluated = evaluateDaySchedule(day, state, effectiveTrip);
         evalByDay.set(day.id, evaluated);
       }
       const resolved = evaluated.spots.find((s) => s.id === milestone.spotId);
@@ -2461,9 +2925,19 @@ export function setSpotNote(state, spotId, note) {
   };
 }
 
-export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, companionNames, flightCostKrw } = {}) {
+export function updateSettings(
+  state,
+  { exchangeRate, totalBudgetJpy, totalBudgetKrw, travelerCount, companionNames, flightCostKrw } = {},
+) {
   const nextRate = Number(exchangeRate);
-  const nextBudget = Number(totalBudgetJpy);
+  const parsedBudgetRaw =
+    typeof totalBudgetJpy === 'string'
+      ? totalBudgetJpy.replace(/[,\s]/g, '').trim()
+      : totalBudgetJpy;
+  const nextBudget = parsedBudgetRaw === '' ? NaN : Number(parsedBudgetRaw);
+  const prevBudgetKrw = sanitizeOptionalBudgetKrw(state?.settings?.totalBudgetKrw, null);
+  const nextBudgetKrw =
+    totalBudgetKrw !== undefined ? sanitizeOptionalBudgetKrw(totalBudgetKrw, prevBudgetKrw) : prevBudgetKrw;
   const nextCount = travelerCount !== undefined ? clampTravelerCount(travelerCount, state.settings.travelerCount || 3) : (state.settings.travelerCount || 3);
   const nextCompanions =
     companionNames !== undefined
@@ -2478,6 +2952,7 @@ export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCo
     settings: {
       exchangeRate: Number.isFinite(nextRate) && nextRate > 0 ? Math.round(nextRate * 100) / 100 : state.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(nextBudget) && nextBudget >= 0 ? Math.round(nextBudget) : state.settings.totalBudgetJpy,
+      totalBudgetKrw: nextBudgetKrw,
       travelerCount: nextCount,
       companionNames: nextCompanions,
       flightCostKrw: nextFlightCostKrw,
@@ -2492,8 +2967,40 @@ export function dismissQuickGuide(state, dismissed = true) {
   };
 }
 
+export function updateTripPeriod(state, patch = {}) {
+  const prev = sanitizeTripPeriod(state?.tripPeriod);
+  const startCandidate =
+    typeof patch?.startDate === 'string'
+      ? patch.startDate.trim()
+      : prev.startDate;
+  const endCandidate =
+    typeof patch?.endDate === 'string'
+      ? patch.endDate.trim()
+      : prev.endDate;
+
+  if (!startCandidate && !endCandidate) {
+    return {
+      ...state,
+      tripPeriod: cloneEmptyTripPeriod(),
+    };
+  }
+  const cleanStart = isIsoDateString(startCandidate) ? startCandidate : '';
+  let cleanEnd = isIsoDateString(endCandidate) ? endCandidate : '';
+  if (cleanStart && (!cleanEnd || cleanEnd < cleanStart)) {
+    cleanEnd = addDaysToIsoDate(cleanStart, 2);
+  }
+  return {
+    ...state,
+    tripPeriod: {
+      startDate: cleanStart,
+      endDate: cleanEnd,
+    },
+  };
+}
+
 export function updateAccommodation(state, patch = {}) {
-  const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : state.accommodation[key]);
+  const current = state.accommodation || cloneEmptyAccommodation();
+  const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : current[key] || '');
   return {
     ...state,
     accommodation: {
@@ -2520,10 +3027,10 @@ export function applyRecommendedAccommodation(state, rec) {
 }
 
 export function updateClinicBooking(state, patch = {}) {
-  const current = state.clinicBooking || cloneDefaultClinicBooking({});
-  const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : current[key]);
+  const current = state.clinicBooking || cloneEmptyClinicBooking();
+  const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : current[key] || '');
   const rawEstimated = patch.estimatedJpy !== undefined ? Number(patch.estimatedJpy) : current.estimatedJpy;
-  const estimatedJpy = Number.isFinite(rawEstimated) && rawEstimated >= 0 ? Math.round(rawEstimated) : current.estimatedJpy;
+  const estimatedJpy = Number.isFinite(rawEstimated) && rawEstimated >= 0 ? Math.round(rawEstimated) : Number(current.estimatedJpy || 0);
 
   return {
     ...state,
@@ -2565,25 +3072,27 @@ export function updateBookingSecrets(state, patch = {}) {
 }
 
 export function setBookingAttachmentMeta(state, slot, meta) {
-  if (slot !== 'flight' && slot !== 'clinic') return state;
+  if (!ATTACHMENT_SLOTS.includes(slot)) return state;
   const cleanMeta = sanitizeBookingAttachmentMeta(meta);
   const prev = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
   return {
     ...state,
     bookingAttachments: {
       flight: slot === 'flight' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.flight),
+      accommodation: slot === 'accommodation' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.accommodation),
       clinic: slot === 'clinic' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.clinic),
     },
   };
 }
 
 export function clearBookingAttachmentMeta(state, slot) {
-  if (slot !== 'flight' && slot !== 'clinic') return state;
+  if (!ATTACHMENT_SLOTS.includes(slot)) return state;
   const prev = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
   return {
     ...state,
     bookingAttachments: {
       flight: slot === 'flight' ? null : sanitizeBookingAttachmentMeta(prev.flight),
+      accommodation: slot === 'accommodation' ? null : sanitizeBookingAttachmentMeta(prev.accommodation),
       clinic: slot === 'clinic' ? null : sanitizeBookingAttachmentMeta(prev.clinic),
     },
   };
@@ -2649,20 +3158,81 @@ export function parseFlightBookingText(rawText) {
     }
   }
 
-  let agencyRef = '';
-  for (const line of lines) {
-    if (/(?:항공사|진에어|대한항공|제주항공|티웨이|pnr|record\s*locator|티켓\s*번호|항공권\s*번호|e[-\s]?ticket)/i.test(line)) {
-      continue;
+  const normalizeAgencyCandidate = (rawToken) => {
+    if (typeof rawToken !== 'string') return '';
+    const cleaned = rawToken
+      .replace(/^(?:no\.?|[:：#\-|/])+/i, '')
+      .replace(/[\s]+/g, '')
+      .trim()
+      .toUpperCase();
+    const trimmed = cleaned.replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, '');
+    if (!/^[A-Z0-9][A-Z0-9\-]{4,22}[A-Z0-9]$/.test(trimmed)) return '';
+    // 날짜·전화번호 패턴이 예약번호로 오탐되지 않도록 배제한다.
+    if (
+      /^(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}$/.test(trimmed) ||
+      /^\d{2}[-./]\d{1,2}[-./]\d{1,2}$/.test(trimmed) ||
+      /^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(trimmed) ||
+      /^(?:19|20)\d{2}[-./](?:0?[1-9]|1[0-2])$/.test(trimmed) ||
+      /^0(?:1[016789]|2|[3-6][1-5]|70|80)-?\d{3,4}-?\d{4}$/.test(trimmed) ||
+      /^1[568]\d{2}-?\d{4}$/.test(trimmed) ||
+      /^(?:82|81)-?\d{1,2}-?\d{3,4}-?\d{4}$/.test(trimmed)
+    ) {
+      return '';
     }
-    const m = line.match(
-      /(?:마이리얼트립(?:\s*예약\s*번호)?|대행사(?:\s*예약\s*번호)?|주문\s*번호|예약\s*번호|booking\s*id|order\s*no\.?|agency\s*ref(?:erence)?)\s*[:：#-]?\s*([A-Za-z0-9][A-Za-z0-9\-]{4,22}[A-Za-z0-9])/i,
-    );
-    if (m) {
-      const cand = m[1].trim();
-      const candDigits = cand.replace(/\D/g, '');
-      if (cand.toUpperCase() !== airlineRef && candDigits !== ticketNo) {
+    const digitsOnly = trimmed.replace(/\D/g, '');
+    if (!digitsOnly) return '';
+    if (trimmed === airlineRef || (ticketNo && digitsOnly === ticketNo)) return '';
+    return trimmed;
+  };
+
+  let agencyRef = '';
+  const agencyExplicitLabelRe =
+    /(?:(?:마이리얼트립|대행사)\s*(?:예약|주문)\s*(?:번호|코드|id)|(?:마이리얼트립|대행사)\s*(?:no\.?|id)|주문\s*번호|booking\s*id|order\s*(?:no\.?|id)|agency\s*ref(?:erence)?)/i;
+  const agencyExplicitInlineRe =
+    /(?:(?:마이리얼트립|대행사)\s*(?:예약|주문)\s*(?:번호|코드|id)|(?:마이리얼트립|대행사)\s*(?:no\.?|id)|주문\s*번호|booking\s*id|order\s*(?:no\.?|id)|agency\s*ref(?:erence)?)\s*(?:no\.?)?\s*[:：#\-|]?\s*([A-Za-z0-9][A-Za-z0-9\-]*(?:\s+[A-Za-z0-9\-]+)?)/i;
+  const agencyGenericLabelRe = /(?:예약\s*번호|reservation\s*(?:no\.?|number|id))/i;
+  const agencyGenericInlineRe =
+    /(?:예약\s*번호|reservation\s*(?:no\.?|number|id))\s*(?:no\.?)?\s*[:：#\-|]?\s*([A-Za-z0-9][A-Za-z0-9\-]*(?:\s+[A-Za-z0-9\-]+)?)/i;
+
+  const extractAgencyFromLines = (labelRe, inlineRe, skipAirlineSegment) => {
+    for (let i = 0; i < lines.length; i += 1) {
+      const segments = skipAirlineSegment ? lines[i].split(/[/|,]/) : [lines[i]];
+      for (const seg of segments) {
+        const line = seg.trim();
+        if (!line || !labelRe.test(line)) continue;
+        if (skipAirlineSegment && /(?:항공사|진에어|대한항공|제주항공|티웨이|에어서울|티켓|항공권|pnr)/i.test(line)) {
+          continue;
+        }
+        const m = line.match(inlineRe);
+        if (m) {
+          const cand = normalizeAgencyCandidate(m[1]);
+          if (cand) return cand;
+        }
+        // 라벨-값이 줄바꿈된 경우 다음 1~2줄의 단독 코드 줄에서만 예약번호 후보를 탐색한다.
+        for (let offset = 1; offset <= 2 && i + offset < lines.length; offset += 1) {
+          const nextLine = lines[i + offset];
+          if (!nextLine) continue;
+          const lineMatch = nextLine.match(/^(?:no\.?\s*[:：#-]?\s*)?([A-Za-z0-9][A-Za-z0-9\-\s]{4,24}[A-Za-z0-9])$/i);
+          if (!lineMatch) continue;
+          const cand = normalizeAgencyCandidate(lineMatch[1]);
+          if (cand) return cand;
+        }
+      }
+    }
+    return '';
+  };
+
+  agencyRef = extractAgencyFromLines(agencyExplicitLabelRe, agencyExplicitInlineRe, false);
+  if (!agencyRef) {
+    agencyRef = extractAgencyFromLines(agencyGenericLabelRe, agencyGenericInlineRe, true);
+  }
+
+  if (!agencyRef) {
+    const prefixMatch = text.match(/(?<![A-Z0-9])((?:AIR|MRT|FL)[-\s]?[A-Z0-9][A-Z0-9\-\s]{2,18}[A-Z0-9])(?![A-Z0-9])/i);
+    if (prefixMatch) {
+      const cand = normalizeAgencyCandidate(prefixMatch[1]);
+      if (cand) {
         agencyRef = cand;
-        break;
       }
     }
   }
@@ -2699,12 +3269,37 @@ export function parseFlightBookingText(rawText) {
     }
   }
 
+  const dates = extractAllIsoDatesFromBookingText(text);
+  let startDate = '';
+  let endDate = '';
+  const depDateMatch = text.match(/(?:출국|가는\s*편|출발일?|departure|outbound)[^\n\d]*([^\n]+)/i);
+  const retDateMatch = text.match(/(?:귀국|오는\s*편|도착일?|return|inbound)[^\n\d]*([^\n]+)/i);
+  if (depDateMatch) {
+    startDate = extractIsoDateFromBookingText(depDateMatch[1]);
+  }
+  if (retDateMatch) {
+    endDate = extractIsoDateFromBookingText(retDateMatch[1]);
+  }
+  const sortedDates = [...dates].sort();
+  if (!startDate && sortedDates.length >= 1) {
+    startDate = sortedDates[0];
+  }
+  if (!endDate && sortedDates.length >= 2) {
+    const later = sortedDates.find((d) => !startDate || d > startDate);
+    if (later) endDate = later;
+  }
+  if (startDate && (!endDate || endDate < startDate)) {
+    endDate = addDaysToIsoDate(startDate, 2);
+  }
+
   const matchedFields = [];
   if (passengerName) matchedFields.push('passengerName');
   if (agencyRef) matchedFields.push('agencyRef');
   if (ticketNo) matchedFields.push('ticketNo');
   if (airlineRef) matchedFields.push('airlineRef');
   if (flightCostKrw > 0) matchedFields.push('flightCostKrw');
+  if (startDate) matchedFields.push('startDate');
+  if (endDate) matchedFields.push('endDate');
 
   return {
     passengerName,
@@ -2712,6 +3307,127 @@ export function parseFlightBookingText(rawText) {
     ticketNo,
     airlineRef,
     flightCostKrw,
+    startDate,
+    endDate,
+    matchedFields,
+  };
+}
+
+export function parseAccommodationBookingText(rawText) {
+  const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n') : '';
+  const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
+
+  let name = '';
+  for (const line of lines) {
+    const m = line.match(
+      /(?:숙소명|호텔명|숙소|호텔|예약\s*숙소|hotel(?:\s*name)?|property|accommodation|ホテル名?|宿泊先)\s*[:：-]\s*(.+)/i,
+    );
+    if (m && m[1].trim()) {
+      name = m[1].trim().slice(0, 80);
+      break;
+    }
+  }
+  if (!name) {
+    for (const line of lines) {
+      if (/(?:호텔|리조트|레지던스|미마루|헨나|소테츠|그랜드|hotel|inn|resort|mimaru|henn|sotetsu|ホテル)/i.test(line) && !/(?:주소|address|住所|체크인|체크아웃)/i.test(line)) {
+        name = line.slice(0, 80);
+        break;
+      }
+    }
+  }
+
+  let address = '';
+  for (const line of lines) {
+    const m = line.match(/(?:숙소\s*주소|호텔\s*주소|주소|위치|address|住所|所在地)\s*[:：-]\s*(.+)/i);
+    if (m && m[1].trim()) {
+      address = m[1].trim().slice(0, 140);
+      break;
+    }
+  }
+  if (!address) {
+    for (const line of lines) {
+      if (/(?:大阪府|大阪市|〒\s?\d{3}-?\d{4}|Osaka.*(?:Chuo|Kita|Naniwa|Nishi)|Chome)/i.test(line)) {
+        address = line.slice(0, 140);
+        break;
+      }
+    }
+  }
+
+  let area = '';
+  for (const line of lines) {
+    const m = line.match(/(?:권역|역|지역|area|station|エリア|最寄駅)\s*[:：-]\s*(.+)/i);
+    if (m && m[1].trim()) {
+      area = m[1].trim().slice(0, 60);
+      break;
+    }
+  }
+  if (!area) {
+    const areaKeywords = [
+      { re: /우메다|梅田|umeda/i, label: '우메다' },
+      { re: /신사이바시|心斎橋|shinsaibashi|아메무라/i, label: '신사이바시' },
+      { re: /구로몬|닛폰바시|니폰바시|日本橋|kuromon/i, label: '난바 · 닛폰바시' },
+      { re: /도톤보리|난바|道頓堀|難波|dotonbori|namba/i, label: '난바 · 도톤보리' },
+      { re: /신세카이|텐노지|新世界|天王寺|shinsekai/i, label: '신세카이 · 텐노지' },
+    ];
+    for (const kw of areaKeywords) {
+      if (kw.re.test(`${name} ${address} ${text}`)) {
+        area = kw.label;
+        break;
+      }
+    }
+  }
+
+  let checkIn = '';
+  let checkOut = '';
+  for (const line of lines) {
+    if (!checkIn) {
+      const mIn = line.match(/(?:체크인|입실|check[-\s]?in|チェックイン)\s*[:：-]?\s*(.+)/i);
+      if (mIn && mIn[1].trim()) checkIn = mIn[1].trim().slice(0, 50);
+    }
+    if (!checkOut) {
+      const mOut = line.match(/(?:체크아웃|퇴실|check[-\s]?out|チェックアウト)\s*[:：-]?\s*(.+)/i);
+      if (mOut && mOut[1].trim()) checkOut = mOut[1].trim().slice(0, 50);
+    }
+  }
+
+  const startFromIn = extractIsoDateFromBookingText(checkIn);
+  const endFromOut = extractIsoDateFromBookingText(checkOut);
+  const allDates = extractAllIsoDatesFromBookingText(text);
+  const startDate = startFromIn || allDates[0] || '';
+  let endDate = endFromOut || (allDates.length >= 2 ? allDates[1] : '');
+  if (startDate && (!endDate || endDate < startDate)) {
+    endDate = addDaysToIsoDate(startDate, 2);
+  }
+
+  const memoParts = [];
+  for (const line of lines) {
+    const m = line.match(/(?:메모|냉장고|객실|예약\s*번호|참고|note|memo|confirmation|備考)\s*[:：-]\s*(.+)/i);
+    if (m && m[1].trim()) {
+      memoParts.push(m[1].trim());
+      if (memoParts.length >= 2) break;
+    }
+  }
+  const memo = memoParts.join(' · ').slice(0, 160);
+
+  const matchedFields = [];
+  if (name) matchedFields.push('name');
+  if (area) matchedFields.push('area');
+  if (address) matchedFields.push('address');
+  if (checkIn) matchedFields.push('checkIn');
+  if (checkOut) matchedFields.push('checkOut');
+  if (startDate) matchedFields.push('startDate');
+  if (endDate) matchedFields.push('endDate');
+  if (memo) matchedFields.push('memo');
+
+  return {
+    name,
+    area,
+    address,
+    checkIn,
+    checkOut,
+    startDate,
+    endDate,
+    memo,
     matchedFields,
   };
 }
@@ -2825,10 +3541,12 @@ export function parseClinicBookingText(rawText) {
   }
   const memo = memoParts.join(' · ').slice(0, 160);
 
+  const visitDate = extractIsoDateFromBookingText(visitTime || text);
   const matchedFields = [];
   if (name) matchedFields.push('name');
   if (area) matchedFields.push('area');
   if (visitTime) matchedFields.push('visitTime');
+  if (visitDate) matchedFields.push('visitDate');
   if (address) matchedFields.push('address');
   if (estimatedJpy > 0) matchedFields.push('estimatedJpy');
   if (memo) matchedFields.push('memo');
@@ -2837,6 +3555,7 @@ export function parseClinicBookingText(rawText) {
     name,
     area,
     visitTime,
+    visitDate,
     address,
     estimatedJpy,
     memo,
@@ -2857,6 +3576,33 @@ export function applyParsedFlightBooking(state, parsed = {}) {
   if (Number.isFinite(cost) && cost > 0) {
     nextState = updateSettings(nextState, { flightCostKrw: Math.round(cost) });
   }
+  if (typeof parsed.startDate === 'string' && isIsoDateString(parsed.startDate)) {
+    nextState = updateTripPeriod(nextState, {
+      startDate: parsed.startDate,
+      endDate: typeof parsed.endDate === 'string' && isIsoDateString(parsed.endDate) ? parsed.endDate : '',
+    });
+  }
+  return nextState;
+}
+
+export function applyParsedAccommodationBooking(state, parsed = {}) {
+  if (!parsed || typeof parsed !== 'object') return state;
+  const patch = {};
+  for (const key of ['name', 'area', 'address', 'checkIn', 'checkOut', 'memo']) {
+    if (typeof parsed[key] === 'string' && parsed[key].trim()) {
+      patch[key] = parsed[key].trim();
+    }
+  }
+  let nextState = Object.keys(patch).length > 0 ? updateAccommodation(state, patch) : state;
+  const startDate =
+    (typeof parsed.startDate === 'string' && isIsoDateString(parsed.startDate) ? parsed.startDate : '') ||
+    extractIsoDateFromBookingText(parsed.checkIn || '');
+  const endDate =
+    (typeof parsed.endDate === 'string' && isIsoDateString(parsed.endDate) ? parsed.endDate : '') ||
+    extractIsoDateFromBookingText(parsed.checkOut || '');
+  if (startDate) {
+    nextState = updateTripPeriod(nextState, { startDate, endDate });
+  }
   return nextState;
 }
 
@@ -2872,7 +3618,18 @@ export function applyParsedClinicBooking(state, parsed = {}) {
   if (Number.isFinite(est) && est > 0) {
     patch.estimatedJpy = Math.round(est);
   }
-  return Object.keys(patch).length > 0 ? updateClinicBooking(state, patch) : state;
+  let nextState = Object.keys(patch).length > 0 ? updateClinicBooking(state, patch) : state;
+  const visitDate =
+    (typeof parsed.visitDate === 'string' && isIsoDateString(parsed.visitDate) ? parsed.visitDate : '') ||
+    extractIsoDateFromBookingText(parsed.visitTime || '');
+  if (visitDate && !hasConfiguredTripPeriod(nextState)) {
+    const startDate = addDaysToIsoDate(visitDate, -1);
+    const endDate = addDaysToIsoDate(visitDate, 1);
+    if (startDate) {
+      nextState = updateTripPeriod(nextState, { startDate, endDate });
+    }
+  }
+  return nextState;
 }
 
 export function toggleShowSensitive(state) {
@@ -2996,6 +3753,8 @@ export function computeClinicChecklistProgress(tripData, state) {
 export function computeSummary(tripData, state) {
   const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
   const totalBudgetJpy = Number(state?.settings?.totalBudgetJpy) >= 0 ? Number(state.settings.totalBudgetJpy) : 0;
+  const explicitTotalBudgetKrw = sanitizeOptionalBudgetKrw(state?.settings?.totalBudgetKrw, null);
+  const hasExplicitBudgetKrw = explicitTotalBudgetKrw !== null;
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, clampTravelerCount(tripData?.meta?.travelerCount, 3));
   const flightCostKrw = sanitizeFlightCostKrw(state?.settings?.flightCostKrw, 0);
   const flightCostJpy = flightCostKrw > 0 ? Math.round(flightCostKrw / rate) : 0;
@@ -3123,22 +3882,39 @@ export function computeSummary(tripData, state) {
   const totalSpentJpy = localSpentJpy + flightCostJpy;
   const totalSpentKrw =
     flightCostKrw > 0 ? Math.round(localSpentJpy * rate) + flightCostKrw : Math.round(totalSpentJpy * rate);
-  const totalBudgetKrw = Math.round(totalBudgetJpy * rate);
+  const totalBudgetKrw = hasExplicitBudgetKrw ? explicitTotalBudgetKrw : Math.round(totalBudgetJpy * rate);
   const remainingBudgetJpy = totalBudgetJpy - totalSpentJpy;
-  const remainingBudgetKrw =
-    flightCostKrw > 0
+  const remainingBudgetKrw = hasExplicitBudgetKrw
+    ? totalBudgetKrw - totalSpentKrw
+    : flightCostKrw > 0
       ? Math.round((totalBudgetJpy - localSpentJpy) * rate) - flightCostKrw
       : Math.round(remainingBudgetJpy * rate);
+  const remainingEstimatedKrw = Math.round(remainingEstimatedJpy * rate);
   const projectedBalanceJpy = remainingBudgetJpy - remainingEstimatedJpy;
-  const projectedBalanceKrw = Math.round(projectedBalanceJpy * rate);
-  const isProjectedShortfall = projectedBalanceJpy < 0;
+  const projectedBalanceKrw = hasExplicitBudgetKrw
+    ? remainingBudgetKrw - remainingEstimatedKrw
+    : Math.round(projectedBalanceJpy * rate);
+  const isProjectedShortfall = hasExplicitBudgetKrw ? projectedBalanceKrw < 0 : projectedBalanceJpy < 0;
   const remainingDaysCount = rawDays.filter((d) => d.remainingSpotsCount > 0).length;
-  const spendableRemainingJpy = Math.max(0, remainingBudgetJpy);
-  const dailyRecommendedJpy = remainingDaysCount > 0 ? Math.round(spendableRemainingJpy / remainingDaysCount) : 0;
-  const dailyRecommendedKrw = Math.round(dailyRecommendedJpy * rate);
-  const perPersonDailyRecommendedJpy =
-    remainingDaysCount > 0 ? Math.round(dailyRecommendedJpy / travelerCount) : 0;
-  const perPersonDailyRecommendedKrw = Math.round(perPersonDailyRecommendedJpy * rate);
+  let dailyRecommendedJpy = 0;
+  let dailyRecommendedKrw = 0;
+  let perPersonDailyRecommendedJpy = 0;
+  let perPersonDailyRecommendedKrw = 0;
+  if (remainingDaysCount > 0) {
+    if (hasExplicitBudgetKrw) {
+      const spendableRemainingKrw = Math.max(0, remainingBudgetKrw);
+      dailyRecommendedKrw = Math.round(spendableRemainingKrw / remainingDaysCount);
+      dailyRecommendedJpy = Math.round(dailyRecommendedKrw / rate);
+      perPersonDailyRecommendedKrw = Math.round(dailyRecommendedKrw / travelerCount);
+      perPersonDailyRecommendedJpy = Math.round(perPersonDailyRecommendedKrw / rate);
+    } else {
+      const spendableRemainingJpy = Math.max(0, remainingBudgetJpy);
+      dailyRecommendedJpy = Math.round(spendableRemainingJpy / remainingDaysCount);
+      dailyRecommendedKrw = Math.round(dailyRecommendedJpy * rate);
+      perPersonDailyRecommendedJpy = Math.round(dailyRecommendedJpy / travelerCount);
+      perPersonDailyRecommendedKrw = Math.round(perPersonDailyRecommendedJpy * rate);
+    }
+  }
 
   const days = rawDays.map((d) => ({
     ...d,
@@ -3148,7 +3924,13 @@ export function computeSummary(tripData, state) {
     perPersonRecommendedDailyKrw: d.isDayRemaining ? perPersonDailyRecommendedKrw : 0,
   }));
   const progressPercent = totalSpots > 0 ? Math.round((completedCount / totalSpots) * 100) : 0;
-  const budgetUsagePercent = totalBudgetJpy > 0 ? Math.min(999, Math.round((totalSpentJpy / totalBudgetJpy) * 100)) : 0;
+  const budgetUsagePercent = hasExplicitBudgetKrw
+    ? totalBudgetKrw > 0
+      ? Math.min(999, Math.round((totalSpentKrw / totalBudgetKrw) * 100))
+      : 0
+    : totalBudgetJpy > 0
+      ? Math.min(999, Math.round((totalSpentJpy / totalBudgetJpy) * 100))
+      : 0;
 
   const byCategory = CATEGORY_META.map((meta) => {
     const row = categoryTotals[meta.key];
@@ -3178,10 +3960,15 @@ export function computeSummary(tripData, state) {
   const perPersonFlightKrw = Math.round(flightCostKrw / travelerCount);
   const perPersonFlightJpy = Math.round(flightCostJpy / travelerCount);
   const perPersonBudgetJpy = Math.round(totalBudgetJpy / travelerCount);
+  const perPersonBudgetKrw = hasExplicitBudgetKrw
+    ? Math.round(totalBudgetKrw / travelerCount)
+    : Math.round(perPersonBudgetJpy * rate);
   const perPersonEstimatedJpy = Math.round(estimatedTotalJpy / travelerCount);
   const perPersonRemainingJpy = Math.round(remainingBudgetJpy / travelerCount);
   const perPersonRemainingKrw =
-    flightCostKrw > 0 ? Math.round(remainingBudgetKrw / travelerCount) : Math.round(perPersonRemainingJpy * rate);
+    hasExplicitBudgetKrw || flightCostKrw > 0
+      ? Math.round(remainingBudgetKrw / travelerCount)
+      : Math.round(perPersonRemainingJpy * rate);
 
   const companionNames = sanitizeCompanionNames(state?.settings?.companionNames);
   if (namedTotalJpy > 0 && companionNames.length > 0) {
@@ -3230,7 +4017,7 @@ export function computeSummary(tripData, state) {
     estimatedTotalJpy,
     estimatedTotalKrw: Math.round(estimatedTotalJpy * rate),
     remainingEstimatedJpy,
-    remainingEstimatedKrw: Math.round(remainingEstimatedJpy * rate),
+    remainingEstimatedKrw,
     spotSpentJpy,
     extraSpentJpy,
     flightCostKrw,
@@ -3244,6 +4031,7 @@ export function computeSummary(tripData, state) {
     totalSpentKrw,
     totalBudgetJpy,
     totalBudgetKrw,
+    hasExplicitBudgetKrw,
     remainingBudgetJpy,
     remainingBudgetKrw,
     projectedBalanceJpy,
@@ -3254,15 +4042,17 @@ export function computeSummary(tripData, state) {
     dailyRecommendedKrw,
     perPersonDailyRecommendedJpy,
     perPersonDailyRecommendedKrw,
-    isOverBudget: totalSpentJpy > totalBudgetJpy,
+    isOverBudget: hasExplicitBudgetKrw ? totalSpentKrw > totalBudgetKrw : totalSpentJpy > totalBudgetJpy,
     budgetUsagePercent,
     perPerson: {
       budgetJpy: perPersonBudgetJpy,
-      budgetKrw: Math.round(perPersonBudgetJpy * rate),
+      budgetKrw: perPersonBudgetKrw,
       estimatedJpy: perPersonEstimatedJpy,
       estimatedKrw: Math.round(perPersonEstimatedJpy * rate),
       remainingEstimatedJpy: Math.round(remainingEstimatedJpy / travelerCount),
+      remainingEstimatedKrw: Math.round(remainingEstimatedKrw / travelerCount),
       projectedBalanceJpy: Math.round(projectedBalanceJpy / travelerCount),
+      projectedBalanceKrw: Math.round(projectedBalanceKrw / travelerCount),
       dailyRecommendedJpy: perPersonDailyRecommendedJpy,
       dailyRecommendedKrw: perPersonDailyRecommendedKrw,
       flightKrw: perPersonFlightKrw,
@@ -3520,6 +4310,7 @@ function normalizeState(raw, tripData) {
 
   const settingsRate = Number(raw.settings?.exchangeRate);
   const settingsBudget = Number(raw.settings?.totalBudgetJpy);
+  const settingsBudgetKrw = sanitizeOptionalBudgetKrw(raw.settings?.totalBudgetKrw, base.settings.totalBudgetKrw);
   const settingsTravelers = clampTravelerCount(raw.settings?.travelerCount, base.settings.travelerCount);
   const settingsFlightCostKrw =
     raw.settings?.flightCostKrw !== undefined
@@ -3569,12 +4360,18 @@ function normalizeState(raw, tripData) {
   }
 
   const rawAccName = typeof raw.accommodation?.name === 'string' ? raw.accommodation.name.trim() : '';
+  const rawAccArea = typeof raw.accommodation?.area === 'string' ? raw.accommodation.area.trim() : '';
   const rawAccAddress = typeof raw.accommodation?.address === 'string' ? raw.accommodation.address.trim() : '';
-  const hasCustomAcc = Boolean(rawAccName);
+  const rawAccCheckIn = typeof raw.accommodation?.checkIn === 'string' ? raw.accommodation.checkIn.trim() : '';
+  const rawAccCheckOut = typeof raw.accommodation?.checkOut === 'string' ? raw.accommodation.checkOut.trim() : '';
+  const rawAccMemo = typeof raw.accommodation?.memo === 'string' ? raw.accommodation.memo.trim() : '';
 
   const rawClinicName = typeof raw.clinicBooking?.name === 'string' ? raw.clinicBooking.name.trim() : '';
+  const rawClinicArea = typeof raw.clinicBooking?.area === 'string' ? raw.clinicBooking.area.trim() : '';
+  const rawClinicVisitTime = typeof raw.clinicBooking?.visitTime === 'string' ? raw.clinicBooking.visitTime.trim() : '';
   const rawClinicAddress = typeof raw.clinicBooking?.address === 'string' ? raw.clinicBooking.address.trim() : '';
-  const hasCustomClinic = Boolean(rawClinicName);
+  const rawClinicMemo = typeof raw.clinicBooking?.memo === 'string' ? raw.clinicBooking.memo.trim() : '';
+  const tripPeriod = sanitizeTripPeriod(raw.tripPeriod);
 
   const daySpotOrders = {};
   if (raw.daySpotOrders && typeof raw.daySpotOrders === 'object' && !Array.isArray(raw.daySpotOrders)) {
@@ -3648,50 +4445,31 @@ function normalizeState(raw, tripData) {
     extraExpenses,
     spotNotes,
     checkedItems: toStringArray(raw.checkedItems),
+    tripPeriod,
     settings: {
       exchangeRate: Number.isFinite(settingsRate) && settingsRate > 0 ? Math.round(settingsRate * 100) / 100 : base.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(settingsBudget) && settingsBudget >= 0 ? Math.round(settingsBudget) : base.settings.totalBudgetJpy,
+      totalBudgetKrw: settingsBudgetKrw,
       travelerCount: settingsTravelers,
       companionNames: sanitizeCompanionNames(raw.settings?.companionNames),
       flightCostKrw: settingsFlightCostKrw,
     },
     accommodation: {
-      name: hasCustomAcc ? rawAccName : base.accommodation.name,
-      area:
-        hasCustomAcc && typeof raw.accommodation?.area === 'string' && raw.accommodation.area.trim()
-          ? raw.accommodation.area.trim()
-          : base.accommodation.area,
-      address: rawAccAddress || base.accommodation.address,
-      checkIn:
-        typeof raw.accommodation?.checkIn === 'string' && raw.accommodation.checkIn.trim()
-          ? raw.accommodation.checkIn.trim()
-          : base.accommodation.checkIn,
-      checkOut:
-        typeof raw.accommodation?.checkOut === 'string' && raw.accommodation.checkOut.trim()
-          ? raw.accommodation.checkOut.trim()
-          : base.accommodation.checkOut,
-      memo: hasCustomAcc
-        ? (typeof raw.accommodation?.memo === 'string' ? raw.accommodation.memo.trim() : base.accommodation.memo)
-        : base.accommodation.memo,
+      name: rawAccName,
+      area: rawAccArea,
+      address: rawAccAddress,
+      checkIn: rawAccCheckIn,
+      checkOut: rawAccCheckOut,
+      memo: rawAccMemo,
     },
     clinicBooking: {
-      name: hasCustomClinic ? rawClinicName : base.clinicBooking.name,
-      area:
-        hasCustomClinic && typeof raw.clinicBooking?.area === 'string' && raw.clinicBooking.area.trim()
-          ? raw.clinicBooking.area.trim()
-          : base.clinicBooking.area,
-      visitTime:
-        hasCustomClinic && typeof raw.clinicBooking?.visitTime === 'string' && raw.clinicBooking.visitTime.trim()
-          ? raw.clinicBooking.visitTime.trim()
-          : base.clinicBooking.visitTime,
-      address: rawClinicAddress || base.clinicBooking.address,
+      name: rawClinicName,
+      area: rawClinicArea,
+      visitTime: rawClinicVisitTime,
+      address: rawClinicAddress,
       estimatedJpy:
-        hasCustomClinic && Number.isFinite(clinicEstimated) && clinicEstimated >= 0
-          ? Math.round(clinicEstimated)
-          : base.clinicBooking.estimatedJpy,
-      memo: hasCustomClinic
-        ? (typeof raw.clinicBooking?.memo === 'string' ? raw.clinicBooking.memo.trim() : base.clinicBooking.memo)
-        : base.clinicBooking.memo,
+        Number.isFinite(clinicEstimated) && clinicEstimated >= 0 ? Math.round(clinicEstimated) : 0,
+      memo: rawClinicMemo,
     },
     bookingSecrets: {
       passengerName: typeof raw.bookingSecrets?.passengerName === 'string' ? raw.bookingSecrets.passengerName.trim() : '',
@@ -3701,6 +4479,7 @@ function normalizeState(raw, tripData) {
     },
     bookingAttachments: {
       flight: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.flight),
+      accommodation: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.accommodation),
       clinic: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.clinic),
     },
     showSensitive: false,
@@ -3803,7 +4582,7 @@ export function getResetImpactSummary(state, scope = 'all') {
     deleteItems.push(`방문 기록(완료 ${completedCount} · 건너뜀 ${skippedCount}) 및 수동 일정 변경`);
     deleteItems.push(`지출 내역 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) · 메모 ${noteCount}건 · 체크리스트 ${checkedCount}건`);
     deleteItems.push(`일정 교체 ${planBCount}건 · 직접 수정 ${customSpotCount}건 · 직접 추가 ${customAddedCount}건 · 교통 ${transitCount}건 · 순서 ${orderCount}건`);
-    preserveItems.push('기본 헨나 호텔 숙소·12/9 13:00 슬림클리닉 기본 정보로 초기화됩니다.');
+    preserveItems.push('여행 기간·숙소·병원 예약과 모든 기록이 빈 초기 상태로 초기화됩니다.');
   }
 
   return {
@@ -3832,8 +4611,10 @@ export function getResetImpactSummary(state, scope = 'all') {
 
 export function getEmergencySosContacts(tripData, state) {
   const baseContacts = Array.isArray(tripData?.emergencySosContacts) ? tripData.emergencySosContacts : [];
-  const acc = state?.accommodation || tripData?.defaultAccommodation || {};
-  const clinic = state?.clinicBooking || tripData?.defaultClinicBooking || {};
+  const acc = state?.accommodation || {};
+  const clinic = state?.clinicBooking || {};
+  const hasAcc = hasConfiguredAccommodation(state);
+  const hasClinic = hasConfiguredClinic(state);
 
   return baseContacts.map((entry) => {
     let name = entry.name || '';
@@ -3844,32 +4625,48 @@ export function getEmergencySosContacts(tripData, state) {
     const note = entry.note || '';
 
     if (entry.id === 'sos-hotel') {
-      name = (typeof acc.name === 'string' && acc.name.trim()) || entry.name;
-      koAddress = (typeof acc.address === 'string' && acc.address.trim()) || entry.koAddress;
-      const isHennNa = /헨나|henn\s*na|2-10-16|西心斎橋2-10-16/i.test(`${name} ${koAddress}`);
-      if (isHennNa) {
-        phone = entry.phone || '+81-50-5576-8350';
-        jpAddress = entry.jpAddress || '';
-      } else {
+      if (!hasAcc) {
+        name = '숙소 미입력 (항공·숙소 탭에서 입력)';
         phone = '';
-        phoneNote = '변경된 숙소의 예약 확인서에서 전화번호를 확인하세요';
-        jpAddress = (typeof acc.address === 'string' && acc.address.trim()) || '';
+        phoneNote = '숙소 정보를 입력하면 연락처·주소가 연동됩니다.';
+        jpAddress = '';
+        koAddress = '';
+      } else {
+        name = (typeof acc.name === 'string' && acc.name.trim()) || '입력한 숙소';
+        koAddress = (typeof acc.address === 'string' && acc.address.trim()) || '';
+        const isHennNa = /헨나|henn\s*na|2-10-16|西心斎橋2-10-16/i.test(`${name} ${koAddress}`);
+        if (isHennNa) {
+          phone = entry.phone || '+81-50-5576-8350';
+          jpAddress = entry.jpAddress || '';
+        } else {
+          phone = '';
+          phoneNote = '입력한 숙소의 예약 확인서에서 전화번호를 확인하세요';
+          jpAddress = (typeof acc.address === 'string' && acc.address.trim()) || '';
+        }
       }
     } else if (entry.id === 'sos-clinic') {
-      name = (typeof clinic.name === 'string' && clinic.name.trim()) || entry.name;
-      koAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || entry.koAddress;
-      phone = '';
-      const combinedClinicText = `${name} ${koAddress} ${clinic.area || ''}`;
-      const isUmeda = /우메다|umeda|梅田|sonezaki|曾根崎/i.test(combinedClinicText);
-      const isShinsaibashi = /신사이바시|shinsaibashi|心斎橋|minamisenba|南船場|케이즈/i.test(combinedClinicText);
-      if (isUmeda) {
-        jpAddress =
-          entry.umedaJpAddress ||
-          '〒530-0057 大阪府大阪市北区曾根崎2-12-4 コフレ梅田B2F (AND美容外科 梅田院)';
-      } else if (isShinsaibashi) {
-        jpAddress = entry.jpAddress || '';
+      if (!hasClinic) {
+        name = '병원 예약 미입력 (항공·숙소 탭에서 입력)';
+        phone = '';
+        phoneNote = '병원 예약을 입력하면 주소가 자동 연동됩니다.';
+        jpAddress = '';
+        koAddress = '';
       } else {
-        jpAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || entry.jpAddress || '';
+        name = (typeof clinic.name === 'string' && clinic.name.trim()) || '예약 병원';
+        koAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || '';
+        phone = '';
+        const combinedClinicText = `${name} ${koAddress} ${clinic.area || ''}`;
+        const isUmeda = /우메다|umeda|梅田|sonezaki|曾根崎/i.test(combinedClinicText);
+        const isShinsaibashi = /신사이바시|shinsaibashi|心斎橋|minamisenba|南船場|케이즈/i.test(combinedClinicText);
+        if (isUmeda) {
+          jpAddress =
+            entry.umedaJpAddress ||
+            '〒530-0057 大阪府大阪市北区曾根崎2-12-4 コフレ梅田B2F (AND美容外科 梅田院)';
+        } else if (isShinsaibashi) {
+          jpAddress = entry.jpAddress || '';
+        } else {
+          jpAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || '';
+        }
       }
     }
 
@@ -5031,40 +5828,12 @@ export function stripSensitiveForSync(state, tripData) {
   return {
     ...normalized,
     checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
-    bookingSecrets: {
-      passengerName: '',
-      agencyRef: '',
-      ticketNo: '',
-      airlineRef: '',
-    },
-    bookingAttachments: {
-      flight: null,
-      clinic: null,
-    },
     showSensitive: false,
   };
 }
 
 export function mergeRemoteSyncState(localState, remoteState, tripData) {
   const normalizedRemote = importStateJson(exportStateJson(remoteState), tripData);
-  const localSecrets =
-    localState?.bookingSecrets && typeof localState.bookingSecrets === 'object'
-      ? {
-          passengerName: String(localState.bookingSecrets.passengerName || ''),
-          agencyRef: String(localState.bookingSecrets.agencyRef || ''),
-          ticketNo: String(localState.bookingSecrets.ticketNo || ''),
-          airlineRef: String(localState.bookingSecrets.airlineRef || ''),
-        }
-      : {
-          passengerName: '',
-          agencyRef: '',
-          ticketNo: '',
-          airlineRef: '',
-        };
-  const localAttachments = {
-    flight: sanitizeBookingAttachmentMeta(localState?.bookingAttachments?.flight),
-    clinic: sanitizeBookingAttachmentMeta(localState?.bookingAttachments?.clinic),
-  };
   const personalIds = getPersonalChecklistIdSet(tripData);
   const localChecked = Array.isArray(localState?.checkedItems) ? localState.checkedItems : [];
   return {
@@ -5073,8 +5842,6 @@ export function mergeRemoteSyncState(localState, remoteState, tripData) {
       ...normalizedRemote.checkedItems.filter((id) => !personalIds.has(id)),
       ...localChecked.filter((id) => personalIds.has(id)),
     ],
-    bookingSecrets: localSecrets,
-    bookingAttachments: localAttachments,
     showSensitive: Boolean(localState?.showSensitive),
     activeTab: localState?.activeTab || normalizedRemote.activeTab,
     activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,
@@ -5630,4 +6397,327 @@ export function extractSafeBackupJson({
   }
 
   return { json: '{}', source: 'empty', filename };
+}
+
+export function getNextTrainDepartures(timetable, baseMinutes = 9 * 60, count = 3) {
+  if (!timetable || typeof timetable !== 'object') return null;
+  const safeBase = Number.isFinite(Number(baseMinutes))
+    ? Math.max(0, Math.min(24 * 60 - 1, Math.round(Number(baseMinutes))))
+    : 9 * 60;
+  const maxItems = Math.max(1, Math.min(6, Math.round(Number(count) || 3)));
+  const candidates = [];
+
+  if (Array.isArray(timetable.departures) && timetable.departures.length > 0) {
+    for (const timeStr of timetable.departures) {
+      const m = parseTimeToMinutes(timeStr);
+      if (m !== null && m >= safeBase) {
+        candidates.push({
+          time: formatMinutesToTime(m),
+          minutes: m,
+          waitMin: m - safeBase,
+        });
+      }
+    }
+  } else if (Array.isArray(timetable.intervalSchedule) && timetable.intervalSchedule.length > 0) {
+    for (const block of timetable.intervalSchedule) {
+      const startMin = Number(block?.startMin);
+      const endMin = Number(block?.endMin);
+      const intervalMin = Math.max(1, Math.round(Number(block?.intervalMin || 5)));
+      if (!Number.isFinite(startMin) || !Number.isFinite(endMin)) continue;
+      for (let t = startMin; t <= endMin; t += intervalMin) {
+        if (t >= safeBase) {
+          candidates.push({
+            time: formatMinutesToTime(t),
+            minutes: t,
+            waitMin: t - safeBase,
+          });
+          if (candidates.length >= maxItems) break;
+        }
+      }
+      if (candidates.length >= maxItems) break;
+    }
+  }
+
+  candidates.sort((a, b) => a.minutes - b.minutes);
+  const nextDepartures = candidates.slice(0, maxItems);
+  return {
+    id: timetable.id || '',
+    lineName: timetable.lineName || '',
+    direction: timetable.direction || '',
+    durationMin: Number(timetable.durationMin || 0),
+    firstTrain: timetable.firstTrain || '',
+    lastTrain: timetable.lastTrain || '',
+    nextDepartures,
+    isAfterLastTrain: nextDepartures.length === 0,
+    liveUrl: timetable.liveUrl || '',
+    note: timetable.note || '',
+  };
+}
+
+const SPOT_TIMETABLE_IDS_MAP = {
+  'd1-airport': ['nankai-rapit-to-namba', 'nankai-express-to-namba'],
+  'd3-checkout': ['nankai-rapit-to-kix', 'nankai-express-to-kix'],
+  'd3-airport-move': ['nankai-rapit-to-kix', 'nankai-express-to-kix'],
+  'd3-departure': ['nankai-rapit-to-kix', 'nankai-express-to-kix'],
+  'd2-sf-castle': ['metro-castle', 'metro-midosuji'],
+  'd2-clinic': ['metro-midosuji'],
+  'd2-fridge-drop': ['metro-midosuji'],
+  'd2-sf-sky': ['metro-midosuji'],
+  'd2-dinner': ['metro-midosuji'],
+};
+
+export function getTrainTimetablesForSpot(spotId, tripData, baseMinutes = 9 * 60, count = 3) {
+  const allTables = Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : [];
+  if (allTables.length === 0) return [];
+  const targetIds = SPOT_TIMETABLE_IDS_MAP[spotId];
+  if (!Array.isArray(targetIds) || targetIds.length === 0) return [];
+  const byId = new Map(allTables.map((t) => [t.id, t]));
+  const result = [];
+  for (const id of targetIds) {
+    const tbl = byId.get(id);
+    if (!tbl) continue;
+    const computed = getNextTrainDepartures(tbl, baseMinutes, count);
+    if (computed) result.push(computed);
+  }
+  return result;
+}
+
+const VALID_TRANSLATE_LANGS = new Set(['ko', 'ja']);
+
+export function buildExternalTranslateLinks(text = '', direction = 'ko-ja') {
+  const isJaToKo = direction === 'ja-ko';
+  const sl = isJaToKo ? 'ja' : 'ko';
+  const tl = isJaToKo ? 'ko' : 'ja';
+  const raw = typeof text === 'string' ? text.trim().slice(0, 500) : '';
+  const encoded = encodeURIComponent(raw);
+  return {
+    papagoUrl: `https://papago.naver.com/?sk=${sl}&tk=${tl}&st=${encoded}`,
+    googleUrl: `https://translate.google.com/?sl=${sl}&tl=${tl}&text=${encoded}&op=translate`,
+  };
+}
+
+export function resolveTranslateEndpoint(syncEndpoint = '/api/trip-sync', locationObj = globalThis.location) {
+  if (typeof syncEndpoint === 'string' && /^https?:\/\//i.test(syncEndpoint.trim())) {
+    const clean = syncEndpoint.trim();
+    if (/\/api\/trip-sync(?:\/|\?|$)/i.test(clean)) {
+      return clean.replace(/\/api\/trip-sync/i, '/api/translate');
+    }
+    try {
+      const parsed = new URL(clean);
+      return `${parsed.origin}/api/translate`;
+    } catch {
+      // fall through
+    }
+  }
+  const hostname = String(locationObj?.hostname || '').toLowerCase();
+  if (hostname.endsWith('github.io')) {
+    return 'https://osaka-2n3d-trip-mate.cookai.workers.dev/api/translate';
+  }
+  return '/api/translate';
+}
+
+export function selectPreferredSpeechVoice(voices, lang = 'ja-JP') {
+  const list = Array.isArray(voices) ? voices : [];
+  if (list.length === 0) return null;
+  const target = String(lang || 'ja-JP').toLowerCase();
+  const basePrefix = target.split(/[-_]/)[0] || 'ja';
+
+  const normalized = list.map((v) => ({
+    voice: v,
+    lang: String(v?.lang || '').toLowerCase().replace(/_/g, '-'),
+    name: String(v?.name || '').toLowerCase(),
+  }));
+
+  const exactMatches = normalized.filter((item) => item.lang === target);
+  const prefixMatches = normalized.filter(
+    (item) => item.lang === basePrefix || item.lang.startsWith(`${basePrefix}-`),
+  );
+  const candidates = exactMatches.length > 0 ? exactMatches : prefixMatches;
+  if (candidates.length === 0) return null;
+
+  const preferredKeywords = ['kyoko', 'otoya', 'nanami', 'keita', 'haruka', 'ayumi', 'google', 'natural'];
+  for (const kw of preferredKeywords) {
+    const found = candidates.find((item) => item.name.includes(kw));
+    if (found) return found.voice;
+  }
+  return candidates[0].voice;
+}
+
+export function stopSpeech(speechSynthesisObj = globalThis?.speechSynthesis) {
+  if (!speechSynthesisObj || typeof speechSynthesisObj.cancel !== 'function') return false;
+  try {
+    speechSynthesisObj.cancel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function speakText(
+  text,
+  {
+    lang = 'ja-JP',
+    rate = 1.0,
+    speechSynthesisObj = globalThis?.speechSynthesis,
+    UtteranceCtor = globalThis?.SpeechSynthesisUtterance,
+    onStart = null,
+    onEnd = null,
+    onError = null,
+  } = {},
+) {
+  const cleanText = typeof text === 'string' ? text.replace(/\s*\n+\s*/g, ' ').trim() : '';
+  if (!cleanText) {
+    return { ok: false, reason: 'empty', message: '읽을 문장이 없습니다.' };
+  }
+  if (!speechSynthesisObj || typeof speechSynthesisObj.speak !== 'function' || typeof UtteranceCtor !== 'function') {
+    return { ok: false, reason: 'unsupported', message: '이 브라우저에서는 음성 읽기가 지원되지 않습니다.' };
+  }
+
+  stopSpeech(speechSynthesisObj);
+
+  const safeRate = Number.isFinite(Number(rate)) ? Math.max(0.5, Math.min(1.5, Number(rate))) : 1.0;
+  const utterance = new UtteranceCtor(cleanText);
+  utterance.lang = lang;
+  utterance.rate = safeRate;
+
+  try {
+    const voices = typeof speechSynthesisObj.getVoices === 'function' ? speechSynthesisObj.getVoices() : [];
+    const preferredVoice = selectPreferredSpeechVoice(voices, lang);
+    if (preferredVoice) {
+      utterance.voice = preferredVoice;
+    }
+  } catch {
+    // ignore getVoices failure
+  }
+
+  if (typeof onStart === 'function') utterance.onstart = onStart;
+  if (typeof onEnd === 'function') utterance.onend = onEnd;
+  if (typeof onError === 'function') utterance.onerror = onError;
+
+  try {
+    speechSynthesisObj.speak(utterance);
+    return { ok: true, lang, rate: safeRate, voiceName: utterance.voice?.name || '' };
+  } catch {
+    return { ok: false, reason: 'speak-error', message: '음성 재생 중 오류가 발생했습니다.' };
+  }
+}
+
+export function isSpeechRecognitionSupported(win = globalThis) {
+  return Boolean(win && (typeof win.SpeechRecognition === 'function' || typeof win.webkitSpeechRecognition === 'function'));
+}
+
+export function createSpeechRecognizer({
+  lang = 'ko-KR',
+  win = globalThis,
+  onResult = null,
+  onEnd = null,
+  onError = null,
+} = {}) {
+  const Ctor = win?.SpeechRecognition || win?.webkitSpeechRecognition;
+  if (typeof Ctor !== 'function') return null;
+  try {
+    const recognition = new Ctor();
+    recognition.lang = lang;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognition.continuous = false;
+
+    recognition.onresult = (event) => {
+      const transcript = event?.results?.[0]?.[0]?.transcript || '';
+      if (typeof onResult === 'function') onResult(String(transcript).trim());
+    };
+    recognition.onend = () => {
+      if (typeof onEnd === 'function') onEnd();
+    };
+    recognition.onerror = (event) => {
+      if (typeof onError === 'function') onError(String(event?.error || 'speech-error'));
+    };
+    return recognition;
+  } catch {
+    return null;
+  }
+}
+
+export async function translateTextWithFallback({
+  text,
+  from = 'ko',
+  to = 'ja',
+  endpoint = '/api/translate',
+  fetchFn = typeof fetch === 'function' ? fetch.bind(globalThis) : null,
+  isOffline = false,
+} = {}) {
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  if (!cleanText) {
+    return { ok: false, reason: 'empty', message: '번역할 문장을 입력해 주세요.' };
+  }
+  if (cleanText.length > 500) {
+    return { ok: false, reason: 'too-long', message: '번역은 한 번에 500자 이하까지 지원합니다.' };
+  }
+  const cleanFrom = String(from || '').trim().toLowerCase();
+  const cleanTo = String(to || '').trim().toLowerCase();
+  if (!VALID_TRANSLATE_LANGS.has(cleanFrom) || !VALID_TRANSLATE_LANGS.has(cleanTo) || cleanFrom === cleanTo) {
+    return { ok: false, reason: 'invalid-lang', message: '한국어(ko)와 일본어(ja) 번역만 지원합니다.' };
+  }
+  if (isOffline) {
+    return {
+      ok: false,
+      reason: 'offline',
+      message: '오프라인 상태입니다. 위의 저장된 회화 카드를 사용하거나 연결 후 다시 번역해 주세요.',
+    };
+  }
+  if (typeof fetchFn !== 'function') {
+    return { ok: false, reason: 'network-error', message: '번역 요청 기능을 사용할 수 없습니다.' };
+  }
+
+  // 1차: Cloudflare Worker(/api/translate) 프록시 호출
+  if (typeof endpoint === 'string' && endpoint.trim()) {
+    try {
+      const res = await fetchFn(endpoint.trim(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ text: cleanText, from: cleanFrom, to: cleanTo }),
+      });
+      if (res && res.ok) {
+        const data = await res.json();
+        const translatedText = typeof data?.translatedText === 'string' ? data.translatedText.trim() : '';
+        if (data?.ok && translatedText) {
+          return {
+            ok: true,
+            translatedText,
+            provider: typeof data.provider === 'string' && data.provider ? data.provider : 'worker',
+          };
+        }
+      }
+    } catch {
+      // Fall back to MyMemory directly
+    }
+  }
+
+  // 2차: MyMemory 무료 공개 API 직접 호출 폴백
+  try {
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(cleanText)}&langpair=${encodeURIComponent(`${cleanFrom}|${cleanTo}`)}`;
+    const mmRes = await fetchFn(mmUrl, { headers: { accept: 'application/json' } });
+    if (mmRes && mmRes.ok) {
+      const mmData = await mmRes.json();
+      const translatedText =
+        typeof mmData?.responseData?.translatedText === 'string'
+          ? mmData.responseData.translatedText.trim()
+          : '';
+      if (translatedText && !/^MYMEMORY WARNING/i.test(translatedText)) {
+        return {
+          ok: true,
+          translatedText,
+          provider: 'mymemory-direct',
+        };
+      }
+    }
+  } catch {
+    // ignore and return structured network error below
+  }
+
+  return {
+    ok: false,
+    reason: 'network-error',
+    message: '실시간 번역 서버에 연결하지 못했습니다. 아래 파파고·구글 번역 바로가기를 이용해 주세요.',
+  };
 }

@@ -391,7 +391,9 @@ a {
   gap: 8px;
   margin: 0 8px;
   padding: 6px 12px;
-  border-left: 3px dashed #d5c7b4;
+  border: 1px dashed #d5c7b4;
+  border-radius: 10px;
+  background: rgba(245, 240, 232, 0.45);
   font-size: 0.82rem;
   color: var(--text-muted);
   font-weight: 600;
@@ -411,7 +413,8 @@ a {
 }
 
 .spot-card.is-clinic {
-  border-left: 5px solid var(--clinic);
+  border: 2px solid var(--clinic);
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.12);
 }
 
 .spot-card.is-done {
@@ -494,6 +497,22 @@ a {
   background: #fffbeb;
   border: 1px solid #fde68a;
   font-size: 0.83rem;
+  white-space: pre-wrap;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.memo-multiline {
+  white-space: pre-wrap;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.note-textarea {
+  min-height: 54px;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.4;
 }
 
 .spot-caution-row {
@@ -595,10 +614,12 @@ a {
 }
 
 .progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transition: width 0.25s ease;
+  transform-origin: left center;
+  transition: transform 0.25s ease;
 }
 
 .progress-fill.matcha {
@@ -1543,8 +1564,8 @@ a {
 }
 
 .spot-card.is-overdue {
-  border-color: #fca5a5;
-  border-left: 5px solid var(--danger);
+  border: 2px solid var(--danger);
+  box-shadow: 0 2px 10px rgba(220, 38, 38, 0.14);
 }
 
 .now-countdown-box {
@@ -2074,6 +2095,37 @@ body.is-drag-scroll-locked {
 }
 
 /* 1-tap Japanese dining phrase cards & fullscreen overlay */
+.header-phrase-btn {
+  border-color: rgba(217, 78, 40, 0.35);
+  background: #fff7ed;
+  color: var(--accent-dark);
+}
+
+.phrase-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.phrase-filter-chip {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft, #fafaf9);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.phrase-filter-chip.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
 .phrase-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2089,8 +2141,8 @@ body.is-drag-scroll-locked {
 .phrase-tile {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 8px;
   min-height: 44px;
   padding: 12px;
   border-radius: var(--radius-md);
@@ -2098,7 +2150,6 @@ body.is-drag-scroll-locked {
   background: var(--surface-soft, #fafaf9);
   color: var(--text);
   text-align: left;
-  cursor: pointer;
   min-width: 0;
   max-width: 100%;
   white-space: normal;
@@ -2109,6 +2160,32 @@ body.is-drag-scroll-locked {
 
 .phrase-tile:hover {
   border-color: var(--accent);
+}
+
+.phrase-tile-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.phrase-tile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.phrase-tile-actions .btn {
+  flex: 1 1 auto;
 }
 
 .phrase-tile-head {
@@ -2186,6 +2263,17 @@ body.is-drag-scroll-locked {
   overflow-wrap: anywhere;
 }
 
+.phrase-overlay-audio-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.phrase-overlay-audio-bar .btn {
+  min-height: 44px;
+}
+
 .phrase-overlay-pron {
   text-align: center;
   font-size: 1.05rem;
@@ -2201,6 +2289,63 @@ body.is-drag-scroll-locked {
 
 .phrase-overlay-chips .btn {
   min-height: 44px;
+}
+
+.translator-box {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.translator-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.translator-textarea {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  font: inherit;
+}
+
+.translator-actions,
+.translate-external-row,
+.translate-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.translate-result-box {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: #fffaf5;
+  border: 1px solid #fed7aa;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.translate-result-box.is-error {
+  background: #fff1f2;
+  border-color: #fecdd3;
+}
+
+.translate-result-text {
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1.4;
+  color: #1c1917;
+  white-space: pre-wrap;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
 /* Slim Clinic 3-stage checklist */
@@ -3572,6 +3717,33 @@ body.is-drag-scroll-locked {
   background: rgba(46, 125, 91, 0.14);
   color: var(--matcha);
   border: 1px solid rgba(46, 125, 91, 0.28);
+}
+
+.train-timetable-details {
+  margin-top: 8px;
+}
+
+.train-timetable-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.train-timetable-row {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.train-time-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 
