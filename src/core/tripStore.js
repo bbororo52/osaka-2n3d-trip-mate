@@ -4029,3 +4029,127 @@ export function createProfileStorageManager(
     },
   };
 }
+
+export const FEEDBACK_VIBRATION_PATTERNS = {
+  complete: [18, 28, 16],
+  planb: [14],
+  expense: [12, 22, 12],
+};
+
+export function prefersReducedMotion(winLike = typeof window !== 'undefined' ? window : null) {
+  if (!winLike || typeof winLike.matchMedia !== 'function') return false;
+  try {
+    return Boolean(winLike.matchMedia('(prefers-reduced-motion: reduce)')?.matches);
+  } catch {
+    return false;
+  }
+}
+
+export function triggerActionFeedback(
+  actionType,
+  {
+    winLike = typeof window !== 'undefined' ? window : null,
+    navLike = typeof navigator !== 'undefined' ? navigator : null,
+  } = {},
+) {
+  const cleanType = typeof actionType === 'string' && actionType.trim() ? actionType.trim() : 'complete';
+  if (prefersReducedMotion(winLike)) {
+    return {
+      actionType: cleanType,
+      reducedMotion: true,
+      animate: false,
+      vibrated: false,
+      pattern: null,
+    };
+  }
+  const pattern = FEEDBACK_VIBRATION_PATTERNS[cleanType] || FEEDBACK_VIBRATION_PATTERNS.complete;
+  let vibrated = false;
+  if (navLike && typeof navLike.vibrate === 'function') {
+    try {
+      vibrated = Boolean(navLike.vibrate(pattern));
+    } catch {
+      vibrated = false;
+    }
+  }
+  return {
+    actionType: cleanType,
+    reducedMotion: false,
+    animate: true,
+    vibrated,
+    pattern: [...pattern],
+  };
+}
+
+export const OVERLAY_HISTORY_STATE_KEY = '__tripOverlayGuard';
+
+export function getOpenOverlayLayerCount({
+  activePhraseId = null,
+  pendingResetScope = null,
+  planBSheetSpotId = null,
+  openSpotDetailsCount = 0,
+} = {}) {
+  const detailsCount =
+    openSpotDetailsCount instanceof Set
+      ? openSpotDetailsCount.size
+      : Array.isArray(openSpotDetailsCount)
+        ? openSpotDetailsCount.length
+        : Math.max(0, Math.round(Number(openSpotDetailsCount || 0)));
+  return (
+    (activePhraseId ? 1 : 0) +
+    (pendingResetScope ? 1 : 0) +
+    (planBSheetSpotId ? 1 : 0) +
+    Math.max(0, Number.isFinite(detailsCount) ? detailsCount : 0)
+  );
+}
+
+export function resolveNextOverlayToClose({
+  activePhraseId = null,
+  pendingResetScope = null,
+  planBSheetSpotId = null,
+  openSpotDetails = [],
+} = {}) {
+  if (activePhraseId) {
+    return { layer: 'phrase', targetId: activePhraseId };
+  }
+  if (pendingResetScope) {
+    return { layer: 'reset-modal', targetId: pendingResetScope };
+  }
+  if (planBSheetSpotId) {
+    return { layer: 'planb-sheet', targetId: planBSheetSpotId };
+  }
+  const detailList =
+    openSpotDetails instanceof Set
+      ? Array.from(openSpotDetails)
+      : Array.isArray(openSpotDetails)
+        ? openSpotDetails
+        : [];
+  for (let i = detailList.length - 1; i >= 0; i -= 1) {
+    const id = detailList[i];
+    if (typeof id === 'string' && id.trim()) {
+      return { layer: 'spot-detail', targetId: id };
+    }
+  }
+  return null;
+}
+
+export function computeOverlayHistoryTransition({
+  prevOpenCount = 0,
+  nextOpenCount = 0,
+  hasHistoryGuard = false,
+  fromPopstate = false,
+} = {}) {
+  const next = Math.max(0, Math.round(Number(nextOpenCount || 0)));
+  if (fromPopstate) {
+    if (next > 0) {
+      return { action: 'push', nextHasGuard: true };
+    }
+    return { action: 'none', nextHasGuard: false };
+  }
+  if (next > 0 && !hasHistoryGuard) {
+    return { action: 'push', nextHasGuard: true };
+  }
+  if (next === 0 && hasHistoryGuard) {
+    return { action: 'back', nextHasGuard: false };
+  }
+  return { action: 'none', nextHasGuard: Boolean(hasHistoryGuard) };
+}

@@ -1,5 +1,6 @@
 import { FOOD_CATEGORIES, TRIP_DATA, getTripDataForPreset } from './data/tripData.js';
 import {
+  OVERLAY_HISTORY_STATE_KEY,
   STORAGE_KEY,
   addCustomAddedSpot,
   addExtraExpense,
@@ -11,6 +12,7 @@ import {
   clearManualNowSpot,
   computeChecklistProgress,
   computeClinicChecklistProgress,
+  computeOverlayHistoryTransition,
   computePreservedScrollY,
   computeScheduleTimeDiffs,
   computeSettlementTransfers,
@@ -35,6 +37,7 @@ import {
   getNearbyFoodCategories,
   getNearbyFoodOptions,
   getNowSpot,
+  getOpenOverlayLayerCount,
   getOrderedDaySpots,
   getResetImpactSummary,
   getSpotCoords,
@@ -45,6 +48,7 @@ import {
   parseDayQueryParam,
   partitionChecklistItemsByStatus,
   partitionDaySpotsByStatus,
+  prefersReducedMotion,
   removeCustomAddedSpot,
   removeExtraExpense,
   reorderDaySpots,
@@ -54,6 +58,7 @@ import {
   resetTripState,
   resetVisitsOnly,
   resolveCustomSpotMapQuery,
+  resolveNextOverlayToClose,
   resolveSpotView,
   selectPlanB,
   selectSpotTransit,
@@ -69,6 +74,7 @@ import {
   toggleShowSensitive,
   toggleSpotComplete,
   toggleSpotSkip,
+  triggerActionFeedback,
   updateAccommodation,
   updateBookingSecrets,
   updateClinicBooking,
@@ -128,6 +134,13 @@ const expandedCompletedChecklists = new Set();
 let lastRenderedTab = null;
 let pendingScrollAnchorSelector = null;
 let skipNextScrollRestore = false;
+let recentFeedbackSpotId = null;
+let recentFeedbackType = null;
+let recentPastBarPulsedDayId = null;
+let actionCheckPopTimer = null;
+let hasOverlayHistoryGuard = false;
+let lastOverlayOpenCount = 0;
+let ignoreNextOverlayPopstate = false;
 let gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
 let isOffline = typeof navigator !== 'undefined' ? navigator.onLine === false : false;
 let isSwReady = false;
@@ -171,7 +184,7 @@ function syncHashToTab(tabId, dayId = state.activeDayId) {
   const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   if (currentUrl !== nextUrl) {
     try {
-      window.history.replaceState(null, '', nextUrl);
+      window.history.replaceState(window.history.state ?? null, '', nextUrl);
     } catch {
       // ignore history restriction
     }
@@ -201,6 +214,84 @@ function formatKrw(amount) {
 
 function toKrw(jpyAmount) {
   return Math.round(Number(jpyAmount || 0) * Number(state.settings.exchangeRate || 9.2));
+}
+
+function showActionCheckPop(actionType, label) {
+  if (!label || typeof document === 'undefined' || !document.body) return;
+  let popEl = document.getElementById('action-check-pop');
+  if (!popEl) {
+    popEl = document.createElement('div');
+    popEl.id = 'action-check-pop';
+    popEl.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(popEl);
+  }
+  if (actionCheckPopTimer) {
+    clearTimeout(actionCheckPopTimer);
+    actionCheckPopTimer = null;
+  }
+  popEl.className = `action-check-pop is-${actionType || 'complete'}`;
+  popEl.textContent = label;
+  void popEl.offsetWidth;
+  popEl.classList.add('is-visible');
+  actionCheckPopTimer = setTimeout(() => {
+    popEl.classList.remove('is-visible');
+  }, 560);
+}
+
+function triggerUiFeedback(actionType, { spotId = null, label = '', dayId = null } = {}) {
+  const fb = triggerActionFeedback(actionType);
+  if (!fb.animate) {
+    recentFeedbackSpotId = null;
+    recentFeedbackType = null;
+    recentPastBarPulsedDayId = null;
+    return fb;
+  }
+  recentFeedbackSpotId = spotId || null;
+  recentFeedbackType = actionType;
+  recentPastBarPulsedDayId = actionType === 'complete' ? dayId || state.activeDayId : null;
+  if (label) {
+    showActionCheckPop(actionType, label);
+  }
+  return fb;
+}
+
+function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
+  const nextCount = getOpenOverlayLayerCount({
+    activePhraseId,
+    pendingResetScope,
+    planBSheetSpotId,
+    openSpotDetailsCount: openSpotDetails.size,
+  });
+  const transition = computeOverlayHistoryTransition({
+    prevOpenCount: lastOverlayOpenCount,
+    nextOpenCount: nextCount,
+    hasHistoryGuard: hasOverlayHistoryGuard,
+    fromPopstate,
+  });
+  lastOverlayOpenCount = nextCount;
+  hasOverlayHistoryGuard = transition.nextHasGuard;
+
+  if (typeof window === 'undefined' || window.location?.protocol === 'file:' || !window.history) {
+    return;
+  }
+
+  if (transition.action === 'push' && typeof window.history.pushState === 'function') {
+    try {
+      const baseState =
+        window.history.state && typeof window.history.state === 'object' ? window.history.state : {};
+      const nextHistoryState = { ...baseState, [OVERLAY_HISTORY_STATE_KEY]: true };
+      window.history.pushState(nextHistoryState, '', window.location.href);
+    } catch {
+      hasOverlayHistoryGuard = false;
+    }
+  } else if (transition.action === 'back' && typeof window.history.back === 'function') {
+    try {
+      ignoreNextOverlayPopstate = true;
+      window.history.back();
+    } catch {
+      ignoreNextOverlayPopstate = false;
+    }
+  }
 }
 
 function showToast(message, { undoable = false } = {}) {
@@ -268,6 +359,7 @@ function resetTransientUiForProfileSwitch() {
   skipNextScrollRestore = false;
   lastRenderedTab = null;
   clearRecentTimeShifts();
+  syncOverlayHistoryGuard();
 }
 
 function formatProfileSavedTime(updatedAt) {
@@ -482,7 +574,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   const countdownMainText = nowTiming.countdownText
     ? `${nowTiming.isOverdue ? '예정 시각 초과 · ' : '다음 스팟까지 '}${nowTiming.countdownText} (목표 ${resolved.effectiveTime})`
     : `목표 시각 ${resolved.effectiveTime}`;
-  const isEnteringNow = recentPromotedNowSpotId === resolved.id;
+  const isEnteringNow = recentPromotedNowSpotId === resolved.id && !prefersReducedMotion();
 
   const milestonesHtml =
     keyDeadlines.length > 0
@@ -668,13 +760,19 @@ function renderScheduleTab(summary) {
     const distLabel = distMeters !== null ? formatDistanceLabel(distMeters) : '';
     const effectiveMapUrl = gpsState.coords ? buildGoogleMapsUrl(r.mapQuery, gpsState.coords) : r.mapUrl;
 
+    const reducedMotion = prefersReducedMotion();
     const cardClass = [
       'spot-card',
       !showRichSections ? 'is-compact' : '',
       isNow ? 'is-now' : '',
       isClinic ? 'is-clinic' : '',
       r.completed ? 'is-done' : '',
-      r.id === recentCompletedSpotId ? 'is-just-completed' : '',
+      !reducedMotion && r.id === recentCompletedSpotId ? 'is-just-completed' : '',
+      !reducedMotion &&
+      recentFeedbackSpotId === r.id &&
+      (recentFeedbackType === 'planb' || recentFeedbackType === 'expense')
+        ? 'is-just-updated'
+        : '',
       r.skipped ? 'is-skipped' : '',
       timing.isOverdue ? 'is-overdue' : '',
       timeShift ? (timeShift.direction === 'pulled' ? 'is-time-pulled' : 'is-time-pushed') : '',
@@ -934,10 +1032,12 @@ function renderScheduleTab(summary) {
     spotPartition.pastCount > 0 && pastExpanded
       ? `<div class="past-spots-list">${spotPartition.pastSpots.map(renderSpotCardItem).join('')}</div>`
       : '';
+  const pastBarPulseClass =
+    recentPastBarPulsedDayId === currentDay.id && !prefersReducedMotion() ? 'is-just-pulsed' : '';
   const pastSpotsSectionHtml =
     spotPartition.pastCount > 0
       ? `
-        <section class="past-spots-bar" aria-label="지난 일정 접기 요약">
+        <section class="past-spots-bar ${pastBarPulseClass}" aria-label="지난 일정 접기 요약">
           <span class="small">✅ <strong>지난 일정 ${spotPartition.pastCount}건</strong> (완료 ${spotPartition.completedCount} · 건너뜀 ${spotPartition.skippedCount})</span>
           <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-past-spots" data-day-id="${escapeHtml(currentDay.id)}" aria-expanded="${pastExpanded}">
             ${pastExpanded ? '▲ 접기' : '▼ 펼쳐보기'}
@@ -2915,6 +3015,9 @@ function render() {
     updateJumpNowFab();
     recentCompletedSpotId = null;
     recentPromotedNowSpotId = null;
+    recentFeedbackSpotId = null;
+    recentFeedbackType = null;
+    recentPastBarPulsedDayId = null;
   } catch (err) {
     if (mainEl) mainEl.style.minHeight = '';
     pendingScrollAnchorSelector = null;
@@ -3004,6 +3107,7 @@ document.addEventListener('click', (event) => {
     openSpotDrawers.delete(spotId);
     openSpotDetails.delete(spotId);
     collapsedSpotDetails.delete(spotId);
+    syncOverlayHistoryGuard();
     commitScheduleChangeWithDiff(
       spotId,
       removeCustomAddedSpot(state, dayId, spotId, targetDay?.spots || null),
@@ -3143,6 +3247,7 @@ document.addEventListener('click', (event) => {
     isCompactView = actionEl.dataset.mode !== 'detailed';
     openSpotDetails.clear();
     collapsedSpotDetails.clear();
+    syncOverlayHistoryGuard();
     render();
     return;
   }
@@ -3208,6 +3313,7 @@ document.addEventListener('click', (event) => {
     openSpotDetails.add(spotId);
     collapsedSpotDetails.delete(spotId);
     skipNextScrollRestore = true;
+    syncOverlayHistoryGuard();
     commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId));
     const target = document.getElementById(`spot-card-${spotId}`);
     if (target) {
@@ -3231,9 +3337,16 @@ document.addEventListener('click', (event) => {
       if (nextNowId && nextNowId !== prevNowId) {
         recentPromotedNowSpotId = nextNowId;
       }
+      const spotDay = findDayBySpotId(activeData, spotId);
+      triggerUiFeedback('complete', {
+        spotId,
+        dayId: spotDay?.id || state.activeDayId,
+        label: '✓ 완료!',
+      });
     } else {
       collapsedSpotDetails.delete(spotId);
     }
+    syncOverlayHistoryGuard();
     commitState(
       nextState,
       wasDone ? '완료 체크를 해제했습니다.' : '방문 완료! 지난 일정에 접혔습니다.',
@@ -3252,6 +3365,7 @@ document.addEventListener('click', (event) => {
     } else {
       collapsedSpotDetails.delete(spotId);
     }
+    syncOverlayHistoryGuard();
     commitScheduleChangeWithDiff(
       spotId,
       toggleSpotSkip(state, spotId),
@@ -3285,6 +3399,7 @@ document.addEventListener('click', (event) => {
     } else {
       collapsedSpotDetails.add(spotId);
     }
+    syncOverlayHistoryGuard();
     render();
     return;
   }
@@ -3326,6 +3441,7 @@ document.addEventListener('click', (event) => {
     activeFoodCategory = 'all';
     planBSheetSpotId = actionEl.dataset.spotId;
     renderPlanBSheet();
+    syncOverlayHistoryGuard();
     return;
   }
 
@@ -3338,12 +3454,18 @@ document.addEventListener('click', (event) => {
   if (action === 'close-sheet') {
     planBSheetSpotId = null;
     renderPlanBSheet();
+    syncOverlayHistoryGuard();
     return;
   }
 
   if (action === 'pick-planb') {
     const { spotId, planbId } = actionEl.dataset;
     planBSheetSpotId = null;
+    syncOverlayHistoryGuard();
+    triggerUiFeedback('planb', {
+      spotId,
+      label: planbId ? '✓ 교체됨!' : '↺ 복구됨!',
+    });
     commitScheduleChangeWithDiff(
       spotId,
       selectPlanB(state, spotId, planbId || null),
@@ -3363,6 +3485,7 @@ document.addEventListener('click', (event) => {
       collapsedSpotDetails.delete(spotId);
     }
     planBSheetSpotId = null;
+    syncOverlayHistoryGuard();
     commitScheduleChangeWithDiff(
       spotId,
       toggleSpotSkip(state, spotId),
@@ -3378,6 +3501,7 @@ document.addEventListener('click', (event) => {
     delete spotExpenseDrafts[spotId];
     const current = Number(state.spotExpenses[spotId] || 0);
     const nextAmount = current + Number(amount || 0);
+    triggerUiFeedback('expense', { spotId, label: '💴 반영됨!' });
     commitState(setSpotExpense(state, spotId, nextAmount), `지출 ${formatJpy(nextAmount)} 기록됨`, { undoable: true });
     return;
   }
@@ -3387,6 +3511,7 @@ document.addEventListener('click', (event) => {
     delete spotExpenseErrors[spotId];
     delete spotExpenseDrafts[spotId];
     const nextAmount = Number(amount || 0);
+    triggerUiFeedback('expense', { spotId, label: '💴 반영됨!' });
     commitState(setSpotExpense(state, spotId, nextAmount), `예상 금액 ${formatJpy(nextAmount)} 반영됨`, { undoable: true });
     return;
   }
@@ -3395,6 +3520,7 @@ document.addEventListener('click', (event) => {
     activePhraseId = actionEl.dataset.phraseId || null;
     renderPhraseOverlay();
     updateJumpNowFab();
+    syncOverlayHistoryGuard();
     return;
   }
 
@@ -3402,6 +3528,7 @@ document.addEventListener('click', (event) => {
     activePhraseId = null;
     renderPhraseOverlay();
     updateJumpNowFab();
+    syncOverlayHistoryGuard();
     return;
   }
 
@@ -3562,6 +3689,7 @@ document.addEventListener('click', (event) => {
     pendingResetScope = actionEl.dataset.resetScope || 'all';
     renderResetConfirmModal();
     updateJumpNowFab();
+    syncOverlayHistoryGuard();
     return;
   }
 
@@ -3569,6 +3697,7 @@ document.addEventListener('click', (event) => {
     pendingResetScope = null;
     renderResetConfirmModal();
     updateJumpNowFab();
+    syncOverlayHistoryGuard();
     return;
   }
 
@@ -3577,11 +3706,13 @@ document.addEventListener('click', (event) => {
     pendingResetScope = null;
     if (scope === 'visits') {
       clearRecentTimeShifts();
+      syncOverlayHistoryGuard();
       commitState(resetVisitsOnly(state), '방문 완료·건너뜀·수동 Now 기록을 초기화했습니다.');
       return;
     }
     if (scope === 'expenses') {
       editingExpenseId = null;
+      syncOverlayHistoryGuard();
       commitState(resetExpensesOnly(state), '스팟 및 추가 지출 내역을 초기화했습니다.');
       return;
     }
@@ -3603,6 +3734,7 @@ document.addEventListener('click', (event) => {
     showSecretEditForm = false;
     pendingScrollAnchorSelector = null;
     profileStore.clearActiveProfile();
+    syncOverlayHistoryGuard();
     commitState(resetTripState(TRIP_DATA), '현재 사람 프로필의 모든 여행 기록을 초기화했습니다.');
     return;
   }
@@ -3672,6 +3804,7 @@ document.addEventListener('click', (event) => {
     pendingResetScope = 'all';
     renderResetConfirmModal();
     updateJumpNowFab();
+    syncOverlayHistoryGuard();
   }
 });
 
@@ -3716,6 +3849,9 @@ document.addEventListener('submit', (event) => {
     delete spotExpenseErrors[spotId];
     delete spotExpenseDrafts[spotId];
     const nextAmount = validation.valueJpy || 0;
+    if (!validation.isEmpty) {
+      triggerUiFeedback('expense', { spotId, label: '💴 저장됨!' });
+    }
     commitState(
       setSpotExpense(state, spotId, nextAmount),
       validation.isEmpty ? '스팟 지출을 비웠습니다.' : `스팟 지출 ${formatJpy(validation.valueJpy)}을 저장했습니다.`,
@@ -3740,6 +3876,8 @@ document.addEventListener('submit', (event) => {
       rawMapQuery: String(formData.get('mapQuery') || ''),
     });
     planBSheetSpotId = null;
+    syncOverlayHistoryGuard();
+    triggerUiFeedback('planb', { spotId, label: '✓ 수정됨!' });
     commitScheduleChangeWithDiff(
       spotId,
       setCustomSpot(state, spotId, {
@@ -3766,6 +3904,9 @@ document.addEventListener('submit', (event) => {
       amountJpy,
       isPersonal,
     });
+    if (nextState !== state) {
+      triggerUiFeedback('expense', { label: '💴 저장됨!' });
+    }
     commitState(
       nextState,
       isPersonal ? '개인 지출(정산 제외)을 기록했습니다.' : payer ? `${payer} 지출을 합산했습니다.` : '지출 내역을 추가했습니다.',
@@ -3783,6 +3924,9 @@ document.addEventListener('submit', (event) => {
       amountJpy: formData.get('amountJpy'),
       isPersonal,
     });
+    if (nextState !== state) {
+      triggerUiFeedback('expense', { label: '💴 저장됨!' });
+    }
     commitState(nextState, isPersonal ? '1인 개인 지출(정산 제외)을 추가했습니다.' : '지출 내역을 추가했습니다.');
     return;
   }
@@ -3803,6 +3947,7 @@ document.addEventListener('submit', (event) => {
       amountJpy: parsedAmount,
       isPersonal: Boolean(formData.get('isPersonal')),
     });
+    triggerUiFeedback('expense', { label: '💴 저장됨!' });
     commitState(nextState, '지출 내역을 수정했습니다.');
     return;
   }
@@ -3984,21 +4129,61 @@ document.addEventListener('keydown', (event) => {
       activePhraseId = null;
       renderPhraseOverlay();
       updateJumpNowFab();
+      syncOverlayHistoryGuard();
       return;
     }
     if (pendingResetScope) {
       pendingResetScope = null;
       renderResetConfirmModal();
       updateJumpNowFab();
+      syncOverlayHistoryGuard();
       return;
     }
     if (planBSheetSpotId) {
       planBSheetSpotId = null;
       renderPlanBSheet();
       updateJumpNowFab();
+      syncOverlayHistoryGuard();
     }
   }
 });
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('popstate', () => {
+    if (ignoreNextOverlayPopstate) {
+      ignoreNextOverlayPopstate = false;
+      return;
+    }
+    const target = resolveNextOverlayToClose({
+      activePhraseId,
+      pendingResetScope,
+      planBSheetSpotId,
+      openSpotDetails,
+    });
+    if (!target) {
+      hasOverlayHistoryGuard = false;
+      lastOverlayOpenCount = 0;
+      return;
+    }
+    if (target.layer === 'phrase') {
+      activePhraseId = null;
+      renderPhraseOverlay();
+      updateJumpNowFab();
+    } else if (target.layer === 'reset-modal') {
+      pendingResetScope = null;
+      renderResetConfirmModal();
+      updateJumpNowFab();
+    } else if (target.layer === 'planb-sheet') {
+      planBSheetSpotId = null;
+      renderPlanBSheet();
+      updateJumpNowFab();
+    } else if (target.layer === 'spot-detail') {
+      openSpotDetails.delete(target.targetId);
+      render();
+    }
+    syncOverlayHistoryGuard({ fromPopstate: true });
+  });
+}
 
 const initialQueryDay =
   typeof window !== 'undefined' ? parseDayQueryParam(window.location.search, getActiveTripData().days) : null;

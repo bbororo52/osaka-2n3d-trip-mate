@@ -2372,13 +2372,106 @@ a {
   animation: spotDonePulse 0.42s ease-out;
 }
 
+@keyframes spotUpdatePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(217, 78, 40, 0.34);
+    transform: scale(0.992);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(217, 78, 40, 0.12);
+    transform: scale(1.005);
+  }
+  100% {
+    box-shadow: var(--shadow-sm);
+    transform: scale(1);
+  }
+}
+
+.spot-card.is-just-updated {
+  animation: spotUpdatePulse 0.42s ease-out;
+}
+
+@keyframes pastBarPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(21, 128, 61, 0.36);
+    transform: scale(0.99);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(21, 128, 61, 0.14);
+    transform: scale(1.01);
+  }
+  100% {
+    box-shadow: none;
+    transform: scale(1);
+  }
+}
+
+.past-spots-bar.is-just-pulsed {
+  animation: pastBarPulse 0.48s ease-out;
+}
+
+@keyframes actionCheckPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.86);
+  }
+  25% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1.05);
+  }
+  75% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -6px) scale(0.96);
+  }
+}
+
+.action-check-pop {
+  position: fixed;
+  left: 50%;
+  bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 95;
+  pointer-events: none;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 0.88rem;
+  font-weight: 800;
+  color: #ffffff;
+  background: #15803d;
+  box-shadow: 0 8px 22px rgba(21, 128, 61, 0.28);
+  opacity: 0;
+}
+
+.action-check-pop.is-planb {
+  background: var(--accent);
+  box-shadow: 0 8px 22px rgba(217, 78, 40, 0.28);
+}
+
+.action-check-pop.is-expense {
+  background: #0f766e;
+  box-shadow: 0 8px 22px rgba(15, 118, 110, 0.28);
+}
+
+.action-check-pop.is-visible {
+  animation: actionCheckPop 0.56s ease-out forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .now-card.is-entering,
   .spot-card.is-just-completed,
+  .spot-card.is-just-updated,
+  .past-spots-bar.is-just-pulsed,
+  .action-check-pop,
+  .action-check-pop.is-visible,
   .btn,
   .toast,
   .jump-now-fab,
   .phrase-tile {
+    animation: none !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
