@@ -23,9 +23,13 @@ import {
   buildGoogleMapsUrl,
   calculateDistanceMeters,
   calculateTaxFreeShopping,
+  clearAccommodationInfo,
   clearBookingAttachmentMeta,
+  clearClinicBookingInfo,
+  clearFlightBookingInfo,
   clearManualNowSpot,
   clearSpotCompletedAt,
+  clearTripBasicInfo,
   clearVjwQrMeta,
   completeSpotAtTime,
   computeBudgetConversion,
@@ -112,6 +116,7 @@ import {
   removeShoppingItem,
   reorderDaySpots,
   replaceFlightAttachmentMeta,
+  resetBookingsOnly,
   resetDaySpotOrder,
   resetDayTimeOffset,
   resetExpensesOnly,
@@ -210,6 +215,7 @@ let yenPayTargetInput = '';
 let yenPayResult = null;
 let attachmentHydrateToken = 0;
 let tesseractLoaderPromise = null;
+let flightOcrRunSeq = 0;
 const ocrUiState = {
   flight: { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' },
   accommodation: { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' },
@@ -1362,64 +1368,106 @@ async function runBookingImageOcr(slot, targetIds = null) {
     return;
   }
 
+  const runToken = slot === 'flight' ? ++flightOcrRunSeq : 0;
+
   ocrUiState[slot] = {
     status: 'running',
     progress: 5,
     message:
       blobsToScan.length > 1
-        ? `🔍 항공권 이미지 ${blobsToScan.length}장 인식 준비 중...`
+        ? `🔍 항공권 이미지 ${blobsToScan.length}장 동시 인식 준비 중...`
         : '🔍 이미지 자동 인식 엔진을 준비하는 중...',
     parsed: null,
     rawText: '',
   };
   render();
 
-  let worker = null;
+  const workers = [];
   try {
     const Tesseract = await loadTesseractGlobal();
-    let currentIndex = 0;
     const totalCount = blobsToScan.length;
-    const logger = (info) => {
-      if (!info || ocrUiState[slot].status !== 'running') return;
-      const pct = Math.max(5, Math.min(99, Math.round((Number(info.progress) || 0) * 100)));
-      const msg =
-        totalCount > 1
-          ? `🔍 항공권 이미지 인식 중 (${currentIndex + 1}/${totalCount})... ${pct}%`
-          : `🔍 이미지 글자 인식 중... ${pct}%`;
-      ocrUiState[slot].progress = pct;
-      ocrUiState[slot].message = msg;
-      updateOcrStatusDom(slot, msg, false);
-    };
-
     const primaryLang = slot === 'flight' ? 'kor+eng' : 'kor+eng+jpn';
-    try {
-      worker = await Tesseract.createWorker(primaryLang, 1, { logger });
-    } catch {
-      if (slot !== 'flight') {
-        worker = await Tesseract.createWorker('kor+eng', 1, { logger });
-      } else {
-        throw new Error('OCR 워커를 시작하지 못했습니다.');
-      }
-    }
 
     if (slot === 'flight') {
-      const parsedItems = [];
-      const rawTexts = [];
-      for (let i = 0; i < blobsToScan.length; i += 1) {
-        currentIndex = i;
-        const res = await worker.recognize(blobsToScan[i].blob);
-        const text = String(res?.data?.text || '');
-        rawTexts.push(text);
-        parsedItems.push(parseFlightBookingText(text));
-      }
-      const merged = mergeParsedFlightBookings(parsedItems);
-      const rawText = rawTexts.join('\n---\n');
+      const concurrency = Math.min(totalCount, 3);
+      const progressByIdx = new Array(totalCount).fill(0);
+      const parsedItems = new Array(totalCount).fill(null);
+      const rawTexts = new Array(totalCount).fill('');
+      const activeIdxByWorker = new Array(concurrency).fill(0);
+      let finishedCount = 0;
+      let failedCount = 0;
+
+      const updateFlightConcurrentStatus = () => {
+        if (runToken !== flightOcrRunSeq || ocrUiState.flight.status !== 'running') return;
+        const avgPct = Math.max(
+          5,
+          Math.min(
+            99,
+            Math.round(progressByIdx.reduce((sum, v) => sum + v, 0) / Math.max(1, totalCount)),
+          ),
+        );
+        const msg =
+          totalCount > 1
+            ? `🔍 항공권 이미지 ${totalCount}장 동시 인식 중 (${finishedCount}/${totalCount} 완료 · ${avgPct}%)`
+            : `🔍 이미지 글자 인식 중... ${avgPct}%`;
+        ocrUiState.flight.progress = avgPct;
+        ocrUiState.flight.message = msg;
+        updateOcrStatusDom('flight', msg, false);
+      };
+
+      const createdWorkers = await Promise.all(
+        Array.from({ length: concurrency }, (_, workerSlot) =>
+          Tesseract.createWorker('kor+eng', 1, {
+            logger(info) {
+              if (!info || runToken !== flightOcrRunSeq || ocrUiState.flight.status !== 'running') return;
+              const targetIdx = activeIdxByWorker[workerSlot];
+              const pct = Math.max(5, Math.min(99, Math.round((Number(info.progress) || 0) * 100)));
+              if (Number.isInteger(targetIdx) && targetIdx >= 0 && targetIdx < totalCount) {
+                progressByIdx[targetIdx] = Math.max(progressByIdx[targetIdx], pct);
+              }
+              updateFlightConcurrentStatus();
+            },
+          }),
+        ),
+      );
+      workers.push(...createdWorkers);
+
+      let nextCursor = 0;
+      await Promise.all(
+        createdWorkers.map(async (worker, workerSlot) => {
+          while (nextCursor < totalCount) {
+            const idx = nextCursor;
+            nextCursor += 1;
+            activeIdxByWorker[workerSlot] = idx;
+            try {
+              const res = await worker.recognize(blobsToScan[idx].blob);
+              const text = String(res?.data?.text || '');
+              rawTexts[idx] = text;
+              parsedItems[idx] = parseFlightBookingText(text);
+            } catch {
+              failedCount += 1;
+            } finally {
+              progressByIdx[idx] = 100;
+              finishedCount += 1;
+              updateFlightConcurrentStatus();
+            }
+          }
+        }),
+      );
+
+      if (runToken !== flightOcrRunSeq) return;
+
+      const validParsed = parsedItems.filter(Boolean);
+      const merged = mergeParsedFlightBookings(validParsed);
+      const rawText = rawTexts.filter(Boolean).join('\n---\n');
       if (merged.matchedFields.length > 0) {
         const paxSuffix = merged.passengers?.length > 1 ? ` · 탑승객 ${merged.passengers.length}명` : '';
+        const countPrefix = totalCount > 1 ? `${totalCount}장 동시 인식 완료 · ` : '';
+        const failSuffix = failedCount > 0 ? ` (${failedCount}장 읽기 오류 제외)` : '';
         ocrUiState.flight = {
           status: 'done',
           progress: 100,
-          message: `✓ ${merged.matchedFields.length}개 항목${paxSuffix}을 찾았습니다. 확인 후 아래 버튼으로 자동 입력하세요.`,
+          message: `✓ ${countPrefix}${merged.matchedFields.length}개 항목${paxSuffix}을 찾았습니다.${failSuffix} 확인 후 아래 버튼으로 자동 입력하세요.`,
           parsed: merged,
           rawText,
         };
@@ -1427,13 +1475,33 @@ async function runBookingImageOcr(slot, targetIds = null) {
         ocrUiState.flight = {
           status: 'empty',
           progress: 100,
-          message: '이미지에서 예약 항목을 찾지 못했습니다. 이미지를 크게 보며 직접 입력하거나 아래 문자·메일 붙여넣기를 이용해 주세요.',
+          message:
+            totalCount > 1
+              ? `${totalCount}장을 동시 인식했으나 예약 항목을 찾지 못했습니다. 이미지를 크게 보며 직접 입력하거나 아래 문자·메일 붙여넣기를 이용해 주세요.`
+              : '이미지에서 예약 항목을 찾지 못했습니다. 이미지를 크게 보며 직접 입력하거나 아래 문자·메일 붙여넣기를 이용해 주세요.',
           parsed: merged,
           rawText,
         };
       }
     } else {
-      const result = await worker.recognize(blobsToScan[0].blob);
+      const logger = (info) => {
+        if (!info || ocrUiState[slot].status !== 'running') return;
+        const pct = Math.max(5, Math.min(99, Math.round((Number(info.progress) || 0) * 100)));
+        const msg = `🔍 이미지 글자 인식 중... ${pct}%`;
+        ocrUiState[slot].progress = pct;
+        ocrUiState[slot].message = msg;
+        updateOcrStatusDom(slot, msg, false);
+      };
+
+      let singleWorker = null;
+      try {
+        singleWorker = await Tesseract.createWorker(primaryLang, 1, { logger });
+      } catch {
+        singleWorker = await Tesseract.createWorker('kor+eng', 1, { logger });
+      }
+      workers.push(singleWorker);
+
+      const result = await singleWorker.recognize(blobsToScan[0].blob);
       const rawText = String(result?.data?.text || '');
       const parsed = slot === 'accommodation' ? parseAccommodationBookingText(rawText) : parseClinicBookingText(rawText);
       if (parsed.matchedFields.length > 0) {
@@ -1455,6 +1523,7 @@ async function runBookingImageOcr(slot, targetIds = null) {
       }
     }
   } catch (err) {
+    if (slot === 'flight' && runToken !== flightOcrRunSeq) return;
     ocrUiState[slot] = {
       status: 'error',
       progress: 0,
@@ -1464,14 +1533,11 @@ async function runBookingImageOcr(slot, targetIds = null) {
     };
     showToast('이미지 자동 인식에 실패했습니다. 아래 텍스트 붙여넣기를 이용해 주세요.');
   } finally {
-    if (worker && typeof worker.terminate === 'function') {
-      try {
-        await worker.terminate();
-      } catch {
-        // ignore terminate failure
-      }
-    }
+    await Promise.allSettled(
+      workers.map((w) => (w && typeof w.terminate === 'function' ? w.terminate() : Promise.resolve())),
+    );
   }
+  if (slot === 'flight' && runToken !== flightOcrRunSeq) return;
   render();
 }
 
@@ -1698,17 +1764,41 @@ function findSpotById(spotId) {
   return null;
 }
 
+function hasUserTripPlan(currentState = state) {
+  return Boolean(
+    hasConfiguredFlightBooking(currentState) ||
+      hasConfiguredAccommodation(currentState) ||
+      hasConfiguredClinic(currentState) ||
+      hasConfiguredTripPeriod(currentState) ||
+      (Array.isArray(currentState?.completedSpotIds) && currentState.completedSpotIds.length > 0),
+  );
+}
+
 function renderHeaderChips(summary) {
   const activeData = getActiveTripData();
   const dest = activeData?.destination || resolveTripDestination(state);
-  const effectiveAirline = activeData?.flights?.outbound?.airline || '진에어';
+  const tripEntered = hasUserTripPlan(state);
+  const flightEntered = hasConfiguredFlightBooking(state);
+  const effectiveAirline = state?.flightBooking?.airline?.trim() || activeData?.flights?.outbound?.airline || '';
   if (headerEyebrowEl) {
-    const periodText = formatHeaderPeriodLabel(state.tripPeriod);
-    headerEyebrowEl.textContent = `${periodText} · ${effectiveAirline} 왕복 · ${summary.travelerCount}명`;
+    if (!tripEntered) {
+      headerEyebrowEl.textContent = '항공권 입력 전 · 여행지 미설정';
+    } else {
+      const periodText = formatHeaderPeriodLabel(state.tripPeriod);
+      headerEyebrowEl.textContent =
+        flightEntered && effectiveAirline
+          ? `${periodText} · ${effectiveAirline} 왕복 · ${summary.travelerCount}명`
+          : `${periodText} · ${summary.travelerCount}명`;
+    }
   }
   const headerTitleEl = typeof document !== 'undefined' ? document.querySelector('.header-title') : null;
+  const hasDestInput = hasConfiguredFlightBooking(state) || hasConfiguredAccommodation(state);
+  const nextTitle = !tripEntered || !hasDestInput ? '일본 여행 가이드' : `일본 여행 가이드 · ${dest.cityLabel}`;
   if (headerTitleEl) {
-    headerTitleEl.textContent = dest.isOsaka ? '오사카 2박 3일 먹방·클리닉 동선' : `${dest.cityLabel} 2박 3일 먹방·여행 동선`;
+    headerTitleEl.textContent = nextTitle;
+  }
+  if (typeof document !== 'undefined') {
+    document.title = nextTitle;
   }
   const isBudgetUnconfigured = summary.totalBudgetJpy <= 0 && !summary.hasExplicitBudgetKrw;
   const remainClass = !isBudgetUnconfigured && summary.isOverBudget ? 'stat-chip warn' : 'stat-chip';
@@ -1727,11 +1817,16 @@ function renderHeaderChips(summary) {
       ? '<span class="stat-chip">📶 오프라인 준비됨</span>'
       : '';
 
-  headerChipsEl.innerHTML = `
-    <span class="stat-chip">진행 ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)</span>
-    <span class="${remainClass}">${escapeHtml(remainLabel)}</span>
-    ${networkChip}
-  `;
+  headerChipsEl.innerHTML = tripEntered
+    ? `
+      <span class="stat-chip">진행 ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)</span>
+      <span class="${remainClass}">${escapeHtml(remainLabel)}</span>
+      ${networkChip}
+    `
+    : `
+      <span class="stat-chip">✈️ 항공권 미입력</span>
+      ${networkChip}
+    `;
 }
 
 function renderOfflineStatusBanner() {
@@ -2896,36 +2991,64 @@ function renderQuickOnboardingCard(summaryData) {
         ? `<div class="async-status-bar ${flightOcr.status === 'running' ? 'is-loading' : flightOcr.status === 'error' ? 'is-error' : flightOcr.status === 'done' ? 'is-ready' : ''}" data-ocr-status="flight" role="status" aria-live="polite"><span>${escapeHtml(flightOcr.message)}</span></div>`
         : '<div class="async-status-bar hidden" data-ocr-status="flight" role="status" aria-live="polite"></div>';
 
+    const wizardThumbStripHtml =
+      flightAtts.length > 0
+        ? `
+          <div class="wizard-flight-thumbs">
+            ${flightAtts
+              .map((item, idx) => {
+                const thumbUrl =
+                  flightAttachmentPreviewUrls.get(item.id) ||
+                  (idx === 0 ? attachmentPreviewUrls.flight : '') ||
+                  item.dataUrl ||
+                  '';
+                return `
+                  <div class="wizard-flight-thumb-item">
+                    <button type="button" class="wizard-flight-thumb-btn" data-action="open-image-viewer" data-slot="flight" data-attachment-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.fileName || `항공권 ${idx + 1}`)} 크게 보기">
+                      ${
+                        thumbUrl
+                          ? `<img class="wizard-flight-thumb-img" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || `항공권 ${idx + 1}`)}" />`
+                          : `<span class="small muted">${idx + 1}번</span>`
+                      }
+                    </button>
+                    <div class="wizard-flight-thumb-meta">
+                      <span class="small muted">${escapeHtml(item.fileName || `항공권 ${idx + 1}`)}</span>
+                      <button type="button" class="btn btn-sm btn-ghost" data-action="remove-booking-attachment" data-slot="flight" data-attachment-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.fileName || `항공권 ${idx + 1}`)} 삭제">✕</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+        : '';
+
     return `
       <section class="card flight-start-wizard first-run-cta-bar" data-section-key="flight-start-wizard" aria-label="첫 시작 항공기·숙소 입력 위저드">
         <div class="input-row" style="justify-content:space-between;align-items:flex-start;gap:8px;">
           <div>
-            <h2 class="section-title" style="margin:0;">✈️ 1단계: 항공기 정보부터 시작 · 목적지 자동 계획</h2>
-            <p class="small muted" style="margin:2px 0 0;">항공권 이미지를 여러 장 올려 자동 인식하거나 직접 입력하세요. 동행인 전원 항공권과 도착 공항·숙소를 바탕으로 일정이 자동 잡힙니다.</p>
+            <h2 class="section-title" style="margin:0;">✈️ 처음 시작: 항공권 입력부터</h2>
+            <p class="small muted" style="margin:2px 0 0;">항공권 이미지를 여러 장 한 번에 불러오면 동시에 자동 인식합니다. 도착 공항·동행인·숙소를 바탕으로 일정이 자동 잡힙니다.</p>
           </div>
           <span class="badge badge-accent">${flightAtts.length}/${MAX_FLIGHT_ATTACHMENTS}장</span>
         </div>
 
         <div class="wizard-step-box">
           <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
-            <strong class="small">📷 항공권 이미지로 자동 인식 (여러 장 한 번에 가능)</strong>
+            <strong class="small">📷 항공권 이미지 여러 장 불러오기 · 동시 인식</strong>
             <div class="input-row">
               <label class="btn btn-sm btn-primary" style="cursor:pointer;">
-                ➕ 항공권 이미지 추가
+                📷 항공권 이미지 여러 장 불러오기
                 <input type="file" multiple accept="image/*" data-attachment-input="flight" data-attachment-mode="add" style="display:none;" />
               </label>
               ${
                 flightAtts.length > 0
-                  ? `<button type="button" class="btn btn-sm btn-soft" data-action="run-all-flight-ocr" ${flightOcr.status === 'running' ? 'disabled' : ''}>✨ 전체 자동 인식 (${flightAtts.length}장)</button>`
+                  ? `<button type="button" class="btn btn-sm btn-soft" data-action="run-all-flight-ocr" ${flightOcr.status === 'running' ? 'disabled' : ''}>${flightOcr.status === 'running' ? '⏳ 동시 인식 중...' : `✨ ${flightAtts.length}장 동시 자동 인식`}</button>`
                   : ''
               }
             </div>
           </div>
-          ${
-            flightAtts.length > 0
-              ? `<div class="small muted">첨부됨: ${flightAtts.map((it) => escapeHtml(it.fileName)).join(', ')}</div>`
-              : ''
-          }
+          ${wizardThumbStripHtml}
           ${wizOcrStatusHtml}
           ${renderOcrParsedPreviewHtml('flight', flightOcr.parsed)}
         </div>
@@ -2937,15 +3060,15 @@ function renderQuickOnboardingCard(summaryData) {
               <label class="field-label">
                 출발 공항 (한국)
                 <select name="depAirport" class="select">
-                  <option value="">선택</option>
-                  ${renderAirportSelectOptions('KR', fb.depAirport || 'ICN')}
+                  <option value="">출발 공항 선택</option>
+                  ${renderAirportSelectOptions('KR', fb.depAirport || '')}
                 </select>
               </label>
               <label class="field-label">
                 도착 공항 (목적지 자동 인식)
                 <select name="arrAirport" class="select">
-                  <option value="">선택 (미선택 시 오사카)</option>
-                  ${renderAirportSelectOptions('JP', fb.arrAirport || 'KIX')}
+                  <option value="">도착 공항 선택</option>
+                  ${renderAirportSelectOptions('JP', fb.arrAirport || '')}
                 </select>
               </label>
               <label class="field-label">
@@ -2963,14 +3086,14 @@ function renderQuickOnboardingCard(summaryData) {
                 출국일 · 도착 시각
                 <div class="input-row">
                   <input type="date" name="outboundDate" class="input" value="${escapeHtml(fb.outboundDate || state.tripPeriod?.startDate || '')}" />
-                  <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || '16:35')}" />
+                  <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || '')}" />
                 </div>
               </label>
               <label class="field-label">
                 귀국일 · 출발 시각
                 <div class="input-row">
                   <input type="date" name="inboundDate" class="input" value="${escapeHtml(fb.inboundDate || state.tripPeriod?.endDate || '')}" />
-                  <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || '14:50')}" />
+                  <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || '')}" />
                 </div>
               </label>
             </div>
@@ -3005,13 +3128,19 @@ function renderQuickOnboardingCard(summaryData) {
 
           <div class="first-run-cta-actions">
             <button type="submit" class="btn btn-sm btn-primary">✨ 항공·숙소 저장하고 일정 계획 잡기</button>
-            <button type="button" class="btn btn-sm btn-soft" data-action="open-full-timeline">🗓️ 전체 일정 펼치기</button>
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-full-timeline">🗺️ 추천 일정 먼저 둘러보기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="clear-wizard-inputs">🗑️ 입력 지우기</button>
             <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-quick-guide">나중에 입력하기</button>
           </div>
         </form>
       </section>
     `;
   };
+
+  const showBlankFlightStartOnly = !hasUserTripPlan(state) && !state.quickGuideDismissed;
+  if (showBlankFlightStartOnly) {
+    return renderWizardFlightStartHtml();
+  }
 
   const firstRunCtaBarHtml = needsFlightStartWizard
     ? renderWizardFlightStartHtml()
@@ -3028,9 +3157,22 @@ function renderQuickOnboardingCard(summaryData) {
       `
       : '';
 
+  const reopenFlightWizardBannerHtml =
+    !needsFlightStartWizard && !hasConfiguredFlightBooking(state)
+      ? `
+        <section class="first-run-cta-bar" data-section-key="reopen-flight-wizard-bar" aria-label="항공권 입력 다시 열기">
+          <div class="input-row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="small"><strong>✈️ 항공권이 아직 입력되지 않았습니다.</strong> 여러 장 올려 동시 인식할 수 있습니다.</span>
+            <button type="button" class="btn btn-sm btn-primary" data-action="reopen-flight-wizard">✈️ 항공권 입력하기</button>
+          </div>
+        </section>
+      `
+      : '';
+
   return `
+    ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
-    ${firstRunCtaBarHtml}
+    ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
     ${renderWeatherGuideCard(activeData)}
     ${setupSummarySectionHtml}
     <details class="card card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
@@ -4152,10 +4294,10 @@ function renderBookingAttachmentPanel(slot) {
     headerActionHtml = `
       <div class="input-row" style="gap:6px;flex-wrap:wrap;">
         <input type="file" id="${escapeHtml(inputId)}" class="sr-only-file" multiple accept="image/*" data-attachment-input="flight" data-attachment-mode="add" />
-        <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-primary" style="cursor:pointer;">➕ 이미지 추가</label>
+        <label for="${escapeHtml(inputId)}" class="btn btn-sm btn-primary" style="cursor:pointer;">📷 여러 장 추가 · 동시 인식</label>
         ${
           flightList.length >= 2
-            ? `<button type="button" class="btn btn-sm btn-soft" data-action="run-all-flight-ocr" ${ocr.status === 'running' ? 'disabled' : ''}>${ocr.status === 'running' ? '⏳ 인식 중...' : `✨ 전체 일괄 인식 (${flightList.length}장)`}</button>`
+            ? `<button type="button" class="btn btn-sm btn-soft" data-action="run-all-flight-ocr" ${ocr.status === 'running' ? 'disabled' : ''}>${ocr.status === 'running' ? '⏳ 동시 인식 중...' : `✨ 전체 동시 인식 (${flightList.length}장)`}</button>`
             : ''
         }
       </div>
@@ -4614,14 +4756,42 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       `
       : '<p class="small muted" style="margin:6px 0;">동행인 전원의 영문명·예약번호·항공권 번호를 아래 폼이나 항공권 이미지 OCR로 한꺼번에 추가할 수 있습니다.</p>';
 
+  const flightConfigured = hasConfiguredFlightBooking(state);
+  const accConfiguredForDest = hasConfiguredAccommodation(state);
+  const hasDestinationInput = flightConfigured || accConfiguredForDest;
+
+  const hasAnyFlightInfo =
+    flightConfigured ||
+    tickets.length > 0 ||
+    Boolean(secrets.passengerName || secrets.agencyRef || secrets.ticketNo || secrets.airlineRef) ||
+    getFlightAttachments(state).length > 0 ||
+    Number(state.settings?.flightCostKrw || 0) > 0;
+
   return `
     <section class="card destination-banner" aria-label="인식된 목적지 및 일정 연동 상태">
       <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
         <div>
-          <strong class="small">🧭 자동 인식된 여행지: ${escapeHtml(dest.cityLabel)} (${escapeHtml(dest.airportCode)} · ${escapeHtml(dest.zoneLabel)})</strong>
-          <div class="small muted">${escapeHtml(destSourceLabel)} · 항공 출도착 시각과 숙소 위치에 맞춰 3일 동선이 자동 구성됩니다.</div>
+          <strong class="small">${
+            hasDestinationInput
+              ? `🧭 자동 인식된 여행지: ${escapeHtml(dest.cityLabel)} (${escapeHtml(dest.airportCode)} · ${escapeHtml(dest.zoneLabel)})`
+              : '🧭 여행지 미설정 (항공권·숙소 입력 전)'
+          }</strong>
+          <div class="small muted">${
+            hasDestinationInput
+              ? `${escapeHtml(destSourceLabel)} · 항공 출도착 시각과 숙소 위치에 맞춰 3일 동선이 자동 구성됩니다.`
+              : '항공권 이미지를 여러 장 불러와 동시 인식하거나 아래에서 항공편·숙소를 입력하면 목적지와 3일 동선이 자동으로 생성됩니다.'
+          }</div>
         </div>
-        <span class="badge ${dest.isOsaka ? 'badge-matcha' : 'badge-accent'}">${escapeHtml(dest.cityLabel)} 코스 적용 중</span>
+        <div class="input-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+          <span class="badge ${hasDestinationInput ? (dest.isOsaka ? 'badge-matcha' : 'badge-accent') : ''}">${
+            hasDestinationInput ? `${escapeHtml(dest.cityLabel)} 코스 적용 중` : '미입력'
+          }</span>
+          ${
+            hasAnyFlightInfo
+              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="flight">🗑️ 항공권 지우기</button>'
+              : ''
+          }
+        </div>
       </div>
       <details class="inline-details" data-details-key="flight-booking-edit" style="margin-top:8px;">
         <summary class="inline-details-summary">✈️ 항공기 편명 · 출도착 공항 · 시각 직접 수정</summary>
@@ -4631,40 +4801,40 @@ function renderTransitPassComparisonCard(tripData, currentState) {
               출발 공항 (한국)
               <select name="depAirport" class="select">
                 <option value="">선택</option>
-                ${renderAirportSelectOptions('KR', fb.depAirport || flights.outbound.depCode || 'ICN')}
+                ${renderAirportSelectOptions('KR', fb.depAirport || '')}
               </select>
             </label>
             <label class="field-label">
               도착 공항 (목적지 연동)
               <select name="arrAirport" class="select">
                 <option value="">선택</option>
-                ${renderAirportSelectOptions('JP', fb.arrAirport || flights.outbound.arrCode || 'KIX')}
+                ${renderAirportSelectOptions('JP', fb.arrAirport || '')}
               </select>
             </label>
             <label class="field-label">
               항공사
-              <input type="text" name="airline" class="input" placeholder="예: 진에어, 대한항공" value="${escapeHtml(fb.airline || flights.outbound.airline || '')}" />
+              <input type="text" name="airline" class="input" placeholder="예: 진에어, 대한항공" value="${escapeHtml(fb.airline || '')}" />
             </label>
             <label class="field-label">
               가는 편명
-              <input type="text" name="outboundFlightNo" class="input" placeholder="예: LJ 0367" value="${escapeHtml(fb.outboundFlightNo || flights.outbound.flightNo || '')}" />
+              <input type="text" name="outboundFlightNo" class="input" placeholder="예: LJ 0367" value="${escapeHtml(fb.outboundFlightNo || '')}" />
             </label>
             <label class="field-label">
               오는 편명
-              <input type="text" name="inboundFlightNo" class="input" placeholder="예: LJ 0330" value="${escapeHtml(fb.inboundFlightNo || flights.inbound.flightNo || '')}" />
+              <input type="text" name="inboundFlightNo" class="input" placeholder="예: LJ 0330" value="${escapeHtml(fb.inboundFlightNo || '')}" />
             </label>
             <label class="field-label">
               출국일 · 도착 시각
               <div class="input-row">
                 <input type="date" name="outboundDate" class="input" value="${escapeHtml(fb.outboundDate || state.tripPeriod?.startDate || '')}" />
-                <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || flights.outbound.arrTime || '16:35')}" />
+                <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || '')}" />
               </div>
             </label>
             <label class="field-label">
               귀국일 · 출발 시각
               <div class="input-row">
                 <input type="date" name="inboundDate" class="input" value="${escapeHtml(fb.inboundDate || state.tripPeriod?.endDate || '')}" />
-                <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || flights.inbound.depTime || '14:50')}" />
+                <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || '')}" />
               </div>
             </label>
             <div style="display:flex;align-items:flex-end;">
@@ -4675,10 +4845,23 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       </details>
     </section>
 
-    <section class="list-stack">
-      ${renderFlightCard(flights.outbound)}
-      ${renderFlightCard(flights.inbound)}
-    </section>
+    ${
+      flightConfigured
+        ? `
+          <section class="list-stack">
+            ${renderFlightCard(flights.outbound)}
+            ${renderFlightCard(flights.inbound)}
+          </section>
+        `
+        : `
+          <section class="card">
+            <div class="empty-state-box">
+              <strong>✈️ 아직 입력된 항공편이 없습니다</strong>
+              <p class="small muted" style="margin:4px 0 0;">아래에서 항공권 이미지를 여러 장 불러와 동시 인식하거나 위에서 항공편을 직접 입력해 주세요.</p>
+            </div>
+          </section>
+        `
+    }
 
     <section class="card flight-cost-card" aria-label="항공권 결제 금액 입력">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
@@ -4711,7 +4894,11 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       <div class="input-row" style="justify-content:space-between;">
         <div>
           <h2 class="section-title" style="margin-bottom:2px;">예약 정보 (동행자 공유 · 기본 마스킹)</h2>
-          <p class="small muted" style="margin:0;">${escapeHtml(flights.agency)} · ${escapeHtml(flights.baggage)} · 누구나 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).</p>
+          <p class="small muted" style="margin:0;">${
+            flightConfigured
+              ? `${escapeHtml(flights.agency)} · ${escapeHtml(flights.baggage)} · 누구나 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).`
+              : '누구나 항공권 정보를 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).'
+          }</p>
         </div>
         <div class="input-row">
           <button type="button" class="btn btn-sm btn-soft" data-action="toggle-sensitive">
@@ -4737,7 +4924,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           <div class="secret-value">${escapeHtml(displaySecret(secrets.ticketNo, hints.ticketNo))}</div>
         </div>
         <div class="secret-box">
-          <div class="small muted">항공사(${escapeHtml(flights.outbound?.airline || '진에어')}) 예약번호</div>
+          <div class="small muted">${escapeHtml(fb.airline ? `${fb.airline} 예약번호` : '항공사 예약번호')}</div>
           <div class="secret-value">${escapeHtml(displaySecret(secrets.airlineRef, hints.airlineRef))}</div>
         </div>
       </div>
@@ -4797,7 +4984,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
                 <input type="text" name="ticketNo" class="input" placeholder="13자리 티켓번호" value="${escapeHtml(secrets.ticketNo)}" />
               </label>
               <label class="field-label">
-                진에어 예약번호
+                ${escapeHtml(fb.airline ? `${fb.airline} 예약번호` : '항공사 예약번호')}
                 <input type="text" name="airlineRef" class="input" placeholder="6자리 코드" value="${escapeHtml(secrets.airlineRef)}" />
               </label>
               <div style="display:flex;align-items:flex-end;">
@@ -4810,7 +4997,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       ${renderBookingAttachmentPanel('flight')}
     </section>
 
-    ${dest.isOsaka ? renderTransitPassComparisonCard(activeData, state) : ''}
+    ${dest.isOsaka && hasDestinationInput ? renderTransitPassComparisonCard(activeData, state) : ''}
 
     <section class="card" data-section-key="accommodation-booking">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
@@ -4828,6 +5015,11 @@ function renderTransitPassComparisonCard(tripData, currentState) {
             accMapUrl
               ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" ${renderMapLinkAttributes({ name: acc.name || '숙소', address: acc.address || '', mapQuery: accMapQuery, area: acc.area || '' })} target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
               : '<span class="badge badge-amber">숙소 입력 시 일정 연동</span>'
+          }
+          ${
+            accConfigured || Boolean(state?.bookingAttachments?.accommodation)
+              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="accommodation">🗑️ 숙소 지우기</button>'
+              : ''
           }
         </div>
       </div>
@@ -4881,11 +5073,18 @@ function renderTransitPassComparisonCard(tripData, currentState) {
               : '예약한 병원 정보가 없습니다. 병원 정보 입력 또는 확인서 첨부 시 Day 2 고정 일정·동선이 자동 활성화됩니다.'
           }</p>
         </div>
-        ${
-          clinicMapUrl
-            ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" ${renderMapLinkAttributes({ name: clinic.name || '클리닉', address: clinic.address || '', mapQuery: clinicMapQuery, area: clinic.area || '' })} target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
-            : '<span class="badge badge-clinic">병원 입력 시 일정 연동</span>'
-        }
+        <div class="input-row">
+          ${
+            clinicMapUrl
+              ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" ${renderMapLinkAttributes({ name: clinic.name || '클리닉', address: clinic.address || '', mapQuery: clinicMapQuery, area: clinic.area || '' })} target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
+              : '<span class="badge badge-clinic">병원 입력 시 일정 연동</span>'
+          }
+          ${
+            clinicConfigured || Boolean(state?.bookingAttachments?.clinic)
+              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="clinic">🗑️ 병원 지우기</button>'
+              : ''
+          }
+        </div>
       </div>
 
       ${clinicChecklistHtml}
@@ -5504,6 +5703,7 @@ function renderChecklistTab() {
           <div class="reset-actions-grid" aria-label="기록 선택 초기화">
             <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="visits">방문 기록만 초기화</button>
             <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="expenses">지출 내역만 초기화</button>
+            <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="bookings">항공·숙소·병원 입력만 초기화</button>
             <button type="button" class="btn btn-danger" data-action="open-reset-modal" data-reset-scope="all">전체 초기화</button>
           </div>
         </form>
@@ -5855,6 +6055,15 @@ function renderBasicInfoSheet() {
         <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
       </label>
       <div class="input-row" style="grid-column:1 / -1;justify-content:flex-end;">
+        ${
+          hasConfiguredTripPeriod(state) ||
+          Number(state.settings.totalBudgetJpy || 0) > 0 ||
+          Number(state.settings.totalBudgetKrw || 0) > 0 ||
+          Number(state.settings.flightCostKrw || 0) > 0 ||
+          companions.length > 0
+            ? '<button type="button" class="btn btn-ghost" data-action="open-reset-modal" data-reset-scope="basic-info">🗑️ 기본정보 비우기</button>'
+            : ''
+        }
         <button type="button" class="btn btn-ghost" data-action="close-basic-info-sheet">닫기</button>
         <button type="submit" class="btn btn-primary">✓ 기본정보 저장</button>
       </div>
@@ -7454,6 +7663,13 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-full-timeline') {
+    if (!hasUserTripPlan(state) && !state.quickGuideDismissed) {
+      keepFlightWizardOpen = false;
+      state = dismissQuickGuide(state, true);
+      profileStore.saveActiveState(state);
+      pendingOpenDetailsKeys.add('sched-full-timeline');
+      render();
+    }
     const timelineDetails = mainEl?.querySelector('details[data-details-key="sched-full-timeline"]');
     if (timelineDetails) {
       timelineDetails.open = true;
@@ -7544,6 +7760,49 @@ document.addEventListener('click', (event) => {
       dismissQuickGuide(state, true),
       '빠른 안내를 닫았습니다. 체크·설정 탭에서 언제든 다시 열 수 있습니다.',
     );
+    return;
+  }
+
+  if (action === 'reopen-flight-wizard') {
+    keepFlightWizardOpen = true;
+    state = dismissQuickGuide(state, false);
+    profileStore.saveActiveState(state);
+    render();
+    return;
+  }
+
+  if (action === 'clear-wizard-inputs') {
+    const hasSavedFlightData =
+      hasConfiguredFlightBooking(state) ||
+      (Array.isArray(state.flightTickets) && state.flightTickets.length > 0) ||
+      Boolean(
+        state.bookingSecrets?.passengerName ||
+          state.bookingSecrets?.agencyRef ||
+          state.bookingSecrets?.ticketNo ||
+          state.bookingSecrets?.airlineRef,
+      ) ||
+      getFlightAttachments(state).length > 0 ||
+      Number(state.settings?.flightCostKrw || 0) > 0;
+    if (hasSavedFlightData) {
+      if (!pendingResetScope) captureOverlayOpener('reset', actionEl);
+      pendingResetScope = 'flight';
+      renderResetConfirmModal();
+      updateJumpNowFab();
+      syncOverlayHistoryGuard();
+      return;
+    }
+    const wf = document.querySelector('form[data-form="wizard-flight-setup"]');
+    if (wf) {
+      for (const el of wf.querySelectorAll('input, select')) {
+        if (el.tagName === 'SELECT') {
+          el.value = '';
+        } else if (el.type === 'date' || el.type === 'time' || el.type === 'text') {
+          el.value = '';
+        }
+      }
+    }
+    ocrUiState.flight = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+    showToast('위저드 입력 칸을 비웠습니다.');
     return;
   }
 
@@ -8355,6 +8614,23 @@ document.addEventListener('click', (event) => {
   if (action === 'confirm-reset') {
     const scope = pendingResetScope || 'all';
     pendingResetScope = null;
+    const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+
+    const clearFlightAttachmentsFromDevice = (profileId) => {
+      clearAttachmentPreviewMemory('flight');
+      attachmentStore.remove(profileId, 'flight').catch(() => {});
+      for (const it of getFlightAttachments(state)) {
+        attachmentStore.remove(profileId, toFlightStorageSlot(it.id)).catch(() => {});
+      }
+      ocrUiState.flight = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+      if (imageViewerSlot === 'flight') {
+        imageViewerSlot = null;
+        imageViewerAttachmentId = null;
+        imageViewerZoomed = false;
+        renderImageViewerModal();
+      }
+    };
+
     if (scope === 'visits') {
       clearRecentTimeShifts();
       syncOverlayHistoryGuard();
@@ -8366,6 +8642,88 @@ document.addEventListener('click', (event) => {
       editingExpenseId = null;
       syncOverlayHistoryGuard();
       commitState(resetExpensesOnly(state), '스팟 및 추가 지출 내역을 초기화했습니다.');
+      restoreOverlayFocus('reset');
+      return;
+    }
+    if (scope === 'flight') {
+      clearFlightAttachmentsFromDevice(activeProfileId);
+      wizardPassengerExtraRows = 0;
+      showSecretEditForm = false;
+      syncOverlayHistoryGuard();
+      let nextState = clearFlightBookingInfo(state);
+      if (!hasUserTripPlan(nextState)) {
+        nextState = dismissQuickGuide(nextState, false);
+      }
+      commitState(nextState, '입력한 항공권 정보와 첨부 이미지를 모두 지웠습니다.');
+      restoreOverlayFocus('reset');
+      return;
+    }
+    if (scope === 'accommodation') {
+      clearAttachmentPreviewMemory('accommodation');
+      attachmentStore.remove(activeProfileId, 'accommodation').catch(() => {});
+      ocrUiState.accommodation = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+      if (imageViewerSlot === 'accommodation') {
+        imageViewerSlot = null;
+        imageViewerAttachmentId = null;
+        imageViewerZoomed = false;
+        renderImageViewerModal();
+      }
+      syncOverlayHistoryGuard();
+      let nextState = clearAccommodationInfo(state);
+      if (!hasUserTripPlan(nextState)) {
+        nextState = dismissQuickGuide(nextState, false);
+      }
+      commitState(nextState, '입력한 숙소 정보와 첨부 이미지를 지웠습니다.');
+      restoreOverlayFocus('reset');
+      return;
+    }
+    if (scope === 'clinic') {
+      clearAttachmentPreviewMemory('clinic');
+      attachmentStore.remove(activeProfileId, 'clinic').catch(() => {});
+      ocrUiState.clinic = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+      if (imageViewerSlot === 'clinic') {
+        imageViewerSlot = null;
+        imageViewerAttachmentId = null;
+        imageViewerZoomed = false;
+        renderImageViewerModal();
+      }
+      syncOverlayHistoryGuard();
+      let nextState = clearClinicBookingInfo(state);
+      if (!hasUserTripPlan(nextState)) {
+        nextState = dismissQuickGuide(nextState, false);
+      }
+      commitState(nextState, '입력한 병원 예약 정보와 첨부 이미지를 지웠습니다.');
+      restoreOverlayFocus('reset');
+      return;
+    }
+    if (scope === 'basic-info') {
+      syncOverlayHistoryGuard();
+      commitState(clearTripBasicInfo(state), '여행 기간·예산·항공권 금액·동행자 이름을 비웠습니다.');
+      restoreOverlayFocus('reset');
+      return;
+    }
+    if (scope === 'bookings') {
+      clearFlightAttachmentsFromDevice(activeProfileId);
+      clearAttachmentPreviewMemory('accommodation');
+      clearAttachmentPreviewMemory('clinic');
+      attachmentStore.remove(activeProfileId, 'accommodation').catch(() => {});
+      attachmentStore.remove(activeProfileId, 'clinic').catch(() => {});
+      ocrUiState.accommodation = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+      ocrUiState.clinic = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+      if (ATTACHMENT_SLOTS.includes(imageViewerSlot)) {
+        imageViewerSlot = null;
+        imageViewerAttachmentId = null;
+        imageViewerZoomed = false;
+        renderImageViewerModal();
+      }
+      wizardPassengerExtraRows = 0;
+      showSecretEditForm = false;
+      syncOverlayHistoryGuard();
+      let nextState = resetBookingsOnly(state);
+      if (!hasUserTripPlan(nextState)) {
+        nextState = dismissQuickGuide(nextState, false);
+      }
+      commitState(nextState, '입력한 항공권·숙소·병원·기간 정보를 모두 지웠습니다.');
       restoreOverlayFocus('reset');
       return;
     }
@@ -8387,7 +8745,6 @@ document.addEventListener('click', (event) => {
     for (const k of Object.keys(tabScrollPositions)) {
       delete tabScrollPositions[k];
     }
-    const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
     const validProfileIds = (profileState?.profiles || []).map((p) => p.id);
     clearAttachmentPreviewMemory();
     clearVjwQrPreviewMemory();
@@ -9134,7 +9491,8 @@ document.addEventListener('change', (event) => {
         );
         const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
         if (!offlineNow && addedIds.length > 0) {
-          runBookingImageOcr('flight', addedIds);
+          const allFlightIds = getFlightAttachments(nextState).map((it) => it.id);
+          runBookingImageOcr('flight', allFlightIds.length > 0 ? allFlightIds : addedIds);
         }
       })().catch((err) => {
         const errMsg = err instanceof Error ? err.message : '항공권 이미지 추가에 실패했습니다.';

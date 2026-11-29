@@ -1902,15 +1902,65 @@ function shiftClockMinutes(hhmm, deltaMin, fallback = '11:30') {
   return formatMinutesToTime(total);
 }
 
+function resolveOsakaAirportToZoneTransit(arrCode, zoneKey, arrAirportInfo) {
+  if (arrCode === 'ITM') {
+    return {
+      label: '이타미 공항 리무진버스',
+      hint: arrAirportInfo?.airportTransitHint || '공항 리무진버스 25~30분',
+      min: 30,
+      hub: zoneKey === 'umeda' ? '오사카·우메다역' : '우메다·난바',
+      isNambaRail: false,
+    };
+  }
+  if (zoneKey === 'umeda') {
+    return {
+      label: 'JR 하루카 / 공항 리무진',
+      hint: 'JR 하루카 47분 / 공항 리무진 50분 (오사카·우메다역 직통)',
+      min: 50,
+      hub: '오사카·우메다역',
+      isNambaRail: false,
+    };
+  }
+  if (zoneKey === 'shinsekai') {
+    return {
+      label: 'JR 하루카 / 간쿠쾌속',
+      hint: 'JR 하루카 35분 / 간쿠쾌속 50분 (JR 텐노지역 직통)',
+      min: 38,
+      hub: 'JR 텐노지역',
+      isNambaRail: false,
+    };
+  }
+  if (zoneKey === 'castle') {
+    return {
+      label: 'JR 간쿠쾌속 + 순환선',
+      hint: 'JR 간쿠쾌속 → 텐노지 환승 약 60분 (모리노미야·오사카성)',
+      min: 60,
+      hub: '모리노미야·오사카성',
+      isNambaRail: false,
+    };
+  }
+  return {
+    label: '난카이 라피트 / 공항급행',
+    hint: arrAirportInfo?.airportTransitHint || '라피트 38분 / 공항급행 45분',
+    min: 40,
+    hub: '난카이 난바역',
+    isNambaRail: true,
+  };
+}
+
 function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
   const tpl = CITY_TEMPLATE_PLANS[dest.key] || CITY_TEMPLATE_PLANS.tokyo;
   const acc = state?.accommodation || {};
   const hasAcc = hasConfiguredAccommodation(state);
+  const hasFlightInput = hasConfiguredFlightBooking(state);
   const accName = hasAcc ? acc.name.trim() || '입력한 숙소' : `${tpl.cityLabel} 숙소`;
   const accArea = hasAcc ? acc.area.trim() || accName : tpl.defaultHub;
+  const startDestLabel = hasAcc ? `${accName} (${accArea})` : accArea;
   const count = clampTravelerCount(state?.settings?.travelerCount, 3);
   const out = effectiveFlights.outbound;
   const inb = effectiveFlights.inbound;
+  const arrInfo = AIRPORT_CITY_MAP[out.arrCode];
+  const effectiveTransitHint = arrInfo?.airportTransitHint || `${tpl.transitLabel} 약 ${tpl.transitMin}분`;
   const airportMoveDeadline = shiftClockMinutes(inb.depTime, -200, '11:30');
   const arrivalTime = out.arrTime || '16:35';
   const checkInDefaultTime = shiftClockMinutes(arrivalTime, 85, '18:00');
@@ -1941,16 +1991,20 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
         category: '이동',
         costCategory: 'transit',
         isFoodSpot: false,
-        name: `${out.arrAirport} (${out.arrCode}) 도착 → ${accArea}`,
+        name: `${out.arrAirport} (${out.arrCode}) 도착 → ${startDestLabel}`,
         area: `${out.arrCode} → ${accArea}`,
-        transitFromPrev: `${out.airline} ${out.flightNo} 도착 (${arrivalTime}) · ${tpl.transitLabel} 약 ${tpl.transitMin}분`,
-        signature: `${tpl.transitLabel} ${count}인 편도`,
+        transitFromPrev: hasFlightInput
+          ? `${out.airline}${out.flightNo ? ` ${out.flightNo}` : ''} 도착 (${arrivalTime}) · ${effectiveTransitHint}`
+          : `${effectiveTransitHint} · 항공편 입력 시 도착 시각 자동 반영`,
+        signature: `${arrInfo?.airportTransitHint || tpl.transitLabel} ${count}인 편도`,
         estimatedJpy: airportFareTotal,
-        tip: `입국 수속 및 수하물 수령 후 ${tpl.transitLabel}로 ${accArea} 방면 이동.`,
+        tip: `입국 수속 및 수하물 수령 후 ${effectiveTransitHint} 경로로 ${startDestLabel} 방면 이동.`,
         mapQuery: `${out.arrAirport}`,
         details: {
-          address: `${out.arrAirport} → ${accArea}`,
-          hours: `${out.airline} ${out.flightNo} ${arrivalTime} 도착`,
+          address: `${out.arrAirport} → ${startDestLabel}`,
+          hours: hasFlightInput
+            ? `${out.airline}${out.flightNo ? ` ${out.flightNo}` : ''} ${arrivalTime} 도착`
+            : `${out.arrAirport} 도착 기준`,
           priceBreakdown: `1인 약 ¥${Number(tpl.airportFarePerPerson || 1500).toLocaleString('ko-KR')} (${count}인 ¥${airportFareTotal.toLocaleString('ko-KR')})`,
         },
       },
@@ -1978,7 +2032,15 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
   ];
 
   const d2Spots = [
-    makeSpot(tpl.spots.day2[0], dest.key),
+    makeSpot(
+      hasAcc
+        ? {
+            ...tpl.spots.day2[0],
+            transitFromPrev: `${accName} (${accArea}) 출발`,
+          }
+        : tpl.spots.day2[0],
+      dest.key,
+    ),
     makeSpot(tpl.spots.day2[1], dest.key),
     makeSpot(
       {
@@ -2052,15 +2114,15 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
         category: '이동',
         costCategory: 'transit',
         isFoodSpot: false,
-        name: `${accArea} → ${inb.depAirport} (${inb.depCode}) 이동 [출국 데드라인]`,
+        name: `${startDestLabel} → ${inb.depAirport} (${inb.depCode}) 이동 [출국 데드라인]`,
         area: `${accArea} → ${inb.depCode}`,
-        transitFromPrev: `${tpl.transitLabel} 약 ${tpl.transitMin}분`,
+        transitFromPrev: effectiveTransitHint,
         signature: `${inb.airline} ${inb.flightNo} (${inb.depTime} 출발) 수속 이동`,
         estimatedJpy: airportFareTotal,
-        tip: `${inb.airline} ${inb.flightNo}(${inb.depTime} 출발) 탑승 수속을 위해 ${airportMoveDeadline}에는 공항행 열차에 탑승하세요.`,
+        tip: `${inb.airline} ${inb.flightNo}(${inb.depTime} 출발) 탑승 수속을 위해 ${airportMoveDeadline}에는 공항행 교통편을 이용하세요.`,
         mapQuery: `${inb.depAirport}`,
         details: {
-          address: `${accArea} → ${inb.depAirport}`,
+          address: `${startDestLabel} → ${inb.depAirport}`,
           hours: `${airportMoveDeadline} 출발 권장 (${inb.depTime} 항공편)`,
           priceBreakdown: `1인 약 ¥${Number(tpl.airportFarePerPerson || 1500).toLocaleString('ko-KR')}`,
         },
@@ -2074,7 +2136,7 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
       id: 'day1',
       shortLabel: 'Day 1',
       title: `${dest.cityLabel} 도착 & ${hasAcc ? `${accName} 체크인 · ` : ''}${tpl.defaultHub} 야경`,
-      areaSummary: `${out.arrCode} 공항 → ${accArea} · ${tpl.defaultHub}`,
+      areaSummary: `${out.arrAirport} (${out.arrCode}) → ${startDestLabel}`,
       theme: `${out.airline} ${out.flightNo} 도착 후 ${accArea} 숙소 중심 첫날 야경·먹방 동선`,
       spots: d1Spots,
     },
@@ -2117,6 +2179,7 @@ export function resolveEffectiveTripData(tripData, state) {
 
   const dest = resolveTripDestination(state);
   const fb = sanitizeFlightBooking(state?.flightBooking);
+  const hasFlightInput = hasConfiguredFlightBooking(state);
   const hasFlightRoutePatch = Boolean(
     fb.arrAirport ||
       fb.depAirport ||
@@ -2127,6 +2190,7 @@ export function resolveEffectiveTripData(tripData, state) {
       fb.inboundDepTime ||
       fb.destinationKey,
   );
+  const hasAnyDestInput = hasFlightRoutePatch || hasFlightInput || hasAcc;
 
   const origFlights = tripData.flights || {};
   const origOut = origFlights.outbound || {};
@@ -2156,7 +2220,12 @@ export function resolveEffectiveTripData(tripData, state) {
       ? d3DateInfo.dateLabel
       : origIn.date || '';
   const effDeadlineTime = shiftClockMinutes(effInDepTime, -200, '11:30');
-  const effArrHub = arrAirportInfo?.hubName || (dest.isOsaka ? '난카이 난바역' : dest.zoneLabel);
+  const osakaLeg = dest.isOsaka ? resolveOsakaAirportToZoneTransit(effArrCode, dest.zoneKey, arrAirportInfo) : null;
+  const effArrHub = dest.isOsaka
+    ? hasAcc
+      ? dest.zoneLabel
+      : osakaLeg.hub
+    : arrAirportInfo?.hubName || dest.zoneLabel;
 
   const effectiveFlights = {
     ...origFlights,
@@ -2198,32 +2267,50 @@ export function resolveEffectiveTripData(tripData, state) {
       let theme = day.theme || '';
       let spots = Array.isArray(day.spots) ? day.spots : [];
 
-      if (hasFlightRoutePatch) {
+      if (hasFlightRoutePatch || hasFlightInput || hasAcc) {
+        const startDestLabel = hasAcc ? `${accName} (${dest.zoneLabel})` : osakaLeg.hub;
+        const flightIntroPrefix = hasFlightInput
+          ? `${effAirline}${effOutFlightNo ? ` ${effOutFlightNo}` : ''} 도착 (${effOutArrTime}) · `
+          : '';
         spots = spots.map((spot) => {
           if (spot.id === 'd1-airport') {
             return {
               ...spot,
-              time: effOutArrTime,
-              name: `${effectiveFlights.outbound.arrAirport} (${effArrCode}) 도착 → ${hasAcc ? dest.zoneLabel : '난카이 난바역'}`,
-              area: `${effectiveFlights.outbound.arrAirport} → ${hasAcc ? dest.zoneLabel : '난바'}`,
-              transitFromPrev: `${effAirline} ${effOutFlightNo} 도착 (${effOutArrTime}) · ${arrAirportInfo?.airportTransitHint || '라피트 38분 / 공항급행 45분'}`,
+              time: hasFlightInput ? effOutArrTime : spot.time,
+              durationMin: osakaLeg.min || spot.durationMin,
+              name: `${effectiveFlights.outbound.arrAirport} (${effArrCode}) 도착 → ${startDestLabel}`,
+              area: `${effArrCode} → ${hasAcc ? dest.zoneLabel : osakaLeg.hub}`,
+              transitFromPrev: `${flightIntroPrefix}${osakaLeg.hint}`,
+              tip: `입국 수속 후 ${osakaLeg.label}로 ${startDestLabel} 방면 이동.`,
+              transitOptions: osakaLeg.isNambaRail ? spot.transitOptions : [],
               details: {
                 ...(spot.details || {}),
-                hours: `${effAirline} ${effOutFlightNo} ${effOutArrTime} 도착 예정 · 입국 수속 약 35분`,
+                address: `${effectiveFlights.outbound.arrAirport} → ${startDestLabel}`,
+                hours: hasFlightInput
+                  ? `${effAirline}${effOutFlightNo ? ` ${effOutFlightNo}` : ''} ${effOutArrTime} 도착 예정 · 입국 수속 약 35분`
+                  : `${effectiveFlights.outbound.arrAirport} 도착 기준 · 항공편 입력 시 시각 자동 반영`,
               },
             };
           }
           if (spot.id === 'd3-airport-move') {
             return {
               ...spot,
-              time: effDeadlineTime,
-              deadlineTime: effDeadlineTime,
-              name: `${hasAcc ? dest.zoneLabel : '난카이 난바역'} → ${effectiveFlights.inbound.depAirport} (${effArrCode}) 이동 [출국 데드라인]`,
-              area: `${hasAcc ? dest.zoneLabel : '난바'} → ${effectiveFlights.inbound.depAirport}`,
-              tip: `${effAirline} ${effInFlightNo}(${effInDepTime} 출발) 수속 여유를 위해 ${effDeadlineTime} 열차 탑승 권장.`,
+              time: hasFlightInput ? effDeadlineTime : spot.time,
+              deadlineTime: hasFlightInput ? effDeadlineTime : spot.deadlineTime,
+              durationMin: osakaLeg.min || spot.durationMin,
+              name: `${startDestLabel} → ${effectiveFlights.inbound.depAirport} (${effArrCode}) 이동 [출국 데드라인]`,
+              area: `${hasAcc ? dest.zoneLabel : osakaLeg.hub} → ${effArrCode}`,
+              transitFromPrev: osakaLeg.hint,
+              transitOptions: osakaLeg.isNambaRail ? spot.transitOptions : [],
+              tip: hasFlightInput
+                ? `${effAirline}${effInFlightNo ? ` ${effInFlightNo}` : ''}(${effInDepTime} 출발) 수속 여유를 위해 ${effDeadlineTime} 출발 권장.`
+                : `${osakaLeg.label}로 ${effectiveFlights.inbound.depAirport} 이동 (항공편 입력 시 데드라인 자동 계산).`,
               details: {
                 ...(spot.details || {}),
-                hours: `${effDeadlineTime} 출발 목표 (${effInDepTime} 항공편)`,
+                address: `${startDestLabel} → ${effectiveFlights.inbound.depAirport}`,
+                hours: hasFlightInput
+                  ? `${effDeadlineTime} 출발 목표 (${effInDepTime} 항공편)`
+                  : `${effectiveFlights.inbound.depAirport} 이동 (출국 시각 입력 시 데드라인 연동)`,
               },
             };
           }
@@ -2250,11 +2337,12 @@ export function resolveEffectiveTripData(tripData, state) {
           theme = '오전 오사카성 산책 후 신사이바시 점심과 우메다 야경 코스로 알차게 이동';
         }
       } else if (day.id === 'day3') {
+        const d3OriginLabel = hasAcc ? `${accName} (${dest.zoneLabel})` : osakaLeg.hub;
         title = hasAcc ? `${accName} 체크아웃 · 구로몬시장 · ${effectiveFlights.inbound.depAirport} 출국` : `구로몬시장 · 난바 쇼핑 · ${effectiveFlights.inbound.depAirport} 출국`;
-        areaSummary = hasAcc ? `${accName} → 난카이 난바역 · 구로몬시장 → ${effectiveFlights.inbound.depAirport}` : `난카이 난바역 · 구로몬시장 · 쇼핑 → ${effectiveFlights.inbound.depAirport}`;
+        areaSummary = `${d3OriginLabel} · 구로몬시장 → ${effectiveFlights.inbound.depAirport}`;
         theme = hasAcc
-          ? `아침 ${accName} 체크아웃 후 구로몬시장을 둘러보고 ${effDeadlineTime} 공항 열차 데드라인 사수`
-          : `구로몬시장·난바 쇼핑을 마치고 ${effDeadlineTime} 공항 열차 데드라인 사수`;
+          ? `아침 ${accName} 체크아웃 후 구로몬시장을 둘러보고 ${effDeadlineTime} 공항 이동 데드라인 사수`
+          : `구로몬시장·난바 쇼핑을 마치고 ${effDeadlineTime} 공항 이동 데드라인 사수`;
       }
 
       return {
@@ -2275,7 +2363,7 @@ export function resolveEffectiveTripData(tripData, state) {
     meta: {
       ...(tripData.meta || {}),
       dateRange: periodLabel,
-      title: `${dest.cityLabel} 2박 3일 먹방·여행 동선`,
+      title: hasAnyDestInput ? `일본 여행 가이드 · ${dest.cityLabel}` : '일본 여행 가이드',
     },
     destination: dest,
     flights: effectiveFlights,
@@ -5936,6 +6024,86 @@ export function resetExpensesOnly(state) {
   };
 }
 
+export function clearFlightBookingInfo(state) {
+  const prevSettings = state?.settings && typeof state.settings === 'object' ? state.settings : {};
+  const prevAtt = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  const prevFb = sanitizeFlightBooking(state?.flightBooking);
+  const prevPeriod = sanitizeTripPeriod(state?.tripPeriod);
+  const periodCameFromFlight =
+    Boolean(prevFb.outboundDate) &&
+    prevPeriod.startDate === prevFb.outboundDate &&
+    (!prevFb.inboundDate || prevPeriod.endDate === prevFb.inboundDate);
+  return {
+    ...state,
+    ...(periodCameFromFlight ? { tripPeriod: cloneEmptyTripPeriod() } : {}),
+    flightBooking: sanitizeFlightBooking({}),
+    flightTickets: [],
+    bookingSecrets: {
+      passengerName: '',
+      agencyRef: '',
+      ticketNo: '',
+      airlineRef: '',
+    },
+    bookingAttachments: {
+      ...prevAtt,
+      flight: [],
+    },
+    settings: {
+      ...prevSettings,
+      flightCostKrw: 0,
+    },
+  };
+}
+
+export function clearAccommodationInfo(state) {
+  const prevAtt = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    accommodation: cloneEmptyAccommodation(),
+    bookingAttachments: {
+      ...prevAtt,
+      accommodation: null,
+    },
+  };
+}
+
+export function clearClinicBookingInfo(state) {
+  const prevAtt = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    clinicBooking: cloneEmptyClinicBooking(),
+    bookingAttachments: {
+      ...prevAtt,
+      clinic: null,
+    },
+  };
+}
+
+export function clearTripBasicInfo(state) {
+  const prevSettings = state?.settings && typeof state.settings === 'object' ? state.settings : {};
+  return {
+    ...state,
+    tripPeriod: cloneEmptyTripPeriod(),
+    settings: {
+      ...prevSettings,
+      totalBudgetJpy: 0,
+      totalBudgetKrw: null,
+      flightCostKrw: 0,
+      companionNames: [],
+    },
+  };
+}
+
+export function resetBookingsOnly(state) {
+  let next = clearFlightBookingInfo(state);
+  next = clearAccommodationInfo(next);
+  next = clearClinicBookingInfo(next);
+  return {
+    ...next,
+    tripPeriod: cloneEmptyTripPeriod(),
+  };
+}
+
 export function getResetImpactSummary(state, scope = 'all') {
   const completedCount = Array.isArray(state?.completedSpotIds) ? state.completedSpotIds.length : 0;
   const skippedCount = Array.isArray(state?.skippedSpotIds) ? state.skippedSpotIds.length : 0;
@@ -5960,20 +6128,70 @@ export function getResetImpactSummary(state, scope = 'all') {
   const noteCount = Object.keys(state?.spotNotes || {}).length;
   const checkedCount = Array.isArray(state?.checkedItems) ? state.checkedItems.length : 0;
 
+  const fb = sanitizeFlightBooking(state?.flightBooking);
+  const tickets = sanitizeFlightTickets(state?.flightTickets, state?.bookingSecrets);
+  const flightAtts = getFlightAttachments(state);
+  const flightCostKrw = Math.max(0, Math.round(Number(state?.settings?.flightCostKrw || 0)));
+  const acc = state?.accommodation || {};
+  const clinic = state?.clinicBooking || {};
+
+  const allowedScopes = new Set([
+    'visits',
+    'expenses',
+    'flight',
+    'accommodation',
+    'clinic',
+    'basic-info',
+    'bookings',
+    'all',
+  ]);
+  const normalizedScope = allowedScopes.has(scope) ? scope : 'all';
+
   let title = '전체 기록 초기화 확인';
   const deleteItems = [];
   const preserveItems = [];
 
-  if (scope === 'visits') {
+  if (normalizedScope === 'visits') {
     title = '방문 기록만 초기화할까요?';
     deleteItems.push(`완료 체크 ${completedCount}건 · 건너뜀 ${skippedCount}건${hasManualNow ? ' · 수동 Now 지정' : ''}`);
     preserveItems.push(`실제 지출 기록 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) 보존`);
     preserveItems.push('일정 교체·직접 수정·직접 추가 스팟·순서·메모·숙소·병원·체크리스트 보존');
-  } else if (scope === 'expenses') {
+  } else if (normalizedScope === 'expenses') {
     title = '지출 내역만 초기화할까요?';
     deleteItems.push(`스팟 지출 ${spotExpenseCount}건 + 추가 지출 ${extraExpenseCount}건 (합계 ¥${totalSpentJpy.toLocaleString('ko-KR')})`);
     preserveItems.push(`방문 완료(${completedCount}건)·건너뜀(${skippedCount}건)·일정 구성${customAddedCount > 0 ? `(직접 추가 ${customAddedCount}건)` : ''} 보존`);
     preserveItems.push('일정 메모·숙소·병원·예약정보·체크리스트 보존');
+  } else if (normalizedScope === 'flight') {
+    title = '✈️ 항공권 정보를 모두 지울까요?';
+    const routeLabel = [fb.depAirport, fb.arrAirport].filter(Boolean).join('→') || '출도착 공항';
+    const flightNos = [fb.outboundFlightNo, fb.inboundFlightNo].filter(Boolean).join(' / ') || '편명';
+    deleteItems.push(`항공편(${routeLabel} · ${flightNos}) 및 출도착 날짜·시각`);
+    deleteItems.push(
+      `동행인 항공권 ${tickets.length}명 · 예약번호 · 첨부 이미지 ${flightAtts.length}장 · 항공권 금액(₩${flightCostKrw.toLocaleString('ko-KR')})`,
+    );
+    preserveItems.push('숙소·병원·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
+  } else if (normalizedScope === 'accommodation') {
+    title = '🏨 숙소 예약 정보를 지울까요?';
+    deleteItems.push(
+      `숙소명(${acc.name || '미입력'})·주소·체크인/체크아웃·메모 및 숙소 예약 이미지${state?.bookingAttachments?.accommodation ? ' 1장' : ''}`,
+    );
+    preserveItems.push('항공권·병원·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
+  } else if (normalizedScope === 'clinic') {
+    title = '🏥 병원 예약 정보를 지울까요?';
+    deleteItems.push(
+      `병원명(${clinic.name || '미입력'})·예약 시각·예상 진료비·메모 및 병원 예약 이미지${state?.bookingAttachments?.clinic ? ' 1장' : ''}`,
+    );
+    preserveItems.push('항공권·숙소·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
+  } else if (normalizedScope === 'basic-info') {
+    title = '⚙️ 여행 기본정보를 비울까요?';
+    deleteItems.push('여행 기간(출발일·귀국일), 설정 예산, 항공권 결제 금액, 동행자 이름');
+    preserveItems.push('항공편·숙소·병원·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
+  } else if (normalizedScope === 'bookings') {
+    title = '🗂️ 입력한 항공·숙소·병원·기간 정보를 모두 지울까요?';
+    deleteItems.push(
+      `항공권(동행인 ${tickets.length}명 · 이미지 ${flightAtts.length}장 · 금액), 숙소·병원 예약 및 이미지, 여행 기간`,
+    );
+    preserveItems.push('방문 완료·지출 내역·메모·체크리스트·VJW QR·엔화 지갑은 보존됩니다.');
   } else {
     deleteItems.push(`방문 기록(완료 ${completedCount} · 건너뜀 ${skippedCount}) 및 수동 일정 변경`);
     deleteItems.push(`지출 내역 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) · 메모 ${noteCount}건 · 체크리스트 ${checkedCount}건`);
@@ -5982,7 +6200,7 @@ export function getResetImpactSummary(state, scope = 'all') {
   }
 
   return {
-    scope: scope === 'visits' || scope === 'expenses' ? scope : 'all',
+    scope: normalizedScope,
     title,
     deleteItems,
     preserveItems,
@@ -6001,6 +6219,8 @@ export function getResetImpactSummary(state, scope = 'all') {
       orderCount,
       noteCount,
       checkedCount,
+      flightTicketCount: tickets.length,
+      flightAttachmentCount: flightAtts.length,
     },
   };
 }
