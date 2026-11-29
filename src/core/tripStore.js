@@ -323,8 +323,10 @@ export function hasConfiguredFlightBooking(state) {
       (typeof fb.outboundFlightNo === 'string' && fb.outboundFlightNo.trim()) ||
       (typeof fb.inboundFlightNo === 'string' && fb.inboundFlightNo.trim()) ||
       (typeof fb.airline === 'string' && fb.airline.trim()) ||
+      (typeof fb.outboundDepTime === 'string' && fb.outboundDepTime.trim()) ||
       (typeof fb.outboundArrTime === 'string' && fb.outboundArrTime.trim()) ||
       (typeof fb.inboundDepTime === 'string' && fb.inboundDepTime.trim()) ||
+      (typeof fb.inboundArrTime === 'string' && fb.inboundArrTime.trim()) ||
       (typeof fb.destinationKey === 'string' && fb.destinationKey.trim())
     ) {
       return true;
@@ -483,7 +485,7 @@ function sanitizeYenWallet(raw) {
 }
 
 function sanitizeVjwQrMetaSlot(raw) {
-  return sanitizeBookingAttachmentMeta(raw, { allowDataUrl: false });
+  return sanitizeBookingAttachmentMeta(raw, { allowDataUrl: true, maxDataUrlLen: 260000 });
 }
 
 function sanitizeVjwQrMeta(raw) {
@@ -1449,33 +1451,119 @@ export function inferOsakaZoneFromText(rawText, fallback = 'shinsaibashi-horie')
   };
 }
 
-function extractTimeFromBookingText(rawText, fallback = null) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return fallback;
-  const text = rawText.trim();
-  const ampmMatch = text.match(/(오전|오후|AM|PM|午前|午後)\s*(\d{1,2}):(\d{2})/i);
-  if (ampmMatch) {
-    const marker = ampmMatch[1].toUpperCase();
-    let hour = Number(ampmMatch[2]);
-    const min = Number(ampmMatch[3]);
-    if (Number.isInteger(hour) && Number.isInteger(min) && min >= 0 && min <= 59) {
-      if ((marker === '오후' || marker === 'PM' || marker === '午後') && hour < 12) hour += 12;
-      if ((marker === '오전' || marker === 'AM' || marker === '午前') && hour === 12) hour = 0;
-      if (hour >= 0 && hour <= 23) {
-        return `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
-      }
+function formatClockTo24h(rawHour, rawMin = 0, meridiem = '') {
+  let hh = Number(rawHour);
+  const mm = Number(rawMin);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || mm < 0 || mm > 59) return '';
+  const mer = String(meridiem || '').toUpperCase();
+  if (mer === '오전' || mer === 'AM' || mer === '午前') {
+    if (hh < 1 || hh > 12) return '';
+    if (hh === 12) hh = 0;
+  } else if (mer === '오후' || mer === 'PM' || mer === '午後') {
+    if (hh < 1 || hh > 12) return '';
+    if (hh < 12) hh += 12;
+  } else if (hh < 0 || hh > 23) {
+    return '';
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function extractClockTimesFromText(rawStr, { allowHourOnly = false } = {}) {
+  const str = String(rawStr || '');
+  if (!str.trim()) return [];
+  const found = [];
+  const occupied = [];
+  const overlaps = (start, end) => occupied.some(([s, e]) => start < e && end > s);
+  const addMatch = (start, end, hhmm) => {
+    if (!hhmm || overlaps(start, end)) return;
+    occupied.push([start, end]);
+    found.push({ index: start, time: hhmm });
+  };
+  const DURATION_GUARD_RE = /(?:소요|비행\s*시간|경과|duration|flight\s*time)\s*[:：-]?\s*$/i;
+
+  // 1) 오전/오후/午前/午後 H:MM
+  for (const m of str.matchAll(/(오전|오후|午前|午後)\s*(1[0-2]|0?[1-9])\s*[:：;]\s*([0-5]\d)(?!\d)/g)) {
+    addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[2], m[3], m[1]));
+  }
+  // 2) 오전/오후/午前/午後 H시 M분 / H時 M分
+  for (const m of str.matchAll(/(오전|오후|午前|午後)\s*(1[0-2]|0?[1-9])\s*(?:시(?!간)|時)\s*([0-5]?\d)\s*(?:분|分)/g)) {
+    addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[2], m[3], m[1]));
+  }
+  // 3) 오전/오후/午前/午後 H시 (분 생략, '오후 3시' 등)
+  for (const m of str.matchAll(/(오전|오후|午前|午後)\s*(1[0-2]|0?[1-9])\s*(?:시(?!간)|時)(?!\s*\d+\s*(?:분|分))/g)) {
+    addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[2], 0, m[1]));
+  }
+  // 4) 영문 H:MM AM/PM 및 AM/PM H:MM
+  for (const m of str.matchAll(/\b(1[0-2]|0?[1-9])\s*[:：;]\s*([0-5]\d)\s*(AM|PM)\b/gi)) {
+    addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[1], m[2], m[3]));
+  }
+  for (const m of str.matchAll(/\b(AM|PM)\s*(1[0-2]|0?[1-9])\s*[:：;]\s*([0-5]\d)(?!\d)/gi)) {
+    addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[2], m[3], m[1]));
+  }
+  // 5) (allowHourOnly) 영문 H AM/PM 및 AM/PM H
+  if (allowHourOnly) {
+    for (const m of str.matchAll(/\b(1[0-2]|0?[1-9])\s*(AM|PM)\b/gi)) {
+      addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[1], 0, m[2]));
+    }
+    for (const m of str.matchAll(/\b(AM|PM)\s*(1[0-2]|0?[1-9])\b/gi)) {
+      addMatch(m.index, m.index + m[0].length, formatClockTo24h(m[2], 0, m[1]));
     }
   }
-  const match = text.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
-  if (match) {
-    return `${String(Number(match[1])).padStart(2, '0')}:${match[2]}`;
+  // 6) 24시간 HH:MM / HH : MM / HH;MM (소요시간 직후 제외)
+  for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*[:：;]\s*([0-5]\d)(?!\d)/g)) {
+    const start = m.index;
+    const before = str.slice(Math.max(0, start - 16), start);
+    if (DURATION_GUARD_RE.test(before)) continue;
+    addMatch(start, start + m[0].length, formatClockTo24h(m[1], m[2]));
   }
-  return fallback;
+  // 7) 한국어·일본어 HH시 MM분 ('시간' 제외)
+  for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*(?:시(?!간)|時)\s*([0-5]?\d)\s*(?:분|分)/g)) {
+    const start = m.index;
+    const before = str.slice(Math.max(0, start - 16), start);
+    if (DURATION_GUARD_RE.test(before)) continue;
+    addMatch(start, start + m[0].length, formatClockTo24h(m[1], m[2]));
+  }
+  // 8) (allowHourOnly) 24시간 단독 HH시 (행정구역·일반어 오탐 방지)
+  if (allowHourOnly) {
+    for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*(?:시(?!간|내|청|장|외|작|설|각|기)|時(?!間))/g)) {
+      const start = m.index;
+      const before = str.slice(Math.max(0, start - 16), start);
+      if (DURATION_GUARD_RE.test(before)) continue;
+      addMatch(start, start + m[0].length, formatClockTo24h(m[1], 0));
+    }
+  }
+
+  found.sort((a, b) => a.index - b.index);
+  return found.map((x) => x.time);
+}
+
+function isLikelyPhoneStatusBarLine(lineStr, lineIdx, lineTimes, totalLines = 2) {
+  if (totalLines <= 1 || lineIdx > 1 || !Array.isArray(lineTimes) || lineTimes.length !== 1) {
+    return false;
+  }
+  if (
+    /(?:ICN|GMP|PUS|KIX|ITM|NRT|HND|FUK|CTS|OKA|NGO|출국|귀국|가는\s*편|오는\s*편|출발|도착|항공|편명|인천|김포|오사카|도쿄|후쿠오카|체크인|체크아웃|입실|퇴실|예약|진료|방문|check[-\s]?in|check[-\s]?out|appointment|20\d{2}|월|일|\/)/i.test(
+      lineStr,
+    )
+  ) {
+    return false;
+  }
+  if (/(?:LTE|5G|4G|Wi-?Fi|VoLTE|\d{1,3}%|SKT|KT|LG\s*U)/i.test(lineStr)) {
+    return true;
+  }
+  return lineIdx === 0 && lineStr.trim().length <= 12;
+}
+
+function extractTimeFromBookingText(rawText, fallback = null) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return fallback;
+  const times = extractClockTimesFromText(rawText.trim(), { allowHourOnly: true });
+  return times[0] || fallback;
 }
 
 function extractIsoDateFromBookingText(rawText, fallbackYear = 2026) {
   if (typeof rawText !== 'string' || !rawText.trim()) return '';
   const text = rawText.trim();
-  const ymdMatch = text.match(/(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})일?/);
+  const ymdMatch = text.match(/(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?/);
   if (ymdMatch) {
     const cand = `${ymdMatch[1]}-${String(Number(ymdMatch[2])).padStart(2, '0')}-${String(Number(ymdMatch[3])).padStart(2, '0')}`;
     if (isIsoDateString(cand)) return cand;
@@ -1493,7 +1581,7 @@ function extractAllIsoDatesFromBookingText(rawText, fallbackYear = 2026) {
   const text = rawText.trim();
   const results = [];
   const seen = new Set();
-  const ymdGlobal = /(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})일?/g;
+  const ymdGlobal = /(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?/g;
   for (const m of text.matchAll(ymdGlobal)) {
     const cand = `${m[1]}-${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`;
     if (isIsoDateString(cand) && !seen.has(cand)) {
@@ -2003,7 +2091,7 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
         details: {
           address: `${out.arrAirport} → ${startDestLabel}`,
           hours: hasFlightInput
-            ? `${out.airline}${out.flightNo ? ` ${out.flightNo}` : ''} ${arrivalTime} 도착`
+            ? `${out.airline}${out.flightNo ? ` ${out.flightNo}` : ''} ${out.depTime ? `${out.depTime} 출발 → ` : ''}${arrivalTime} 도착 예정`
             : `${out.arrAirport} 도착 기준`,
           priceBreakdown: `1인 약 ¥${Number(tpl.airportFarePerPerson || 1500).toLocaleString('ko-KR')} (${count}인 ¥${airportFareTotal.toLocaleString('ko-KR')})`,
         },
@@ -2123,7 +2211,7 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
         mapQuery: `${inb.depAirport}`,
         details: {
           address: `${startDestLabel} → ${inb.depAirport}`,
-          hours: `${airportMoveDeadline} 출발 권장 (${inb.depTime} 항공편)`,
+          hours: `${airportMoveDeadline} 출발 권장 (${inb.depTime} 출발${inb.arrTime ? ` → ${inb.arrTime} 도착` : ' 항공편'})`,
           priceBreakdown: `1인 약 ¥${Number(tpl.airportFarePerPerson || 1500).toLocaleString('ko-KR')}`,
         },
       },
@@ -2186,8 +2274,10 @@ export function resolveEffectiveTripData(tripData, state) {
       fb.airline ||
       fb.outboundFlightNo ||
       fb.inboundFlightNo ||
+      fb.outboundDepTime ||
       fb.outboundArrTime ||
       fb.inboundDepTime ||
+      fb.inboundArrTime ||
       fb.destinationKey,
   );
   const hasAnyDestInput = hasFlightRoutePatch || hasFlightInput || hasAcc;
@@ -2283,11 +2373,12 @@ export function resolveEffectiveTripData(tripData, state) {
               transitFromPrev: `${flightIntroPrefix}${osakaLeg.hint}`,
               tip: `입국 수속 후 ${osakaLeg.label}로 ${startDestLabel} 방면 이동.`,
               transitOptions: osakaLeg.isNambaRail ? spot.transitOptions : [],
+              _bookingTimeChanged: hasFlightInput && effOutArrTime !== spot.time,
               details: {
                 ...(spot.details || {}),
                 address: `${effectiveFlights.outbound.arrAirport} → ${startDestLabel}`,
                 hours: hasFlightInput
-                  ? `${effAirline}${effOutFlightNo ? ` ${effOutFlightNo}` : ''} ${effOutArrTime} 도착 예정 · 입국 수속 약 35분`
+                  ? `${effAirline}${effOutFlightNo ? ` ${effOutFlightNo}` : ''} ${fb.outboundDepTime ? `${effOutDepTime} 출발 → ` : ''}${effOutArrTime} 도착 예정 · 입국 수속 약 35분`
                   : `${effectiveFlights.outbound.arrAirport} 도착 기준 · 항공편 입력 시 시각 자동 반영`,
               },
             };
@@ -2309,7 +2400,7 @@ export function resolveEffectiveTripData(tripData, state) {
                 ...(spot.details || {}),
                 address: `${startDestLabel} → ${effectiveFlights.inbound.depAirport}`,
                 hours: hasFlightInput
-                  ? `${effDeadlineTime} 출발 목표 (${effInDepTime} 항공편)`
+                  ? `${effDeadlineTime} 출발 목표 (${effInDepTime}${fb.inboundArrTime ? ` 출발 → ${effInArrTime} 도착` : ' 항공편'})`
                   : `${effectiveFlights.inbound.depAirport} 이동 (출국 시각 입력 시 데드라인 연동)`,
               },
             };
@@ -4580,71 +4671,9 @@ export function parseFlightBookingText(rawText) {
   const airlineHit = AIRLINE_NAME_RULES.find((r) => r.re.test(text));
   if (airlineHit) airline = airlineHit.name;
 
-  const formatTo24h = (hourNum, minNum, meridiem = '') => {
-    let hh = Number(hourNum);
-    const mm = Number(minNum);
-    if (!Number.isInteger(hh) || !Number.isInteger(mm) || mm < 0 || mm > 59) return '';
-    const mer = String(meridiem || '').toUpperCase();
-    if (mer === '오전' || mer === 'AM') {
-      if (hh < 1 || hh > 12) return '';
-      if (hh === 12) hh = 0;
-    } else if (mer === '오후' || mer === 'PM') {
-      if (hh < 1 || hh > 12) return '';
-      if (hh < 12) hh += 12;
-    } else if (hh < 0 || hh > 23) {
-      return '';
-    }
-    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-  };
-
-  const extractTimesFromLine = (lineStr) => {
-    const str = String(lineStr || '');
-    const found = [];
-    const occupied = [];
-    const overlaps = (start, end) => occupied.some(([s, e]) => start < e && end > s);
-    const addMatch = (start, end, hhmm) => {
-      if (!hhmm || overlaps(start, end)) return;
-      occupied.push([start, end]);
-      found.push({ index: start, time: hhmm });
-    };
-
-    // 1) 오전/오후 H:MM 또는 H시 M분
-    for (const m of str.matchAll(/(오전|오후)\s*(1[0-2]|0?[1-9])\s*(?:[:：;]|시(?!간))\s*([0-5]\d|\d)\s*분?/g)) {
-      addMatch(m.index, m.index + m[0].length, formatTo24h(m[2], m[3], m[1]));
-    }
-    // 2) 영문 H:MM AM/PM
-    for (const m of str.matchAll(/\b(1[0-2]|0?[1-9])\s*[:：;]\s*([0-5]\d)\s*(AM|PM)\b/gi)) {
-      addMatch(m.index, m.index + m[0].length, formatTo24h(m[1], m[2], m[3]));
-    }
-    // 3) 24시간 HH:MM / HH : MM / HH;MM (소요시간 직후 제외)
-    for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*[:：;]\s*([0-5]\d)(?!\d)/g)) {
-      const start = m.index;
-      const before = str.slice(Math.max(0, start - 16), start);
-      if (/(?:소요|비행\s*시간|경과|duration|flight\s*time)\s*[:：-]?\s*$/i.test(before)) continue;
-      addMatch(start, start + m[0].length, formatTo24h(m[1], m[2]));
-    }
-    // 4) 한국어 HH시 MM분 ('시간' 제외)
-    for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*시(?!간)\s*([0-5]?\d)\s*분/g)) {
-      const start = m.index;
-      const before = str.slice(Math.max(0, start - 16), start);
-      if (/(?:소요|비행\s*시간|경과|duration)\s*[:：-]?\s*$/i.test(before)) continue;
-      addMatch(start, start + m[0].length, formatTo24h(m[1], m[2]));
-    }
-
-    found.sort((a, b) => a.index - b.index);
-    return found.map((x) => x.time);
-  };
-
-  const isLikelyStatusBarLine = (lineStr, lineIdx, lineTimes) => {
-    if (lineIdx > 1 || lineTimes.length !== 1) return false;
-    if (/(?:ICN|GMP|PUS|KIX|ITM|NRT|HND|FUK|CTS|OKA|NGO|출국|귀국|가는\s*편|오는\s*편|출발|도착|항공|편명|인천|김포|오사카|도쿄|후쿠오카|20\d{2})/i.test(lineStr)) {
-      return false;
-    }
-    if (/(?:LTE|5G|4G|Wi-?Fi|VoLTE|\d{1,3}%|SKT|KT|LG\s*U)/i.test(lineStr)) {
-      return true;
-    }
-    return lineStr.trim().length <= 12;
-  };
+  const extractTimesFromLine = (lineStr) => extractClockTimesFromText(lineStr, { allowHourOnly: false });
+  const isLikelyStatusBarLine = (lineStr, lineIdx, lineTimes) =>
+    isLikelyPhoneStatusBarLine(lineStr, lineIdx, lineTimes, lines.length);
 
   let outboundDepTime = '';
   let outboundArrTime = '';
@@ -4997,27 +5026,99 @@ export function parseAccommodationBookingText(rawText) {
     }
   }
 
-  let checkIn = '';
-  let checkOut = '';
-  for (const line of lines) {
-    if (!checkIn) {
-      const mIn = line.match(/(?:체크인|입실|check[-\s]?in|チェックイン)\s*[:：-]?\s*(.+)/i);
-      if (mIn && mIn[1].trim()) checkIn = mIn[1].trim().slice(0, 50);
-    }
-    if (!checkOut) {
-      const mOut = line.match(/(?:체크아웃|퇴실|check[-\s]?out|チェックアウト)\s*[:：-]?\s*(.+)/i);
-      if (mOut && mOut[1].trim()) checkOut = mOut[1].trim().slice(0, 50);
+  const CHECK_IN_RE = /(?:체크인|입실|check[-\s]?in|チェックイン)/i;
+  const CHECK_OUT_RE = /(?:체크아웃|퇴실|check[-\s]?out|チェックアウト)/i;
+  const STOP_SECTION_RE =
+    /^(?:숙소명|호텔명|숙소\s*주소|호텔\s*주소|주소|위치|권역|메모|예약\s*번호|참고|객실|투숙객|총액|결제|요금|address|hotel|room|guest|note|memo|total|price|住所|備考)/i;
+
+  const contentLines = lines.filter((line, idx) => {
+    const lineTimes = extractClockTimesFromText(line, { allowHourOnly: true });
+    return !isLikelyPhoneStatusBarLine(line, idx, lineTimes, lines.length);
+  });
+
+  // 한 줄에 체크인·체크아웃이 함께 표기된 경우 두 번째 라벨 직전에서 분리
+  const segments = [];
+  for (const line of contentLines) {
+    const mIn = line.match(CHECK_IN_RE);
+    const mOut = line.match(CHECK_OUT_RE);
+    if (mIn && mOut) {
+      const splitIdx = Math.max(mIn.index, mOut.index);
+      const firstPart = line.slice(0, splitIdx).trim();
+      const secondPart = line.slice(splitIdx).trim();
+      if (firstPart) segments.push(firstPart);
+      if (secondPart) segments.push(secondPart);
+    } else {
+      segments.push(line);
     }
   }
 
-  const startFromIn = extractIsoDateFromBookingText(checkIn);
-  const endFromOut = extractIsoDateFromBookingText(checkOut);
-  const allDates = extractAllIsoDatesFromBookingText(text);
-  const startDate = startFromIn || allDates[0] || '';
-  let endDate = endFromOut || (allDates.length >= 2 ? allDates[1] : '');
+  let inDate = '';
+  let inTime = '';
+  let inRawRest = '';
+  let outDate = '';
+  let outTime = '';
+  let outRawRest = '';
+
+  const parseSegmentBlock = (startIdx, labelMatch, oppositeRe) => {
+    const line = segments[startIdx];
+    const rest = line.slice(labelMatch.index + labelMatch[0].length).replace(/^\s*[:：-]\s*/, '').trim();
+    let date = extractIsoDateFromBookingText(rest);
+    let time = extractClockTimesFromText(rest, { allowHourOnly: true })[0] || '';
+    const rawParts = rest ? [rest] : [];
+
+    for (let j = startIdx + 1; j <= Math.min(segments.length - 1, startIdx + 2); j += 1) {
+      if (date && time) break;
+      const nextLine = segments[j];
+      if (oppositeRe.test(nextLine) || STOP_SECTION_RE.test(nextLine)) break;
+      if (!date) date = extractIsoDateFromBookingText(nextLine);
+      if (!time) time = extractClockTimesFromText(nextLine, { allowHourOnly: true })[0] || '';
+      if (nextLine) rawParts.push(nextLine);
+    }
+
+    return { date, time, rawRest: rawParts.join(' ').trim() };
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!inTime && !inDate && !inRawRest) {
+      const mIn = seg.match(CHECK_IN_RE);
+      if (mIn) {
+        const res = parseSegmentBlock(i, mIn, CHECK_OUT_RE);
+        inDate = res.date;
+        inTime = res.time;
+        inRawRest = res.rawRest;
+        continue;
+      }
+    }
+    if (!outTime && !outDate && !outRawRest) {
+      const mOut = seg.match(CHECK_OUT_RE);
+      if (mOut) {
+        const res = parseSegmentBlock(i, mOut, CHECK_IN_RE);
+        outDate = res.date;
+        outTime = res.time;
+        outRawRest = res.rawRest;
+      }
+    }
+  }
+
+  const allDates = extractAllIsoDatesFromBookingText(contentLines.join('\n'));
+  const startDate = inDate || allDates[0] || '';
+  let endDate = outDate || (allDates.length >= 2 ? allDates[1] : '');
   if (startDate && (!endDate || endDate < startDate)) {
     endDate = addDaysToIsoDate(startDate, 2);
   }
+
+  let checkIn = '';
+  if (inDate && inTime) checkIn = `${inDate} ${inTime}`;
+  else if (inTime) checkIn = startDate ? `${startDate} ${inTime}` : inTime;
+  else if (inDate) checkIn = inDate;
+  else if (inRawRest) checkIn = inRawRest.slice(0, 50);
+
+  let checkOut = '';
+  if (outDate && outTime) checkOut = `${outDate} ${outTime}`;
+  else if (outTime) checkOut = endDate ? `${endDate} ${outTime}` : outTime;
+  else if (outDate) checkOut = outDate;
+  else if (outRawRest) checkOut = outRawRest.slice(0, 50);
 
   const memoParts = [];
   for (const line of lines) {
@@ -5075,20 +5176,64 @@ export function parseClinicBookingText(rawText) {
     }
   }
 
-  let visitTime = '';
-  const timePatterns = [
-    /\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:\s*\([^)]+\))?\s*\d{1,2}:\d{2}/,
-    /\d{1,2}[/.]\d{1,2}(?:\s*\([^)]+\))?\s*\d{1,2}:\d{2}/,
-    /\d{1,2}월\s*\d{1,2}일(?:\s*\([^)]+\))?(?:\s*(?:오전|오후))?\s*\d{1,2}:\d{2}/,
-    /\d{1,2}月\s*\d{1,2}日(?:\s*(?:午前|午後))?\s*\d{1,2}:\d{2}/,
-  ];
-  for (const pat of timePatterns) {
-    const m = text.match(pat);
-    if (m) {
-      visitTime = m[0].replace(/\s+/g, ' ').trim().slice(0, 50);
-      break;
+  const CLINIC_DATETIME_LABEL_RE =
+    /(?:예약\s*일시|진료\s*일시|방문\s*일시|예약\s*날짜|예약\s*시간|진료\s*시간|방문\s*시간|예약일|방문일|일시|appointment|date\s*&?\s*time|reservation\s*(?:date|time)|予約日時|診療日時|来院日時)/i;
+  const CLINIC_OTHER_LABEL_RE =
+    /^(?:병원명|클리닉명|병원\s*주소|주소|오시는\s*길|권역|예상\s*비용|진료비|금액|준비물|메모|안내사항|주의사항|예약\s*번호|clinic|address|fee|price|note|memo|住所|料金|備考)/i;
+  const BUSINESS_HOURS_RE = /(?:영업\s*시간|운영\s*시간|휴무|휴진|business\s*hours|opening\s*hours)/i;
+
+  const clinicContentLines = lines.filter((line, idx) => {
+    const lineTimes = extractClockTimesFromText(line, { allowHourOnly: true });
+    return !isLikelyPhoneStatusBarLine(line, idx, lineTimes, lines.length);
+  });
+
+  let labeledDate = '';
+  let labeledTime = '';
+  for (let i = 0; i < clinicContentLines.length; i += 1) {
+    const line = clinicContentLines[i];
+    if (BUSINESS_HOURS_RE.test(line)) continue;
+    const m = line.match(CLINIC_DATETIME_LABEL_RE);
+    if (!m) continue;
+    const rest = line.slice(m.index + m[0].length).replace(/^\s*[:：-]\s*/, '').trim();
+    if (!labeledDate) labeledDate = extractIsoDateFromBookingText(rest);
+    if (!labeledTime) labeledTime = extractClockTimesFromText(rest, { allowHourOnly: true })[0] || '';
+    for (let j = i + 1; j <= Math.min(clinicContentLines.length - 1, i + 2); j += 1) {
+      if (labeledDate && labeledTime) break;
+      const nextLine = clinicContentLines[j];
+      if (
+        CLINIC_DATETIME_LABEL_RE.test(nextLine) ||
+        CLINIC_OTHER_LABEL_RE.test(nextLine) ||
+        BUSINESS_HOURS_RE.test(nextLine)
+      ) {
+        break;
+      }
+      if (!labeledDate) labeledDate = extractIsoDateFromBookingText(nextLine);
+      if (!labeledTime) labeledTime = extractClockTimesFromText(nextLine, { allowHourOnly: true })[0] || '';
     }
   }
+
+  let fallbackDate = '';
+  let fallbackTime = '';
+  for (const line of clinicContentLines) {
+    if (BUSINESS_HOURS_RE.test(line) || CLINIC_OTHER_LABEL_RE.test(line)) continue;
+    if (!fallbackDate) fallbackDate = extractIsoDateFromBookingText(line);
+    if (!fallbackTime) fallbackTime = extractClockTimesFromText(line, { allowHourOnly: true })[0] || '';
+  }
+  if (!fallbackDate) {
+    for (const line of clinicContentLines) {
+      if (BUSINESS_HOURS_RE.test(line)) continue;
+      fallbackDate = extractIsoDateFromBookingText(line);
+      if (fallbackDate) break;
+    }
+  }
+
+  const parsedClinicDate = labeledDate || fallbackDate || '';
+  const parsedClinicClock = labeledTime || fallbackTime || '';
+  const visitTime = (
+    parsedClinicDate && parsedClinicClock
+      ? `${parsedClinicDate} ${parsedClinicClock}`
+      : parsedClinicClock || parsedClinicDate
+  ).slice(0, 50);
 
   let area = '';
   for (const line of lines) {
@@ -5161,7 +5306,7 @@ export function parseClinicBookingText(rawText) {
   }
   const memo = memoParts.join(' · ').slice(0, 160);
 
-  const visitDate = extractIsoDateFromBookingText(visitTime || text);
+  const visitDate = parsedClinicDate || extractIsoDateFromBookingText(visitTime || clinicContentLines.join('\n'));
   const matchedFields = [];
   if (name) matchedFields.push('name');
   if (area) matchedFields.push('area');
@@ -7649,27 +7794,90 @@ export function stripSensitiveForSync(state, tripData) {
   return {
     ...normalized,
     checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
-    vjwQrMeta: createEmptyVjwQrMeta(),
     yenWallet: createEmptyYenWallet(),
     showSensitive: false,
   };
 }
 
-export function mergeRemoteSyncState(localState, remoteState, tripData) {
+export function hasSharedBookingData(state) {
+  if (!state || typeof state !== 'object') return false;
+  if (
+    hasConfiguredFlightBooking(state) ||
+    hasConfiguredAccommodation(state) ||
+    hasConfiguredClinic(state) ||
+    hasConfiguredTripPeriod(state)
+  ) {
+    return true;
+  }
+  const att = state.bookingAttachments;
+  if (
+    getFlightAttachments(state).length > 0 ||
+    Boolean(att?.accommodation) ||
+    Boolean(att?.clinic) ||
+    Boolean(state?.vjwQrMeta?.immigration || state?.vjwQrMeta?.customs)
+  ) {
+    return true;
+  }
+  return Number(state?.settings?.flightCostKrw || 0) > 0;
+}
+
+export function shouldProtectLocalBookingsFromEmptyRemote(
+  localState,
+  remoteState,
+  { isInitialConnect = true } = {},
+) {
+  if (!isInitialConnect) return false;
+  return hasSharedBookingData(localState) && !hasSharedBookingData(remoteState);
+}
+
+export function mergeRemoteSyncState(
+  localState,
+  remoteState,
+  tripData,
+  { preserveLocalBookingsIfRemoteEmpty = false } = {},
+) {
   const normalizedRemote = importStateJson(exportStateJson(remoteState), tripData);
   const personalIds = getPersonalChecklistIdSet(tripData);
   const localChecked = Array.isArray(localState?.checkedItems) ? localState.checkedItems : [];
-  return {
+  const baseMerged = {
     ...normalizedRemote,
     checkedItems: [
       ...normalizedRemote.checkedItems.filter((id) => !personalIds.has(id)),
       ...localChecked.filter((id) => personalIds.has(id)),
     ],
-    vjwQrMeta: sanitizeVjwQrMeta(localState?.vjwQrMeta),
     yenWallet: sanitizeYenWallet(localState?.yenWallet),
     showSensitive: Boolean(localState?.showSensitive),
     activeTab: localState?.activeTab || normalizedRemote.activeTab,
     activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,
+  };
+  if (
+    !preserveLocalBookingsIfRemoteEmpty ||
+    !shouldProtectLocalBookingsFromEmptyRemote(localState, normalizedRemote, { isInitialConnect: true })
+  ) {
+    return baseMerged;
+  }
+  const localNormalized = importStateJson(exportStateJson(localState), tripData);
+  return {
+    ...baseMerged,
+    tripPeriod: localNormalized.tripPeriod,
+    flightBooking: localNormalized.flightBooking,
+    flightTickets: localNormalized.flightTickets,
+    bookingSecrets: localNormalized.bookingSecrets,
+    accommodation: localNormalized.accommodation,
+    clinicBooking: localNormalized.clinicBooking,
+    bookingAttachments: localNormalized.bookingAttachments,
+    vjwQrMeta: localNormalized.vjwQrMeta,
+    quickGuideDismissed: Boolean(localNormalized.quickGuideDismissed),
+    settings: {
+      ...baseMerged.settings,
+      flightCostKrw: Number(localNormalized.settings?.flightCostKrw || 0),
+      companionNames:
+        Array.isArray(baseMerged.settings?.companionNames) && baseMerged.settings.companionNames.length > 0
+          ? baseMerged.settings.companionNames
+          : Array.isArray(localNormalized.settings?.companionNames)
+            ? localNormalized.settings.companionNames
+            : [],
+    },
   };
 }
 
@@ -7759,7 +7967,7 @@ export function createTripSyncClient({
     }
   }
 
-  async function pull() {
+  async function pull({ silent = false } = {}) {
     if (destroyed || !cleanRoom) {
       return { ok: false, reason: 'invalid-room' };
     }
@@ -7772,7 +7980,10 @@ export function createTripSyncClient({
       return { ok: false, reason: 'unsupported' };
     }
 
-    setStatus('syncing', '동기화 확인 중...');
+    const emitSyncing = !silent || status !== 'synced';
+    if (emitSyncing) {
+      setStatus('syncing', '동기화 확인 중...');
+    }
     try {
       const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
       const res = await fetchFn(targetUrl, {
@@ -7788,7 +7999,9 @@ export function createTripSyncClient({
 
       const data = parsed.data;
       if (res.status === 404 && data.reason === 'not-found') {
-        setStatus('synced', '');
+        if (status !== 'synced' || message) {
+          setStatus('synced', '');
+        }
         return { ok: true, empty: true, rev: stateRev };
       }
 
@@ -7806,7 +8019,9 @@ export function createTripSyncClient({
           onRemoteState?.(data);
         }
       }
-      setStatus('synced', '');
+      if (status !== 'synced' || message) {
+        setStatus('synced', '');
+      }
       return {
         ok: true,
         rev: stateRev,
@@ -7918,13 +8133,13 @@ export function createTripSyncClient({
     }, Math.max(0, Number(debounceMs) || 0));
   }
 
-  async function flushPending(tripData = latestTripData) {
+  async function flushPending(tripData = latestTripData, { silent = false } = {}) {
     if (destroyed || !cleanRoom) return { ok: false, reason: 'invalid-room' };
     if (tripData) {
       latestTripData = tripData;
     }
     if (!pendingState) {
-      return pull();
+      return pull({ silent });
     }
     return push(pendingState, latestTripData);
   }
@@ -9026,5 +9241,260 @@ export function resolveDecemberWeatherAdvice(weatherData, tripData, { forceRain 
     outfitKey,
     outfit: baseOutfit,
     indoorAlternatives,
+  };
+}
+
+export const BOOKING_FORM_DRAFT_STORAGE_KEY_PREFIX = 'osaka-trip-mate-form-drafts-v1';
+export const BOOKING_DRAFT_FORM_TYPES = Object.freeze([
+  'wizard-flight-setup',
+  'flight-booking-edit',
+  'add-flight-ticket',
+  'booking-secrets',
+  'accommodation',
+  'clinic-booking',
+  'flight-cost',
+]);
+
+export function resolveBookingFormDraftKey(formType, slot = '') {
+  const cleanType = typeof formType === 'string' ? formType.trim() : '';
+  if (!cleanType) return '';
+  if (cleanType === 'paste-booking-parse') {
+    const cleanSlot = typeof slot === 'string' ? slot.trim() : '';
+    return ['flight', 'accommodation', 'clinic'].includes(cleanSlot)
+      ? `paste-booking-parse:${cleanSlot}`
+      : '';
+  }
+  return BOOKING_DRAFT_FORM_TYPES.includes(cleanType) ? cleanType : '';
+}
+
+function sanitizeDraftProfileId(profileId = DEFAULT_PROFILE_ID) {
+  const clean =
+    typeof profileId === 'string'
+      ? profileId.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)
+      : '';
+  return clean || DEFAULT_PROFILE_ID;
+}
+
+export function getBookingFormDraftStorageKey(profileId = DEFAULT_PROFILE_ID) {
+  return `${BOOKING_FORM_DRAFT_STORAGE_KEY_PREFIX}:${sanitizeDraftProfileId(profileId)}`;
+}
+
+export function sanitizeBookingFormDraftFields(rawFields) {
+  if (!rawFields || typeof rawFields !== 'object' || Array.isArray(rawFields)) {
+    return {};
+  }
+  const clean = {};
+  const entries = Object.entries(rawFields).slice(0, 60);
+  for (const [rawKey, rawVal] of entries) {
+    const key = typeof rawKey === 'string' ? rawKey.trim().slice(0, 64) : '';
+    if (!key) continue;
+    if (typeof rawVal !== 'string' && typeof rawVal !== 'number') continue;
+    clean[key] = String(rawVal).slice(0, 4000);
+  }
+  return clean;
+}
+
+export function getWizardDraftExtraPassengerCount(draftFields, baseCount = 3) {
+  if (!draftFields || typeof draftFields !== 'object' || Array.isArray(draftFields)) {
+    return 0;
+  }
+  let maxIdx = -1;
+  for (const [key, val] of Object.entries(draftFields)) {
+    const match = key.match(/^pax(?:Name|Agency|Ticket|AirlineRef)_(\d+)$/);
+    if (!match) continue;
+    if (typeof val === 'string' && val.trim()) {
+      const idx = Number(match[1]);
+      if (Number.isInteger(idx) && idx >= 0 && idx < 12 && idx > maxIdx) {
+        maxIdx = idx;
+      }
+    }
+  }
+  if (maxIdx < 0) return 0;
+  const base = Math.max(1, Number(baseCount) || 1);
+  return Math.max(0, Math.min(12, maxIdx + 1) - base);
+}
+
+export function createBookingFormDraftStore(storage = null) {
+  const memoryFallback = new Map();
+
+  const readMap = (profileId = DEFAULT_PROFILE_ID) => {
+    const storageKey = getBookingFormDraftStorageKey(profileId);
+    let raw = null;
+    if (storage && typeof storage.getItem === 'function') {
+      try {
+        raw = storage.getItem(storageKey);
+      } catch {
+        raw = memoryFallback.get(storageKey) || null;
+      }
+    } else {
+      raw = memoryFallback.get(storageKey) || null;
+    }
+    if (!raw || typeof raw !== 'string') return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {};
+      }
+      const next = {};
+      for (const [formKey, entry] of Object.entries(parsed)) {
+        const cleanFormKey =
+          typeof formKey === 'string' ? formKey.trim().slice(0, 64) : '';
+        if (!cleanFormKey || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          continue;
+        }
+        const fields = sanitizeBookingFormDraftFields(entry.fields);
+        if (Object.values(fields).every((v) => !v.trim())) {
+          continue;
+        }
+        const updatedAt = Number(entry.updatedAt);
+        next[cleanFormKey] = {
+          updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.round(updatedAt) : 0,
+          fields,
+        };
+      }
+      return next;
+    } catch {
+      return {};
+    }
+  };
+
+  const writeMap = (profileId = DEFAULT_PROFILE_ID, draftMap = {}) => {
+    const storageKey = getBookingFormDraftStorageKey(profileId);
+    const keys = Object.keys(draftMap || {});
+    if (keys.length === 0) {
+      memoryFallback.delete(storageKey);
+      if (storage && typeof storage.removeItem === 'function') {
+        try {
+          storage.removeItem(storageKey);
+          return { ok: true, usedMemoryFallback: false };
+        } catch {
+          return { ok: true, usedMemoryFallback: true };
+        }
+      }
+      return { ok: true, usedMemoryFallback: true };
+    }
+
+    const json = JSON.stringify(draftMap);
+    memoryFallback.set(storageKey, json);
+    if (storage && typeof storage.setItem === 'function') {
+      try {
+        storage.setItem(storageKey, json);
+        return { ok: true, usedMemoryFallback: false };
+      } catch {
+        return { ok: false, usedMemoryFallback: true };
+      }
+    }
+    return { ok: true, usedMemoryFallback: true };
+  };
+
+  const getDraft = (profileId = DEFAULT_PROFILE_ID, formKey = '') => {
+    const cleanKey = typeof formKey === 'string' ? formKey.trim() : '';
+    if (!cleanKey) return null;
+    const all = readMap(profileId);
+    return all[cleanKey] || null;
+  };
+
+  const hasDraft = (profileId = DEFAULT_PROFILE_ID, formKey = '') =>
+    Boolean(getDraft(profileId, formKey));
+
+  const saveDraft = (profileId = DEFAULT_PROFILE_ID, formKey = '', rawFields = {}, nowMs = Date.now()) => {
+    const cleanKey = typeof formKey === 'string' ? formKey.trim().slice(0, 64) : '';
+    if (!cleanKey) {
+      return { ok: false, formKey: '', saved: false, draft: null, usedMemoryFallback: true };
+    }
+    const cleanFields = sanitizeBookingFormDraftFields(rawFields);
+    const all = readMap(profileId);
+    if (Object.values(cleanFields).every((v) => !v.trim())) {
+      if (cleanKey in all) {
+        delete all[cleanKey];
+        const res = writeMap(profileId, all);
+        return { ok: res.ok, formKey: cleanKey, saved: false, draft: null, usedMemoryFallback: res.usedMemoryFallback };
+      }
+      return { ok: true, formKey: cleanKey, saved: false, draft: null, usedMemoryFallback: false };
+    }
+    const updatedAt = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.round(Number(nowMs)) : Date.now();
+    const draft = { updatedAt, fields: cleanFields };
+    all[cleanKey] = draft;
+    const res = writeMap(profileId, all);
+    return {
+      ok: res.ok,
+      formKey: cleanKey,
+      saved: true,
+      draft,
+      usedMemoryFallback: res.usedMemoryFallback,
+    };
+  };
+
+  const clearDraft = (profileId = DEFAULT_PROFILE_ID, formKey = '') => {
+    const cleanKey = typeof formKey === 'string' ? formKey.trim() : '';
+    if (!cleanKey) return { ok: true, cleared: false };
+    const all = readMap(profileId);
+    if (!(cleanKey in all)) {
+      return { ok: true, cleared: false };
+    }
+    delete all[cleanKey];
+    const res = writeMap(profileId, all);
+    return { ok: res.ok, cleared: true, usedMemoryFallback: res.usedMemoryFallback };
+  };
+
+  const clearDrafts = (profileId = DEFAULT_PROFILE_ID, formKeys = []) => {
+    const list = Array.isArray(formKeys) ? formKeys : [];
+    const all = readMap(profileId);
+    let changed = false;
+    for (const rawKey of list) {
+      const cleanKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (cleanKey && cleanKey in all) {
+        delete all[cleanKey];
+        changed = true;
+      }
+    }
+    if (!changed) return { ok: true, cleared: false };
+    const res = writeMap(profileId, all);
+    return { ok: res.ok, cleared: true, usedMemoryFallback: res.usedMemoryFallback };
+  };
+
+  const clearAllDrafts = (profileId = DEFAULT_PROFILE_ID) => {
+    const res = writeMap(profileId, {});
+    return { ok: res.ok, usedMemoryFallback: res.usedMemoryFallback };
+  };
+
+  const pruneOrphans = (validProfileIds = []) => {
+    const validStorageKeys = new Set(
+      (Array.isArray(validProfileIds) ? validProfileIds : []).map((id) =>
+        getBookingFormDraftStorageKey(id),
+      ),
+    );
+    for (const memKey of [...memoryFallback.keys()]) {
+      if (memKey.startsWith(`${BOOKING_FORM_DRAFT_STORAGE_KEY_PREFIX}:`) && !validStorageKeys.has(memKey)) {
+        memoryFallback.delete(memKey);
+      }
+    }
+    if (storage && typeof storage.length === 'number' && typeof storage.key === 'function' && typeof storage.removeItem === 'function') {
+      try {
+        const toRemove = [];
+        for (let i = 0; i < storage.length; i += 1) {
+          const k = storage.key(i);
+          if (typeof k === 'string' && k.startsWith(`${BOOKING_FORM_DRAFT_STORAGE_KEY_PREFIX}:`) && !validStorageKeys.has(k)) {
+            toRemove.push(k);
+          }
+        }
+        for (const k of toRemove) {
+          storage.removeItem(k);
+        }
+      } catch {
+        // ignore storage enumeration/removal error
+      }
+    }
+  };
+
+  return {
+    loadAll: readMap,
+    getDraft,
+    hasDraft,
+    saveDraft,
+    clearDraft,
+    clearDrafts,
+    clearAllDrafts,
+    pruneOrphans,
   };
 }

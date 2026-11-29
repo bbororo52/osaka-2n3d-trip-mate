@@ -1,4 +1,4 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v14';
+const CACHE_NAME = 'osaka-trip-mate-static-v15';
 const PRECACHE_ASSETS = [
   './',
   './index.html',

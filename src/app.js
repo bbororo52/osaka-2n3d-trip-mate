@@ -47,6 +47,7 @@ import {
   computeTripBalanceReport,
   convertBudgetInputOnScopeChange,
   copyTextWithFallback,
+  createBookingFormDraftStore,
   createInitialState,
   createProfileStorageManager,
   createSpeechRecognizer,
@@ -77,6 +78,7 @@ import {
   getFlightAttachments,
   getNearbyFoodCategories,
   getNearbyFoodOptions,
+  getWizardDraftExtraPassengerCount,
   getNextTrainDepartures,
   getNowSpot,
   getOpenOverlayLayerCount,
@@ -91,6 +93,7 @@ import {
   hasConfiguredClinic,
   hasConfiguredFlightBooking,
   hasConfiguredTripPeriod,
+  hasSharedBookingData,
   hasSharedSyncChanges,
   importStateJson,
   isIgnorableBrowserError,
@@ -125,6 +128,7 @@ import {
   resolveCustomSpotMapQuery,
   resolveDecemberWeatherAdvice,
   resolveEffectiveTripData,
+  resolveBookingFormDraftKey,
   resolveNextOverlayToClose,
   resolveOfflineMapCopyPayload,
   resolveSpotView,
@@ -144,6 +148,7 @@ import {
   setVjwQrMeta,
   shiftDayTimeOffset,
   shouldInterceptOfflineMapClick,
+  shouldProtectLocalBookingsFromEmptyRemote,
   speakText,
   stopSpeech,
   toggleChecklistItem,
@@ -317,6 +322,8 @@ if (typeof window !== 'undefined') {
 }
 
 const profileStore = createProfileStorageManager(safeLocalStorage);
+const bookingDraftStore = createBookingFormDraftStore(safeLocalStorage);
+const dirtyDraftFormKeys = new Set();
 try {
   const initialLoadResult = profileStore.loadActiveState(TRIP_DATA);
   state = initialLoadResult.state;
@@ -324,6 +331,9 @@ try {
     activeProfileId: initialLoadResult.profileId,
     profiles: initialLoadResult.profiles,
   };
+  if (bookingDraftStore.hasDraft(initialLoadResult.profileId, 'booking-secrets')) {
+    showSecretEditForm = true;
+  }
   storageHealth = {
     status:
       initialLoadResult.status === 'corrupted' || initialLoadResult.status === 'unavailable'
@@ -582,12 +592,18 @@ function saveRoomCodeToBrowser(roomCode) {
   }
 }
 
-function applyRemoteSyncedState(remote) {
-  if (!remote || !remote.state) return;
+function applyRemoteSyncedState(remote, { isInitialConnect = false } = {}) {
+  if (!remote || !remote.state) return { applied: false, protectedLocal: false };
   const prevAttachments = state?.bookingAttachments || {};
-  const merged = mergeRemoteSyncState(state, remote.state, TRIP_DATA);
-  if (!hasSharedSyncChanges(state, merged, TRIP_DATA)) {
-    return;
+  const prevVjw = state?.vjwQrMeta || {};
+  const protectedLocal = Boolean(
+    isInitialConnect && shouldProtectLocalBookingsFromEmptyRemote(state, remote.state, { isInitialConnect: true }),
+  );
+  const merged = mergeRemoteSyncState(state, remote.state, TRIP_DATA, {
+    preserveLocalBookingsIfRemoteEmpty: protectedLocal,
+  });
+  if (!protectedLocal && !hasSharedSyncChanges(state, merged, TRIP_DATA)) {
+    return { applied: false, protectedLocal: false };
   }
   state = merged;
   lastUndoSnapshot = null;
@@ -646,6 +662,25 @@ function applyRemoteSyncedState(remote) {
       }
     }
   }
+  for (const vjwSlot of VJW_SLOTS) {
+    const prevMeta = prevVjw?.[vjwSlot] || null;
+    const nextMeta = state?.vjwQrMeta?.[vjwSlot] || null;
+    const changed =
+      Boolean(prevMeta) !== Boolean(nextMeta) ||
+      (prevMeta &&
+        nextMeta &&
+        (prevMeta.updatedAt !== nextMeta.updatedAt ||
+          prevMeta.fileName !== nextMeta.fileName ||
+          prevMeta.sizeBytes !== nextMeta.sizeBytes ||
+          prevMeta.dataUrl !== nextMeta.dataUrl));
+    if (changed) {
+      setVjwQrPreviewBlob(vjwSlot, null);
+      attachmentStore.remove(activeProfileId, toVjwStorageSlot(vjwSlot)).catch(() => {});
+      if (!nextMeta && imageViewerSlot === `vjw-${vjwSlot}`) {
+        imageViewerSlot = null;
+      }
+    }
+  }
   const saveResult = profileStore.saveActiveState(state);
   if (saveResult.profiles) {
     profileState = {
@@ -654,7 +689,18 @@ function applyRemoteSyncedState(remote) {
     };
   }
   render();
-  showToast('🔄 동행자가 변경한 최신 일정·지출을 반영했습니다.');
+  if (vjwModalOpen) {
+    renderVjwQrModal();
+  }
+  if (imageViewerSlot && imageViewerSlot.startsWith('vjw-')) {
+    renderImageViewerModal();
+  }
+  showToast(
+    protectedLocal
+      ? '🛡️ 서버 방의 예약 정보가 비어 있어 이 기기의 항공권·예약 정보를 보호하고 동기화 방에 반영했습니다.'
+      : '🔄 동행자가 변경한 최신 일정·지출을 반영했습니다.',
+  );
+  return { applied: true, protectedLocal };
 }
 
 function disconnectSyncRoom({ clearUrlAndStorage = true } = {}) {
@@ -692,26 +738,44 @@ function connectSyncRoom(roomCode, { pushInitialIfEmpty = false } = {}) {
   if (typeof window !== 'undefined') {
     syncHashToTab(state.activeTab, state.activeDayId);
   }
-  tripSyncClient = createTripSyncClient({
+  let isInitialConnectSync = true;
+  let needsPushAfterProtectedConnect = false;
+  const client = createTripSyncClient({
     roomCode: cleanRoom,
     endpoint: activeSyncEndpoint,
     onRemoteState(remote) {
-      applyRemoteSyncedState(remote);
+      if (tripSyncClient !== client) return;
+      const res = applyRemoteSyncedState(remote, { isInitialConnect: isInitialConnectSync });
+      if (res?.protectedLocal) {
+        needsPushAfterProtectedConnect = true;
+      }
     },
     onStatusChange(snapshot) {
+      if (tripSyncClient !== client) return;
       syncUiState = snapshot;
       renderProfileBar();
     },
   });
-  syncUiState = tripSyncClient.getStatusSnapshot();
+  tripSyncClient = client;
+  syncUiState = client.getStatusSnapshot();
   renderProfileBar();
 
-  tripSyncClient.pull().then((pullRes) => {
-    if (pullRes?.ok && pullRes.empty && pushInitialIfEmpty && tripSyncClient) {
-      tripSyncClient.push(state, TRIP_DATA);
-    }
-  });
-  tripSyncClient.startPolling(TRIP_DATA);
+  client
+    .pull()
+    .then(async (pullRes) => {
+      if (tripSyncClient !== client) return;
+      if (needsPushAfterProtectedConnect) {
+        needsPushAfterProtectedConnect = false;
+        await client.push(state, TRIP_DATA);
+        return;
+      }
+      if (pullRes?.ok && pullRes.empty && (pushInitialIfEmpty || hasSharedBookingData(state))) {
+        await client.push(state, TRIP_DATA);
+      }
+    })
+    .finally(() => {
+      isInitialConnectSync = false;
+    });
   return true;
 }
 
@@ -736,8 +800,108 @@ function buildSyncShareUrl(roomCode = activeSyncRoomCode) {
   return `${window.location.origin}${window.location.pathname}?${params.toString()}#${state.activeTab}`;
 }
 
+function getActiveDraftProfileId() {
+  return profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+}
+
+function getFormDraftKeyForElement(formEl) {
+  if (!formEl || !formEl.dataset) return '';
+  return resolveBookingFormDraftKey(formEl.dataset.form || '', formEl.dataset.slot || '');
+}
+
+function captureBookingFormFields(formEl) {
+  const fields = {};
+  if (!formEl) return fields;
+  for (const el of formEl.querySelectorAll('input[name], select[name], textarea[name]')) {
+    const name = el.getAttribute('name') || '';
+    if (!name || el.disabled || el.type === 'file' || el.type === 'hidden') continue;
+    fields[name] = String(el.value ?? '');
+  }
+  return fields;
+}
+
+function renderFormDraftNoticeHtml(draftKey) {
+  if (!draftKey) return '';
+  return `
+    <div class="form-draft-bar hidden" data-draft-status="${escapeHtml(draftKey)}" role="status" aria-live="polite">
+      <span class="small" data-draft-message>💾 자동 임시저장됨 · 새로고침해도 유지</span>
+      <button type="button" class="btn btn-sm btn-ghost" data-action="discard-form-draft" data-draft-key="${escapeHtml(draftKey)}">임시저장 비우기</button>
+    </div>
+  `;
+}
+
+function updateFormDraftNoticeEl(formEl, draftKey, { saved = false, restored = false } = {}) {
+  if (!formEl || !draftKey) return;
+  const bar = formEl.querySelector(`[data-draft-status="${escapeSelectorValue(draftKey)}"]`);
+  if (!bar) return;
+  if (!saved) {
+    bar.classList.add('hidden');
+    return;
+  }
+  const msgEl = bar.querySelector('[data-draft-message]');
+  if (msgEl) {
+    msgEl.textContent = restored
+      ? '💾 입력 중 임시저장 복원됨 · 저장 버튼을 눌러 반영하세요'
+      : '💾 자동 임시저장됨 · 새로고침해도 유지';
+  }
+  bar.classList.remove('hidden');
+}
+
+function saveBookingFormDraftFromElement(formEl) {
+  const draftKey = getFormDraftKeyForElement(formEl);
+  if (!draftKey) return { ok: false, saved: false };
+  const res = bookingDraftStore.saveDraft(getActiveDraftProfileId(), draftKey, captureBookingFormFields(formEl));
+  updateFormDraftNoticeEl(formEl, draftKey, { saved: res.saved, restored: false });
+  return res;
+}
+
+function clearBookingFormDrafts(formKeys = [], profileId = getActiveDraftProfileId()) {
+  const list = Array.isArray(formKeys) ? formKeys : [formKeys];
+  for (const k of list) {
+    dirtyDraftFormKeys.delete(k);
+  }
+  bookingDraftStore.clearDrafts(profileId, list);
+}
+
+function flushVisibleBookingFormDrafts() {
+  if (!mainEl || dirtyDraftFormKeys.size === 0) return;
+  for (const formEl of mainEl.querySelectorAll('form[data-form]')) {
+    const draftKey = getFormDraftKeyForElement(formEl);
+    if (!draftKey || !dirtyDraftFormKeys.has(draftKey)) continue;
+    saveBookingFormDraftFromElement(formEl);
+  }
+}
+
+function hydrateBookingFormDraftsInDom(rootEl) {
+  if (!rootEl) return;
+  const profileId = getActiveDraftProfileId();
+  for (const formEl of rootEl.querySelectorAll('form[data-form]')) {
+    const draftKey = getFormDraftKeyForElement(formEl);
+    if (!draftKey) continue;
+    const draft = bookingDraftStore.getDraft(profileId, draftKey);
+    if (!draft || !draft.fields) continue;
+    let restoredAny = false;
+    for (const [name, val] of Object.entries(draft.fields)) {
+      const targetEl = formEl.elements?.namedItem?.(name);
+      if (!targetEl || typeof targetEl.tagName !== 'string') continue;
+      if (targetEl.type === 'file' || targetEl.type === 'hidden') continue;
+      targetEl.value = String(val ?? '');
+      restoredAny = true;
+    }
+    if (draftKey === 'flight-cost') {
+      syncFlightCostFormInputs(formEl);
+    }
+    if (restoredAny) {
+      const parentDetails = formEl.closest('details');
+      if (parentDetails) parentDetails.open = true;
+      updateFormDraftNoticeEl(formEl, draftKey, { saved: true, restored: true });
+    }
+  }
+}
+
 function commitState(nextState, toastMsg = '', { undoable = false, skipSyncPush = false } = {}) {
-  lastUndoSnapshot = undoable ? { prevState: state } : null;
+  const prevState = state;
+  lastUndoSnapshot = undoable ? { prevState } : null;
   state = nextState;
   const saveResult = profileStore.saveActiveState(state);
   if (saveResult.profiles) {
@@ -757,7 +921,12 @@ function commitState(nextState, toastMsg = '', { undoable = false, skipSyncPush 
       bannerDismissed: false,
     };
   }
-  if (!skipSyncPush && tripSyncClient && activeSyncRoomCode) {
+  if (
+    !skipSyncPush &&
+    tripSyncClient &&
+    activeSyncRoomCode &&
+    hasSharedSyncChanges(prevState, state, TRIP_DATA)
+  ) {
     tripSyncClient.schedulePush(state, TRIP_DATA);
   }
   render();
@@ -1229,11 +1398,15 @@ function loadTesseractGlobal() {
   return tesseractLoaderPromise;
 }
 
-async function createSyncAttachmentDataUrl(blob, { isMultiFlight = false } = {}) {
+async function createSyncAttachmentDataUrl(
+  blob,
+  { isMultiFlight = false, isVjwQr = false } = {},
+) {
   if (!blob || typeof document === 'undefined' || typeof FileReader === 'undefined') return '';
-  const maxLen = isMultiFlight ? 145000 : 420000;
-  const maxEdge = isMultiFlight ? 760 : 860;
-  const directLimit = isMultiFlight ? 95 * 1024 : 240 * 1024;
+  const maxLen = isVjwQr ? 240000 : isMultiFlight ? 145000 : 420000;
+  const maxEdge = isVjwQr ? 900 : isMultiFlight ? 760 : 860;
+  const directLimit = isVjwQr ? 150 * 1024 : isMultiFlight ? 95 * 1024 : 240 * 1024;
+  const qualities = isVjwQr ? [0.82, 0.7, 0.55] : [0.65, 0.5, 0.36];
   const readAsDataUrl = (targetBlob) =>
     new Promise((resolve) => {
       try {
@@ -1270,7 +1443,7 @@ async function createSyncAttachmentDataUrl(blob, { isMultiFlight = false } = {})
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(source, 0, 0, width, height);
-    for (const q of [0.65, 0.5, 0.36]) {
+    for (const q of qualities) {
       const candidate = canvas.toDataURL('image/jpeg', q);
       if (candidate && candidate.length <= maxLen) {
         return candidate;
@@ -1543,6 +1716,7 @@ async function runBookingImageOcr(slot, targetIds = null) {
 
 function resetTransientUiForProfileSwitch() {
   lastUndoSnapshot = null;
+  dirtyDraftFormKeys.clear();
   editingExpenseId = null;
   basicInfoSheetOpen = false;
   planBSheetSpotId = null;
@@ -1647,7 +1821,7 @@ function renderProfileBar() {
       `;
     }
     const statusLabelMap = {
-      synced: `🟢 ${syncCount}명 자동 동기화 중`,
+      synced: `🟢 ${syncCount}명 동기화 연결됨`,
       syncing: '🔄 동기화 중...',
       offline: '📴 오프라인 대기 중',
       unsupported: 'ℹ️ 공유 서버 연결 시 동행자 실시간 반영',
@@ -1674,7 +1848,7 @@ function renderProfileBar() {
       <div class="sync-bar" aria-label="동행자 ${syncCount}명 실시간 동기화 상태">
         <div class="sync-status-wrap">
           <span class="sync-status-pill ${pillClass}">${escapeHtml(statusText)}</span>
-          <span class="small muted">방 ${escapeHtml(roomShort)} · 개인 준비물 제외 (VJW·지갑은 내 폰 전용)</span>
+          <span class="small muted">방 ${escapeHtml(roomShort)} · 저장·복귀·수동 맞춤 시 동기화 (개인 준비물·지갑 제외 · VJW QR 공유)</span>
           ${syncUiState.message && syncUiState.status !== 'synced' ? `<span class="small muted">(${escapeHtml(syncUiState.message)})</span>` : ''}
         </div>
         <div class="sync-bar-actions">
@@ -2970,7 +3144,10 @@ function renderQuickOnboardingCard(summaryData) {
     const acc = state?.accommodation || {};
     const tickets = Array.isArray(state?.flightTickets) ? state.flightTickets : [];
     const travelerGoal = Math.max(1, Number(state?.settings?.travelerCount || 3));
-    const rowCount = Math.min(12, Math.max(travelerGoal, tickets.length, 1) + wizardPassengerExtraRows);
+    const wizDraft = bookingDraftStore.getDraft(getActiveDraftProfileId(), 'wizard-flight-setup');
+    const basePaxRows = Math.max(travelerGoal, tickets.length, 1);
+    const draftExtraRows = getWizardDraftExtraPassengerCount(wizDraft?.fields, basePaxRows);
+    const rowCount = Math.min(12, basePaxRows + Math.max(wizardPassengerExtraRows, draftExtraRows));
     const flightAtts = getFlightAttachments(state);
     const flightOcr = ocrUiState.flight || { status: 'idle', progress: 0, message: '', parsed: null };
     const paxRowsHtml = Array.from({ length: rowCount }, (_, i) => {
@@ -3054,6 +3231,7 @@ function renderQuickOnboardingCard(summaryData) {
         </div>
 
         <form class="list-stack" data-form="wizard-flight-setup">
+          ${renderFormDraftNoticeHtml('wizard-flight-setup')}
           <div class="wizard-step-box">
             <strong class="small">🛫 직접 입력 · 출도착 공항 및 항공편</strong>
             <div class="form-grid">
@@ -4457,6 +4635,7 @@ function renderBookingAttachmentPanel(slot) {
         <summary class="inline-details-summary">📋 예약 문자·메일 붙여넣기 자동추출 (오프라인 가능)</summary>
         <div class="inline-details-body">
           <form class="list-stack" data-form="paste-booking-parse" data-slot="${escapeHtml(slot)}" style="margin-top:8px;">
+            ${renderFormDraftNoticeHtml(`paste-booking-parse:${slot}`)}
             <textarea name="rawText" class="textarea" rows="3" placeholder="${escapeHtml(pastePlaceholder)}"></textarea>
             <div style="display:flex;justify-content:flex-end;">
               <button type="submit" class="btn btn-sm btn-soft">✨ 텍스트에서 예약정보 추출</button>
@@ -4799,6 +4978,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         <summary class="inline-details-summary">✈️ 항공기 편명 · 출도착 공항 · 시각 직접 수정</summary>
         <div class="inline-details-body">
           <form class="form-grid" data-form="flight-booking-edit" style="margin-top:8px;">
+            ${renderFormDraftNoticeHtml('flight-booking-edit')}
             <label class="field-label">
               출발 공항 (한국)
               <select name="depAirport" class="select">
@@ -4878,6 +5058,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         </span>
       </div>
       <form class="form-grid" data-form="flight-cost">
+        ${renderFormDraftNoticeHtml('flight-cost')}
         ${renderFlightCostEditorSection('flight-cost', {
           travelerCount: Number(state.settings.travelerCount || 3),
           krwPer100: Math.round(Number(state.settings.exchangeRate || 9.2) * 100),
@@ -4943,6 +5124,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           <summary class="inline-details-summary">➕ 동행인 항공권 개별 추가</summary>
           <div class="inline-details-body">
             <form class="form-grid" data-form="add-flight-ticket" style="margin-top:8px;">
+              ${renderFormDraftNoticeHtml('add-flight-ticket')}
               <label class="field-label">
                 탑승객 영문명 (필수)
                 <input type="text" name="passengerName" class="input" placeholder="예: KIM/MINSU" required />
@@ -4975,6 +5157,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         showSecretEditForm
           ? `
             <form class="form-grid" data-form="booking-secrets" style="margin-top:12px;">
+              ${renderFormDraftNoticeHtml('booking-secrets')}
               <label class="field-label">
                 대표 탑승객 영문명
                 <input type="text" name="passengerName" class="input" placeholder="여권 영문명" value="${escapeHtml(secrets.passengerName)}" />
@@ -5035,6 +5218,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         <div class="inline-details-body">
           <div class="rec-grid">${recAccCards}</div>
           <form class="form-grid" data-form="accommodation">
+            ${renderFormDraftNoticeHtml('accommodation')}
             <label class="field-label">
               숙소명
               <input type="text" name="name" class="input" placeholder="예: 헨나 호텔 오사카 난바 또는 미마루 난바" value="${escapeHtml(acc.name || '')}" />
@@ -5105,6 +5289,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           <div class="rec-grid">${recClinicCards}</div>
 
           <form class="form-grid" data-form="clinic-booking">
+            ${renderFormDraftNoticeHtml('clinic-booking')}
             <label class="field-label">
               예약 확정 병원명
               <input type="text" name="name" class="input" placeholder="예약한 병원 이름 입력" value="${escapeHtml(clinic.name || '')}" />
@@ -6189,7 +6374,7 @@ function renderImageViewerModal() {
 
   if (isVjw) {
     meta = state?.vjwQrMeta?.[vjwKey] || null;
-    previewUrl = vjwPreviewUrls[vjwKey] || '';
+    previewUrl = vjwPreviewUrls[vjwKey] || meta?.dataUrl || '';
     title = vjwKey === 'customs' ? '🪪 VJW 세관신고 QR' : '🪪 VJW 입국심사 QR';
   } else if (slot === 'flight') {
     const list = getFlightAttachments(state);
@@ -6258,7 +6443,7 @@ function renderVjwQrModal() {
   const slot = activeVjwSlot === 'customs' ? 'customs' : 'immigration';
   const storageSlot = toVjwStorageSlot(slot);
   const meta = state?.vjwQrMeta?.[slot] || null;
-  const previewUrl = vjwPreviewUrls[slot] || '';
+  const previewUrl = vjwPreviewUrls[slot] || meta?.dataUrl || '';
   const slotTitle = slot === 'customs' ? '세관신고 QR (노란/파란 QR)' : '입국심사 QR';
   const metaDesc = meta
     ? [meta.fileName, formatAttachmentByteSize(meta.sizeBytes)].filter(Boolean).join(' · ')
@@ -6883,6 +7068,8 @@ function render() {
       pendingOpenDetailsKeys.clear();
     }
 
+    hydrateBookingFormDraftsInDom(mainEl);
+
     if (shouldPreserveScroll) {
       const nextAnchorEl = anchorSelector ? mainEl.querySelector(anchorSelector) : null;
       const nextAnchorTop = nextAnchorEl ? nextAnchorEl.getBoundingClientRect().top : null;
@@ -7455,6 +7642,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'add-wizard-passenger-row') {
+    flushVisibleBookingFormDrafts();
     wizardPassengerExtraRows = Math.min(9, wizardPassengerExtraRows + 1);
     render();
     return;
@@ -7524,6 +7712,12 @@ document.addEventListener('click', (event) => {
         keepFlightWizardOpen = true;
       }
       const nextState = applyParsedFlightBooking(state, parsed);
+      clearBookingFormDrafts([
+        'wizard-flight-setup',
+        'flight-booking-edit',
+        'booking-secrets',
+        'paste-booking-parse:flight',
+      ]);
       ocrUiState.flight = {
         status: 'done',
         progress: 100,
@@ -7534,6 +7728,7 @@ document.addEventListener('click', (event) => {
       commitState(nextState, '항공 예약정보를 자동 입력하고 기간을 연동했습니다.');
     } else if (slot === 'accommodation') {
       const nextState = applyParsedAccommodationBooking(state, parsed);
+      clearBookingFormDrafts(['accommodation', 'paste-booking-parse:accommodation']);
       ocrUiState.accommodation = {
         status: 'done',
         progress: 100,
@@ -7544,6 +7739,7 @@ document.addEventListener('click', (event) => {
       commitState(nextState, '숙소 정보를 자동 입력해 일정·동선에 연동했습니다.');
     } else {
       const nextState = applyParsedClinicBooking(state, parsed);
+      clearBookingFormDrafts(['clinic-booking', 'paste-booking-parse:clinic']);
       ocrUiState.clinic = {
         status: 'done',
         progress: 100,
@@ -7584,7 +7780,21 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'clear-flight-cost') {
+    clearBookingFormDrafts(['flight-cost']);
     commitState(updateSettings(state, { flightCostKrw: 0 }), '항공권 금액을 0원으로 초기화했습니다.');
+    return;
+  }
+
+  if (action === 'discard-form-draft') {
+    const draftKey = actionEl.dataset.draftKey || '';
+    if (draftKey) {
+      clearBookingFormDrafts([draftKey]);
+      if (draftKey === 'wizard-flight-setup') {
+        wizardPassengerExtraRows = 0;
+      }
+      render();
+      showToast('임시저장 입력 내용을 비우고 저장된 값으로 되돌렸습니다.');
+    }
     return;
   }
 
@@ -7795,17 +8005,10 @@ document.addEventListener('click', (event) => {
       syncOverlayHistoryGuard();
       return;
     }
-    const wf = document.querySelector('form[data-form="wizard-flight-setup"]');
-    if (wf) {
-      for (const el of wf.querySelectorAll('input, select')) {
-        if (el.tagName === 'SELECT') {
-          el.value = '';
-        } else if (el.type === 'date' || el.type === 'time' || el.type === 'text') {
-          el.value = '';
-        }
-      }
-    }
+    clearBookingFormDrafts(['wizard-flight-setup']);
+    wizardPassengerExtraRows = 0;
     ocrUiState.flight = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
+    render();
     showToast('위저드 입력 칸을 비웠습니다.');
     return;
   }
@@ -8495,6 +8698,7 @@ document.addEventListener('click', (event) => {
   if (action === 'apply-rec-acc') {
     const rec = (TRIP_DATA.recommendedAccommodations || []).find((item) => item.id === actionEl.dataset.recId);
     if (rec) {
+      clearBookingFormDrafts(['accommodation']);
       commitState(applyRecommendedAccommodation(state, rec), `${rec.name} 정보를 숙소 폼에 적용했습니다.`);
     }
     return;
@@ -8503,6 +8707,7 @@ document.addEventListener('click', (event) => {
   if (action === 'apply-rec-clinic') {
     const rec = (TRIP_DATA.recommendedClinics || []).find((item) => item.id === actionEl.dataset.recId);
     if (rec) {
+      clearBookingFormDrafts(['clinic-booking']);
       commitState(applyRecommendedClinic(state, rec), `${rec.name} 정보를 병원 폼에 입력했습니다.`);
     }
     return;
@@ -8651,6 +8856,17 @@ document.addEventListener('click', (event) => {
     }
     if (scope === 'flight') {
       clearFlightAttachmentsFromDevice(activeProfileId);
+      clearBookingFormDrafts(
+        [
+          'wizard-flight-setup',
+          'flight-booking-edit',
+          'add-flight-ticket',
+          'booking-secrets',
+          'flight-cost',
+          'paste-booking-parse:flight',
+        ],
+        activeProfileId,
+      );
       wizardPassengerExtraRows = 0;
       showSecretEditForm = false;
       syncOverlayHistoryGuard();
@@ -8664,6 +8880,7 @@ document.addEventListener('click', (event) => {
     }
     if (scope === 'accommodation') {
       clearAttachmentPreviewMemory('accommodation');
+      clearBookingFormDrafts(['accommodation', 'paste-booking-parse:accommodation'], activeProfileId);
       attachmentStore.remove(activeProfileId, 'accommodation').catch(() => {});
       ocrUiState.accommodation = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
       if (imageViewerSlot === 'accommodation') {
@@ -8683,6 +8900,7 @@ document.addEventListener('click', (event) => {
     }
     if (scope === 'clinic') {
       clearAttachmentPreviewMemory('clinic');
+      clearBookingFormDrafts(['clinic-booking', 'paste-booking-parse:clinic'], activeProfileId);
       attachmentStore.remove(activeProfileId, 'clinic').catch(() => {});
       ocrUiState.clinic = { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' };
       if (imageViewerSlot === 'clinic') {
@@ -8708,6 +8926,8 @@ document.addEventListener('click', (event) => {
     }
     if (scope === 'bookings') {
       clearFlightAttachmentsFromDevice(activeProfileId);
+      dirtyDraftFormKeys.clear();
+      bookingDraftStore.clearAllDrafts(activeProfileId);
       clearAttachmentPreviewMemory('accommodation');
       clearAttachmentPreviewMemory('clinic');
       attachmentStore.remove(activeProfileId, 'accommodation').catch(() => {});
@@ -8769,6 +8989,8 @@ document.addEventListener('click', (event) => {
       .catch(() => {});
     showSecretEditForm = false;
     pendingScrollAnchorSelector = null;
+    dirtyDraftFormKeys.clear();
+    bookingDraftStore.clearAllDrafts(activeProfileId);
     profileStore.clearActiveProfile();
     syncOverlayHistoryGuard();
     commitState(resetTripState(TRIP_DATA), '현재 사람 프로필의 모든 여행 기록과 첨부 이미지를 초기화했습니다.');
@@ -8784,6 +9006,7 @@ document.addEventListener('click', (event) => {
   if (action === 'switch-profile') {
     const targetId = actionEl.dataset.profileId || '';
     if (!targetId || targetId === profileState.activeProfileId) return;
+    flushVisibleBookingFormDrafts();
     const prevSaveRes = profileStore.saveActiveState(state);
     const res = profileStore.switchProfile(targetId, TRIP_DATA);
     if (!res.ok) {
@@ -8798,6 +9021,9 @@ document.addEventListener('click', (event) => {
       activeProfileId: res.profileId,
       profiles: res.profiles,
     };
+    if (bookingDraftStore.hasDraft(res.profileId, 'booking-secrets')) {
+      showSecretEditForm = true;
+    }
     storageHealth = resolveProfileTransitionStorageHealth({
       prevHealth,
       saveRes: prevSaveRes,
@@ -8833,6 +9059,11 @@ document.addEventListener('click', (event) => {
       metaUsedMemoryFallback: res.metaUsedMemoryFallback,
     });
     const validProfileIds = (res.profiles || []).map((p) => p.id);
+    bookingDraftStore.clearAllDrafts(targetId);
+    bookingDraftStore.pruneOrphans(validProfileIds);
+    if (bookingDraftStore.hasDraft(res.activeProfileId, 'booking-secrets')) {
+      showSecretEditForm = true;
+    }
     attachmentStore
       .removeByProfile(targetId)
       .then(() => attachmentStore.pruneOrphans(validProfileIds))
@@ -9000,6 +9231,7 @@ document.addEventListener('submit', (event) => {
   if (formType === 'flight-cost') {
     const flightConv = syncFlightCostFormInputs(form);
     const flightCostKrw = flightConv ? flightConv.totalKrw : Number(formData.get('flightCostKrw'));
+    clearBookingFormDrafts(['flight-cost']);
     commitState(
       updateSettings(state, { flightCostKrw }),
       flightCostKrw > 0 ? '항공권 금액을 저장해 예산·정산에 반영했습니다.' : '항공권 금액을 0원으로 저장했습니다.',
@@ -9101,6 +9333,7 @@ document.addEventListener('submit', (event) => {
           ? parseAccommodationBookingText(rawText)
           : parseClinicBookingText(rawText);
     if (parsed.matchedFields.length > 0) {
+      clearBookingFormDrafts([`paste-booking-parse:${slot}`]);
       ocrUiState[slot] = {
         status: 'done',
         progress: 100,
@@ -9178,6 +9411,7 @@ document.addEventListener('submit', (event) => {
     nextState = dismissQuickGuide(nextState, true);
     wizardPassengerExtraRows = 0;
     keepFlightWizardOpen = false;
+    clearBookingFormDrafts(['wizard-flight-setup', 'flight-booking-edit']);
     const dest = resolveTripDestination(nextState);
     commitState(nextState, `✈️ ${dest.cityLabel} 항공기·동행인·숙소 일정을 자동으로 잡았습니다.`);
     return;
@@ -9197,6 +9431,7 @@ document.addEventListener('submit', (event) => {
       inboundDepTime: String(formData.get('inboundDepTime') || ''),
       inboundArrTime: String(formData.get('inboundArrTime') || ''),
     });
+    clearBookingFormDrafts(['flight-booking-edit', 'wizard-flight-setup']);
     const dest = resolveTripDestination(nextState);
     commitState(nextState, `✈️ 항공편을 저장해 ${dest.cityLabel} 일정을 자동 갱신했습니다.`);
     return;
@@ -9210,6 +9445,7 @@ document.addEventListener('submit', (event) => {
       airlineRef: String(formData.get('airlineRef') || ''),
       seatNo: String(formData.get('seatNo') || ''),
     });
+    clearBookingFormDrafts(['add-flight-ticket']);
     form.reset();
     commitState(nextState, '👥 동행인 항공권을 추가하고 공유 목록에 반영했습니다.');
     return;
@@ -9217,6 +9453,7 @@ document.addEventListener('submit', (event) => {
 
   if (formType === 'booking-secrets') {
     showSecretEditForm = false;
+    clearBookingFormDrafts(['booking-secrets']);
     commitState(
       updateBookingSecrets(state, {
         passengerName: String(formData.get('passengerName') || ''),
@@ -9250,6 +9487,7 @@ document.addEventListener('submit', (event) => {
         });
       }
     }
+    clearBookingFormDrafts(['accommodation']);
     commitState(nextState, '숙소 정보를 저장해 일정·동선에 반영했습니다.');
     return;
   }
@@ -9270,6 +9508,7 @@ document.addEventListener('submit', (event) => {
         nextState = applyParsedClinicBooking(nextState, { visitDate: hint.visitDate });
       }
     }
+    clearBookingFormDrafts(['clinic-booking']);
     commitState(nextState, '병원 예약 정보를 저장해 일정·동선에 반영했습니다.');
     return;
   }
@@ -9384,6 +9623,7 @@ document.addEventListener('change', (event) => {
         const storageSlot = toVjwStorageSlot(vjwSlot);
         await attachmentStore.set(activeProfileId, storageSlot, blob);
         setVjwQrPreviewBlob(vjwSlot, blob);
+        const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isVjwQr: true });
         const meta = {
           fileName: file.name || `vjw-${vjwSlot}.jpg`,
           mimeType: blob.type || 'image/jpeg',
@@ -9391,8 +9631,14 @@ document.addEventListener('change', (event) => {
           width,
           height,
           updatedAt: Date.now(),
+          ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
         };
-        commitState(setVjwQrMeta(state, vjwSlot, meta), '🪪 VJW QR 이미지를 이 기기에 안전하게 저장했습니다.');
+        commitState(
+          setVjwQrMeta(state, vjwSlot, meta),
+          sharedDataUrl
+            ? '🪪 VJW QR 이미지를 저장하고 동행 방과 공유했습니다.'
+            : '🪪 VJW QR 이미지를 이 기기에 안전하게 저장했습니다.',
+        );
         renderVjwQrModal();
       })
       .catch((err) => {
@@ -9573,6 +9819,14 @@ document.addEventListener('change', (event) => {
       .catch((err) => {
         showToast(err instanceof Error ? err.message : '백업 파일을 읽지 못했습니다.');
       });
+    return;
+  }
+
+  const draftForm = event.target?.closest?.('form[data-form]');
+  const draftKey = getFormDraftKeyForElement(draftForm);
+  if (draftForm && draftKey) {
+    dirtyDraftFormKeys.add(draftKey);
+    saveBookingFormDraftFromElement(draftForm);
   }
 });
 
@@ -9699,7 +9953,19 @@ document.addEventListener('input', (event) => {
       syncFlightCostFormInputs(budgetSettingsForm);
     }
   }
+
+  const draftForm = event.target?.closest?.('form[data-form]');
+  const draftKey = getFormDraftKeyForElement(draftForm);
+  if (draftForm && draftKey) {
+    dirtyDraftFormKeys.add(draftKey);
+    saveBookingFormDraftFromElement(draftForm);
+  }
 });
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushVisibleBookingFormDrafts);
+  window.addEventListener('beforeunload', flushVisibleBookingFormDrafts);
+}
 
 document.addEventListener('keydown', (event) => {
   if (
@@ -10034,10 +10300,15 @@ if (typeof window !== 'undefined') {
     showToast('오프라인 상태입니다. 저장된 일정은 계속 사용하며 지도 클릭 시 주소가 자동 복사됩니다.');
   });
 
+  let lastVisibilitySyncAt = 0;
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && tripSyncClient && !isOffline) {
-        tripSyncClient.pull();
+        const now = Date.now();
+        if (now - lastVisibilitySyncAt >= 3000) {
+          lastVisibilitySyncAt = now;
+          tripSyncClient.flushPending(TRIP_DATA, { silent: true });
+        }
       }
     });
   }
