@@ -1,5 +1,6 @@
 import {
   FOOD_CATEGORIES,
+  SCHEDULE_HERO_PHOTOS,
   SIGHTSEEING_CATEGORIES,
   TRIP_DATA,
   ZONE_LABELS,
@@ -41,9 +42,11 @@ import {
   clearTripBasicInfo,
   clearVjwQrMeta,
   completeSpotAtTime,
+  computeAccommodationNights,
   computeBudgetConversion,
   computeChecklistProgress,
   computeClinicChecklistProgress,
+  computeDay3DepartureCountdown,
   computeFormattedNumericCursor,
   computeOptimalYenPayment,
   computeOverlayHistoryTransition,
@@ -2089,13 +2092,53 @@ function buildTripHeaderSummaryData(summary) {
   return { eyebrowText, titleText, chipsHtml };
 }
 
+let scheduleHeroSlideIndex = 0;
+let scheduleHeroTimerId = null;
+
+function syncScheduleHeroRotation() {
+  if (typeof window === 'undefined') return;
+  if (scheduleHeroTimerId !== null) {
+    window.clearInterval(scheduleHeroTimerId);
+    scheduleHeroTimerId = null;
+  }
+  if (
+    state.activeTab !== 'schedule' ||
+    isOffline ||
+    prefersReducedMotion() ||
+    !Array.isArray(SCHEDULE_HERO_PHOTOS) ||
+    SCHEDULE_HERO_PHOTOS.length <= 1
+  ) {
+    return;
+  }
+  scheduleHeroTimerId = window.setInterval(() => {
+    if (document.hidden || state.activeTab !== 'schedule' || !mainEl) return;
+    const slides = mainEl.querySelectorAll('.schedule-hero-slide');
+    if (slides.length <= 1) return;
+    scheduleHeroSlideIndex = (scheduleHeroSlideIndex + 1) % slides.length;
+    slides.forEach((el, idx) => {
+      el.classList.toggle('is-active', idx === scheduleHeroSlideIndex);
+    });
+  }, 6000);
+}
+
 function renderScheduleTopSummaryHtml(summary) {
   const { eyebrowText, titleText, chipsHtml } = buildTripHeaderSummaryData(summary);
+  const slidesHtml =
+    !isOffline && Array.isArray(SCHEDULE_HERO_PHOTOS)
+      ? SCHEDULE_HERO_PHOTOS.map(
+          (photo, idx) =>
+            `<img class="schedule-hero-slide ${idx === scheduleHeroSlideIndex % SCHEDULE_HERO_PHOTOS.length ? 'is-active' : ''}" src="${escapeHtml(photo.url)}" alt="" loading="${idx === 0 ? 'eager' : 'lazy'}" decoding="async" referrerpolicy="no-referrer" />`,
+        ).join('')
+      : '';
   return `
-    <section class="schedule-top-summary" data-section-key="schedule-top-summary" aria-label="여행 요약 및 현황">
-      <p class="header-eyebrow">${escapeHtml(eyebrowText)}</p>
-      <h2 class="header-title">${escapeHtml(titleText)}</h2>
-      <div class="header-chips" aria-live="polite">${chipsHtml}</div>
+    <section class="schedule-top-summary" data-hero-bg="1" data-section-key="schedule-top-summary" aria-label="여행 요약 및 현황">
+      <div class="schedule-hero-backdrop" aria-hidden="true">${slidesHtml}</div>
+      <div class="schedule-hero-fade" aria-hidden="true"></div>
+      <div class="schedule-hero-content">
+        <p class="header-eyebrow">${escapeHtml(eyebrowText)}</p>
+        <h2 class="header-title">${escapeHtml(titleText)}</h2>
+        <div class="header-chips" aria-live="polite">${chipsHtml}</div>
+      </div>
     </section>
   `;
 }
@@ -3254,13 +3297,10 @@ function renderScheduleTab(summary) {
   const day3DeadlineBanner = (() => {
     if (currentDay.id !== 'day3') return '';
     const dest = activeData?.destination || resolveTripDestination(state);
-    const inb = activeData?.flights?.inbound || TRIP_DATA.flights.inbound;
-    const deadlineTime = airportMoveResolved?.deadlineTime || airportMoveResolved?.effectiveTime || '11:30';
-    const depHub = dest.isOsaka ? '난카이 난바역' : dest.zoneLabel || '도심 출발역';
-    const depAirportLabel = inb?.depAirport || dest.airportName || '출발 공항';
-    const inbFlightSummary = [inb?.airline, inb?.flightNo].filter(Boolean).join(' ');
-    const mapQuery = dest.isOsaka ? 'Nankai Namba Station Osaka' : depAirportLabel;
-    const mapBtnLabel = dest.isOsaka ? '📍 난카이 난바역 길찾기' : `📍 ${depAirportLabel} 길찾기`;
+    const countdown = computeDay3DepartureCountdown(state, activeData);
+    const inbFlightSummary = [countdown.airline, countdown.flightNo].filter(Boolean).join(' ');
+    const mapQuery = dest.isOsaka ? 'Nankai Namba Station Osaka' : countdown.airportLabel;
+    const mapBtnLabel = dest.isOsaka ? '📍 난카이 난바역 길찾기' : `📍 ${countdown.airportLabel} 길찾기`;
     const mapLinkAttrs = dest.isOsaka
       ? renderMapLinkAttributes({
           name: '난카이 난바역 (南海なんば駅)',
@@ -3269,19 +3309,37 @@ function renderScheduleTab(summary) {
           area: '난바',
         })
       : renderMapLinkAttributes({
-          name: depAirportLabel,
+          name: countdown.airportLabel,
           mapQuery,
           area: dest.cityLabel,
         });
 
     return `
-      <section class="day3-deadline-hero" aria-label="출국 역산 데드라인 안내">
-        <strong>⏰ Day 3 출국 데드라인 · ${escapeHtml(deadlineTime)} ${escapeHtml(depHub)} 출발 필수</strong>
-        <div class="small">${escapeHtml(inb?.depTime || '14:50')} ${escapeHtml(depAirportLabel)} 출발${inbFlightSummary ? `(${escapeHtml(inbFlightSummary)})` : ''} 기준입니다. 출발 15분 전까지 코인라커·수하물을 정리하고 ${escapeHtml(depHub)}에서 공항으로 이동하세요.</div>
+      <section class="day3-deadline-hero day3-departure-countdown-card" aria-label="출국 역산 데드라인 안내">
+        <strong>⏰ Day 3 출국 시간 역산 · ${escapeHtml(countdown.cityDepartDeadline)} 시내 출발</strong>
+        <div class="small">${escapeHtml(countdown.flightDepTime)} ${escapeHtml(countdown.airportLabel)} 출발${inbFlightSummary ? ` (${escapeHtml(inbFlightSummary)})` : ''} 기준${countdown.isUserFlightConfigured ? '' : ' (항공권 입력 시 자동 갱신)'}</div>
+        <div class="day3-countdown-grid">
+          <div class="day3-countdown-step is-primary">
+            <span class="day3-countdown-label">시내 출발 데드라인</span>
+            <strong class="day3-countdown-time">${escapeHtml(countdown.cityDepartDeadline)}</strong>
+            <span class="day3-countdown-sub">${escapeHtml(countdown.hubLabel)} (${countdown.transitMin}분)</span>
+          </div>
+          <div class="day3-countdown-step">
+            <span class="day3-countdown-label">공항 도착 권장</span>
+            <strong class="day3-countdown-time">${escapeHtml(countdown.airportArriveTime)}</strong>
+            <span class="day3-countdown-sub">출발 2시간 30분 전</span>
+          </div>
+          <div class="day3-countdown-step">
+            <span class="day3-countdown-label">귀국편 출발</span>
+            <strong class="day3-countdown-time">${escapeHtml(countdown.flightDepTime)}</strong>
+            <span class="day3-countdown-sub">${escapeHtml(countdown.flightNo || countdown.airportLabel)}</span>
+          </div>
+        </div>
+        <div class="small muted">🧳 코인라커·수하물 정리는 ${escapeHtml(countdown.baggagePrepTime)}까지 마치면 여유롭게 이동할 수 있어요.</div>
         ${airportTransitHtml}
         <div class="input-row">
           <a class="btn btn-sm btn-primary" href="${escapeHtml(buildGoogleMapsUrl(mapQuery))}" ${mapLinkAttrs} target="_blank" rel="noopener noreferrer">${escapeHtml(mapBtnLabel)}</a>
-          <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">✈️ 항공·수하물 확인</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">✈️ 항공권 시각 수정</button>
         </div>
       </section>
     `;
@@ -4985,6 +5043,30 @@ function renderBudgetTab(summary) {
         }
       </div>
 
+      <div class="budget-flight-summary budget-accommodation-summary">
+        ${
+          summary.accommodationCostKrw > 0
+            ? `
+              <div>
+                <strong class="small">🏨 숙소 반영됨 (${summary.accommodationNights}박): ${formatKrw(summary.accommodationCostKrw)}</strong>
+                <div class="small muted">1박 ${
+                  summary.accommodationNightlyCurrency === 'JPY'
+                    ? formatJpy(summary.accommodationNightlyCost)
+                    : formatKrw(summary.accommodationNightlyCost)
+                } × ${summary.accommodationNights}박 · 약 ${formatJpy(summary.accommodationCostJpy)} · 1인 ${formatKrw(summary.perPerson.accommodationKrw)}</div>
+              </div>
+              <button type="button" class="btn btn-sm btn-soft" data-action="open-basic-info-sheet">수정</button>
+            `
+            : `
+              <div>
+                <strong class="small">🏨 숙소 1박 비용 미입력</strong>
+                <div class="small muted">숙소 정보에 1박 비용 입력 시 ${summary.accommodationNights}박 총액이 예산에서 자동 차감됩니다</div>
+              </div>
+              <button type="button" class="btn btn-sm btn-soft" data-action="open-basic-info-sheet">숙소 입력</button>
+            `
+        }
+      </div>
+
       ${
         summary.taxFreeSummary && summary.taxFreeSummary.shoppingTotalJpy > 0
           ? `
@@ -5211,6 +5293,19 @@ function renderOcrParsedPreviewHtml(slot, parsed) {
     if (parsed.address) rows.push({ label: '숙소 주소', value: parsed.address });
     if (parsed.checkIn) rows.push({ label: '체크인', value: parsed.checkIn });
     if (parsed.checkOut) rows.push({ label: '체크아웃', value: parsed.checkOut });
+    if (Number(parsed.nightlyCost) > 0) {
+      rows.push({
+        label: '1박 숙소 비용',
+        value: parsed.nightlyCostCurrency === 'JPY' ? formatJpy(parsed.nightlyCost) : formatKrw(parsed.nightlyCost),
+      });
+    }
+    if (Number(parsed.totalCost) > 0) {
+      const totalCur = parsed.totalCostCurrency || parsed.nightlyCostCurrency;
+      rows.push({
+        label: parsed.nights ? `총 숙박비 (${parsed.nights}박)` : '총 숙박비',
+        value: totalCur === 'JPY' ? formatJpy(parsed.totalCost) : formatKrw(parsed.totalCost),
+      });
+    }
     if (parsed.startDate) rows.push({ label: '연동 여행 시작일', value: parsed.startDate });
     if (parsed.endDate) rows.push({ label: '연동 여행 종료일', value: parsed.endDate });
     if (parsed.memo) rows.push({ label: '숙소 메모', value: parsed.memo });
@@ -5793,8 +5888,15 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     secretSummaryParts.length > 0
       ? secretSummaryParts.join(' · ')
       : '예약번호·동행인 항공권·e-티켓 이미지를 입력해 함께 공유하세요.';
+  const accNights = computeAccommodationNights(state, activeData);
+  const accNightly = Number(acc.nightlyCost || 0);
+  const accNightlyCurrency = acc.nightlyCostCurrency === 'JPY' ? 'JPY' : 'KRW';
+  const accCostPart =
+    accNightly > 0
+      ? `1박 ${accNightlyCurrency === 'JPY' ? formatJpy(accNightly) : formatKrw(accNightly)} × ${accNights}박`
+      : '';
   const accSummarySub = accConfigured
-    ? [acc.area, acc.checkIn && acc.checkOut ? `${acc.checkIn} ~ ${acc.checkOut}` : acc.checkIn || acc.checkOut]
+    ? [acc.area, acc.checkIn && acc.checkOut ? `${acc.checkIn} ~ ${acc.checkOut}` : acc.checkIn || acc.checkOut, accCostPart]
         .filter(Boolean)
         .join(' · ') || '일정·동선에 자동 반영되었습니다.'
     : '숙소 정보 또는 예약 이미지를 입력하면 Day 1 체크인·동선이 자동 구성됩니다.';
@@ -6172,6 +6274,18 @@ function renderTransitPassComparisonCard(tripData, currentState) {
               체크아웃 예정
               <input type="text" name="checkOut" class="input" placeholder="예: 2026-12-10 10:00" value="${escapeHtml(acc.checkOut || '')}" />
             </label>
+            <label class="field-label">
+              1박 숙소 비용
+              <input type="number" name="nightlyCost" class="input" min="0" step="1" placeholder="예: 180000 (원) 또는 20000 (엔)" value="${accNightly > 0 ? accNightly : ''}" />
+            </label>
+            <label class="field-label">
+              비용 통화
+              <select name="nightlyCostCurrency" class="select">
+                <option value="KRW" ${accNightlyCurrency !== 'JPY' ? 'selected' : ''}>원 (KRW)</option>
+                <option value="JPY" ${accNightlyCurrency === 'JPY' ? 'selected' : ''}>엔 (JPY)</option>
+              </select>
+            </label>
+            <div class="small muted" style="grid-column:1 / -1;">💡 1박 비용 입력 시 ${accNights}박 총액이 예산·남은 금액에서 자동 차감됩니다.</div>
             <label class="field-label">
               숙소 메모 (냉장고·보관·비밀번호)
               <textarea name="memo" class="input note-textarea" rows="2" placeholder="냉장고 전원·수하물 보관 등 (Enter 줄넘김 · Ctrl+Enter 저장)">${escapeHtml(acc.memo || '')}</textarea>
@@ -7050,9 +7164,12 @@ function renderBasicInfoSheet({ force = false } = {}) {
   const ratePer100 = Math.round(Number(state.settings.exchangeRate || 9.2) * 100);
   const companions = Array.isArray(state.settings.companionNames) ? state.settings.companionNames : [];
   const periodVal = state.tripPeriod || {};
+  const accNights = computeAccommodationNights(state, getActiveTripData());
+  const accNightly = Number(state.accommodation?.nightlyCost || 0);
+  const accNightlyCurrency = state.accommodation?.nightlyCostCurrency === 'JPY' ? 'JPY' : 'KRW';
 
   basicInfoSheetBodyEl.innerHTML = `
-    <p class="small muted" style="margin:0;">여행 기간·인원·환율·예산·항공권 금액·동행자 이름을 변경하면 모든 탭에 즉시 반영됩니다.</p>
+    <p class="small muted" style="margin:0;">여행 기간·인원·환율·예산·항공권·숙소 1박 비용·동행자 이름을 변경하면 모든 탭에 즉시 반영됩니다.</p>
     <form class="form-grid" data-form="basic-info-sheet">
       ${renderFormDraftNoticeHtml('basic-info-sheet')}
       <label class="field-label">
@@ -7082,6 +7199,17 @@ function renderBasicInfoSheet({ force = false } = {}) {
         krwPer100: ratePer100,
         flightCostKrw: state.settings.flightCostKrw,
       })}
+      <label class="field-label">
+        숙소 1박 비용 (${accNights}박 자동 차감)
+        <input type="number" name="accommodationNightlyCost" class="input" min="0" step="1" placeholder="예: 180000 (원) 또는 20000 (엔)" value="${accNightly > 0 ? accNightly : ''}" />
+      </label>
+      <label class="field-label">
+        숙소 비용 통화
+        <select name="accommodationNightlyCurrency" class="select">
+          <option value="KRW" ${accNightlyCurrency !== 'JPY' ? 'selected' : ''}>원 (KRW)</option>
+          <option value="JPY" ${accNightlyCurrency === 'JPY' ? 'selected' : ''}>엔 (JPY)</option>
+        </select>
+      </label>
       <label class="field-label">
         동행자 1 (선택)
         <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
@@ -8201,6 +8329,7 @@ function render() {
     renderArrivalConfirmModal();
     updateJumpNowFab();
     hydrateOfficialOgPhotosInDom();
+    syncScheduleHeroRotation();
     recentCompletedSpotId = null;
     recentPromotedNowSpotId = null;
     recentFeedbackSpotId = null;
@@ -8840,14 +8969,22 @@ document.addEventListener('click', (event) => {
     } else if (slot === 'accommodation') {
       const nextState = applyParsedAccommodationBooking(state, parsed);
       clearBookingFormDrafts(['accommodation', 'paste-booking-parse:accommodation']);
+      const hasCost = Number(parsed?.nightlyCost || parsed?.totalCost || 0) > 0;
       ocrUiState.accommodation = {
         status: 'done',
         progress: 100,
-        message: '✓ 추출된 숙소 예약정보를 적용해 일정·동선에 반영했습니다.',
+        message: hasCost
+          ? '✓ 추출된 숙소 예약정보와 1박 비용을 자동 입력해 일정·예산에 반영했습니다.'
+          : '✓ 추출된 숙소 예약정보를 적용해 일정·동선에 반영했습니다.',
         parsed: null,
         rawText: '',
       };
-      commitState(nextState, '숙소 정보를 자동 입력해 일정·동선에 연동했습니다.');
+      commitState(
+        nextState,
+        hasCost
+          ? '숙소 정보와 1박 비용을 자동 입력해 일정·예산에 반영했습니다.'
+          : '숙소 정보를 자동 입력해 일정·동선에 연동했습니다.',
+      );
     } else {
       const nextState = applyParsedClinicBooking(state, parsed);
       clearBookingFormDrafts(['clinic-booking', 'paste-booking-parse:clinic']);
@@ -10696,6 +10833,12 @@ document.addEventListener('submit', (event) => {
         endDate: String(formData.get('endDate') || ''),
       });
     }
+    if (formData.has('accommodationNightlyCost')) {
+      nextState = updateAccommodation(nextState, {
+        nightlyCost: formData.get('accommodationNightlyCost'),
+        nightlyCostCurrency: String(formData.get('accommodationNightlyCurrency') || 'KRW'),
+      });
+    }
     clearBookingFormDrafts([
       'basic-info-sheet',
       'quick-onboarding',
@@ -10891,6 +11034,8 @@ document.addEventListener('submit', (event) => {
       checkIn: String(formData.get('checkIn') || ''),
       checkOut: String(formData.get('checkOut') || ''),
       memo: String(formData.get('memo') || ''),
+      nightlyCost: formData.get('nightlyCost'),
+      nightlyCostCurrency: String(formData.get('nightlyCostCurrency') || 'KRW'),
     };
     let nextState = updateAccommodation(state, accPatch);
     if (!hasConfiguredTripPeriod(nextState) && (accPatch.checkIn || accPatch.checkOut)) {
@@ -10906,7 +11051,13 @@ document.addEventListener('submit', (event) => {
     }
     editingInfoSections.delete('accommodation');
     clearBookingFormDrafts(['accommodation']);
-    commitState(nextState, '숙소 정보를 저장해 일정·동선에 반영했습니다.');
+    const hasNightlyCost = Number(accPatch.nightlyCost || 0) > 0;
+    commitState(
+      nextState,
+      hasNightlyCost
+        ? '숙소 정보와 1박 비용을 저장해 일정·예산에 반영했습니다.'
+        : '숙소 정보를 저장해 일정·동선에 반영했습니다.',
+    );
     return;
   }
 
@@ -11944,9 +12095,12 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
     'error',
     (event) => {
       const img = event.target;
+      if (!img || img.tagName !== 'IMG') return;
+      if (img.classList?.contains('schedule-hero-slide')) {
+        img.style.display = 'none';
+        return;
+      }
       if (
-        img &&
-        img.tagName === 'IMG' &&
         img.classList?.contains('magazine-photo-img') &&
         img.dataset?.fallbackSrc &&
         img.dataset.fallbackApplied !== '1'

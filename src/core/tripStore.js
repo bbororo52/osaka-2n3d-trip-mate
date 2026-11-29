@@ -37,6 +37,12 @@ function sanitizeFlightCostKrw(val, fallback = 0) {
   return Math.round(num);
 }
 
+function sanitizeAccommodationCurrency(val, fallback = 'KRW') {
+  const clean = typeof val === 'string' ? val.trim().toUpperCase() : '';
+  if (clean === 'JPY' || clean === 'KRW') return clean;
+  return fallback === 'JPY' ? 'JPY' : 'KRW';
+}
+
 function clampTravelerCount(val, fallback = 3) {
   const num = Number(val);
   if (!Number.isFinite(num) || num < 1) return fallback;
@@ -72,6 +78,8 @@ function cloneEmptyAccommodation() {
     checkIn: '',
     checkOut: '',
     memo: '',
+    nightlyCost: 0,
+    nightlyCostCurrency: 'KRW',
   };
 }
 
@@ -128,6 +136,36 @@ function sanitizeTripPeriod(rawPeriod) {
   return { startDate, endDate };
 }
 
+function extractIsoDateFromText(val) {
+  if (typeof val !== 'string') return '';
+  const m = val.match(/(\d{4}-\d{2}-\d{2})/);
+  return m && isIsoDateString(m[1]) ? m[1] : '';
+}
+
+function diffIsoDays(startIso, endIso) {
+  if (!isIsoDateString(startIso) || !isIsoDateString(endIso)) return 0;
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const startMs = Date.UTC(sy, sm - 1, sd);
+  const endMs = Date.UTC(ey, em - 1, ed);
+  return Math.round((endMs - startMs) / 86400000);
+}
+
+export function computeAccommodationNights(state, tripData) {
+  const checkInIso = extractIsoDateFromText(state?.accommodation?.checkIn || '');
+  const checkOutIso = extractIsoDateFromText(state?.accommodation?.checkOut || '');
+  const accDiff = diffIsoDays(checkInIso, checkOutIso);
+  if (accDiff > 0) {
+    return Math.max(1, Math.min(30, accDiff));
+  }
+  const period = sanitizeTripPeriod(state?.tripPeriod);
+  const periodDiff = diffIsoDays(period.startDate, period.endDate);
+  if (periodDiff > 0) {
+    return Math.max(1, Math.min(30, periodDiff));
+  }
+  return Math.max(1, (tripData?.days?.length || 3) - 1);
+}
+
 export function formatKoreanDateLabel(isoDate) {
   if (!isIsoDateString(isoDate)) return '';
   const [year, month, day] = isoDate.trim().split('-').map(Number);
@@ -156,7 +194,8 @@ export function hasConfiguredAccommodation(state) {
   return Boolean(
     (typeof acc.name === 'string' && acc.name.trim()) ||
       (typeof acc.address === 'string' && acc.address.trim()) ||
-      (typeof acc.area === 'string' && acc.area.trim()),
+      (typeof acc.area === 'string' && acc.area.trim()) ||
+      Number(acc.nightlyCost || 0) > 0,
   );
 }
 
@@ -4434,6 +4473,14 @@ export function updateTripPeriod(state, patch = {}) {
 export function updateAccommodation(state, patch = {}) {
   const current = state.accommodation || cloneEmptyAccommodation();
   const sanitize = (key) => (typeof patch[key] === 'string' ? patch[key].trim() : current[key] || '');
+  const prevCost = sanitizeFlightCostKrw(current.nightlyCost, 0);
+  const nextNightlyCost =
+    patch.nightlyCost !== undefined ? sanitizeFlightCostKrw(patch.nightlyCost, prevCost) : prevCost;
+  const prevCurrency = sanitizeAccommodationCurrency(current.nightlyCostCurrency, 'KRW');
+  const nextNightlyCurrency =
+    patch.nightlyCostCurrency !== undefined
+      ? sanitizeAccommodationCurrency(patch.nightlyCostCurrency, prevCurrency)
+      : prevCurrency;
   return {
     ...state,
     accommodation: {
@@ -4443,6 +4490,8 @@ export function updateAccommodation(state, patch = {}) {
       checkIn: sanitize('checkIn'),
       checkOut: sanitize('checkOut'),
       memo: sanitize('memo'),
+      nightlyCost: nextNightlyCost,
+      nightlyCostCurrency: nextNightlyCurrency,
     },
   };
 }
@@ -5500,6 +5549,106 @@ export function parseAccommodationBookingText(rawText) {
   }
   const memo = memoParts.join(' · ').slice(0, 160);
 
+  // 박수 추출 (체크인~체크아웃 날짜 차이 우선, 없으면 텍스트 'N박/N nights/N泊')
+  let parsedNights = 0;
+  if (startDate && endDate && endDate > startDate) {
+    const d = diffIsoDays(startDate, endDate);
+    if (d > 0) parsedNights = Math.max(1, Math.min(30, d));
+  }
+  if (!parsedNights) {
+    const nightsMatch = text.match(/(\d{1,2})\s*(?:박|nights?|泊)/i);
+    if (nightsMatch) {
+      const n = Number(nightsMatch[1]);
+      if (Number.isFinite(n) && n >= 1) {
+        parsedNights = Math.max(1, Math.min(30, Math.round(n)));
+      }
+    }
+  }
+
+  const extractCostFromText = (rawStr) => {
+    const s = String(rawStr || '');
+    if (!s) return null;
+    const krwMan = s.match(/(\d+(?:\.\d+)?)\s*만\s*원/);
+    if (krwMan) {
+      const val = Math.round(Number(krwMan[1]) * 10000);
+      if (val >= 1000 && val <= 50000000) return { amount: val, currency: 'KRW' };
+    }
+    const jpyMatch =
+      s.match(/(?:¥|￥|JPY\s*)([\d,]{3,})/i) || s.match(/([\d,]{3,})\s*(?:엔|円|JPY\b)/i);
+    if (jpyMatch) {
+      const val = Math.round(Number(jpyMatch[1].replace(/,/g, '')));
+      if (Number.isFinite(val) && val >= 1000 && val <= 50000000) {
+        return { amount: val, currency: 'JPY' };
+      }
+    }
+    const krwMatch =
+      s.match(/(?:₩|KRW\s*)([\d,]{4,})/i) || s.match(/([\d,]{4,})\s*(?:원|KRW\b)/i);
+    if (krwMatch) {
+      const val = Math.round(Number(krwMatch[1].replace(/,/g, '')));
+      if (Number.isFinite(val) && val >= 1000 && val <= 50000000) {
+        return { amount: val, currency: 'KRW' };
+      }
+    }
+    return null;
+  };
+
+  const NIGHTLY_LABEL_RE =
+    /(?:1박|박당|박\s*당|객실\s*1박|per\s*night|\/\s*(?:night|박|泊)|nightly|1泊|泊あたり)/i;
+  const TOTAL_LABEL_RE =
+    /(?:총\s*(?:숙박비|결제|요금|금액|합계)|결제\s*(?:금액|예정|총액)|숙박\s*총액|total\s*(?:price|amount|cost|charge)?|grand\s*total|合計|総額|お支払い)/i;
+  const GENERIC_COST_LABEL_RE = /(?:숙박\s*요금|객실\s*요금|요금|금액|가격|price|rate|charge|fee|料金)/i;
+
+  let nightlyCost = 0;
+  let nightlyCostCurrency = '';
+  let totalCost = 0;
+  let totalCostCurrency = '';
+  let genericCost = null;
+
+  for (let i = 0; i < contentLines.length; i += 1) {
+    const line = contentLines[i];
+    const nextLine = contentLines[i + 1] || '';
+    const isNightly = NIGHTLY_LABEL_RE.test(line);
+    const isTotal = TOTAL_LABEL_RE.test(line);
+    if (isNightly && !nightlyCost) {
+      const found = extractCostFromText(line) || extractCostFromText(nextLine);
+      if (found) {
+        nightlyCost = found.amount;
+        nightlyCostCurrency = found.currency;
+      }
+    }
+    if (isTotal && !totalCost) {
+      const found = extractCostFromText(line) || extractCostFromText(nextLine);
+      if (found) {
+        totalCost = found.amount;
+        totalCostCurrency = found.currency;
+      }
+    }
+    if (!isNightly && !isTotal && !genericCost && GENERIC_COST_LABEL_RE.test(line)) {
+      const found = extractCostFromText(line) || extractCostFromText(nextLine);
+      if (found) genericCost = found;
+    }
+  }
+
+  if (!nightlyCost && !totalCost && genericCost) {
+    totalCost = genericCost.amount;
+    totalCostCurrency = genericCost.currency;
+  }
+
+  const effectiveNights = parsedNights > 0 ? parsedNights : 2;
+  if (!nightlyCost && totalCost > 0) {
+    nightlyCost = Math.round(totalCost / effectiveNights);
+    nightlyCostCurrency = totalCostCurrency;
+  } else if (!totalCost && nightlyCost > 0) {
+    totalCost = nightlyCost * effectiveNights;
+    totalCostCurrency = nightlyCostCurrency;
+  }
+
+  const finalCurrency = sanitizeAccommodationCurrency(
+    nightlyCostCurrency || totalCostCurrency || 'KRW',
+    'KRW',
+  );
+  const nights = parsedNights || (nightlyCost > 0 || totalCost > 0 ? effectiveNights : 0);
+
   const matchedFields = [];
   if (name) matchedFields.push('name');
   if (area) matchedFields.push('area');
@@ -5509,6 +5658,12 @@ export function parseAccommodationBookingText(rawText) {
   if (startDate) matchedFields.push('startDate');
   if (endDate) matchedFields.push('endDate');
   if (memo) matchedFields.push('memo');
+  if (nightlyCost > 0) {
+    matchedFields.push('nightlyCost', 'nightlyCostCurrency');
+  }
+  if (totalCost > 0) {
+    matchedFields.push('totalCost');
+  }
 
   return {
     name,
@@ -5519,6 +5674,11 @@ export function parseAccommodationBookingText(rawText) {
     startDate,
     endDate,
     memo,
+    nightlyCost,
+    nightlyCostCurrency: nightlyCost > 0 || totalCost > 0 ? finalCurrency : '',
+    totalCost,
+    totalCostCurrency: totalCost > 0 || nightlyCost > 0 ? finalCurrency : '',
+    nights,
     matchedFields,
   };
 }
@@ -5770,17 +5930,87 @@ export function applyParsedAccommodationBooking(state, parsed = {}) {
       patch[key] = parsed[key].trim();
     }
   }
-  let nextState = Object.keys(patch).length > 0 ? updateAccommodation(state, patch) : state;
   const startDate =
     (typeof parsed.startDate === 'string' && isIsoDateString(parsed.startDate) ? parsed.startDate : '') ||
     extractIsoDateFromBookingText(parsed.checkIn || '');
   const endDate =
     (typeof parsed.endDate === 'string' && isIsoDateString(parsed.endDate) ? parsed.endDate : '') ||
     extractIsoDateFromBookingText(parsed.checkOut || '');
+
+  const parsedNightly = Number(parsed.nightlyCost);
+  const parsedTotal = Number(parsed.totalCost);
+  if (Number.isFinite(parsedNightly) && parsedNightly > 0) {
+    patch.nightlyCost = Math.round(parsedNightly);
+    patch.nightlyCostCurrency = sanitizeAccommodationCurrency(
+      parsed.nightlyCostCurrency || parsed.totalCostCurrency,
+      'KRW',
+    );
+  } else if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
+    const derivedNights =
+      (Number(parsed.nights) > 0 ? Math.round(Number(parsed.nights)) : 0) ||
+      diffIsoDays(startDate, endDate) ||
+      computeAccommodationNights(state);
+    patch.nightlyCost = Math.round(parsedTotal / Math.max(1, derivedNights));
+    patch.nightlyCostCurrency = sanitizeAccommodationCurrency(
+      parsed.totalCostCurrency || parsed.nightlyCostCurrency,
+      'KRW',
+    );
+  }
+
+  let nextState = Object.keys(patch).length > 0 ? updateAccommodation(state, patch) : state;
   if (startDate) {
     nextState = updateTripPeriod(nextState, { startDate, endDate });
   }
   return nextState;
+}
+
+export function computeDay3DepartureCountdown(state, tripData) {
+  const inbDefault = tripData?.flights?.inbound || {};
+  const userInboundRaw = typeof state?.flightBooking?.inboundDepTime === 'string' ? state.flightBooking.inboundDepTime.trim() : '';
+  const userInboundMin = /^\d{1,2}:\d{2}$/.test(userInboundRaw) ? parseTimeToMinutes(userInboundRaw) : null;
+  const defaultInboundMin = parseTimeToMinutes(inbDefault.depTime || '14:50') ?? 14 * 60 + 50;
+  const isUserFlightConfigured = Number.isFinite(userInboundMin);
+  const flightDepMin = isUserFlightConfigured ? userInboundMin : defaultInboundMin;
+  const flightDepTime = formatMinutesToTime(flightDepMin);
+
+  const dest = resolveTripDestination(state);
+  const airportBufferMin = 150; // 2시간 30분 전 도착 권장
+
+  let transitMin = 45; // 기본 난카이 라피트/공항급행 + 승차 여유
+  const day3 = (tripData?.days || []).find((d) => d.id === 'day3');
+  const airportSpot = (day3?.spots || []).find(
+    (s) => s.id === 'd3-airport-move' || s.deadlineType === 'airport',
+  );
+  if (airportSpot && Array.isArray(airportSpot.transitOptions)) {
+    const selectedId = state?.transitSelections?.[airportSpot.id];
+    const selectedOpt = selectedId
+      ? airportSpot.transitOptions.find((o) => o.id === selectedId)
+      : null;
+    if (selectedOpt && Number(selectedOpt.durationMin) > 0) {
+      transitMin = Math.max(30, Math.min(90, Number(selectedOpt.durationMin) + 10));
+    }
+  }
+
+  const wrapMin = (m) => ((m % 1440) + 1440) % 1440;
+  const airportArriveTime = formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin));
+  const cityDepartDeadline = formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin - transitMin));
+  const baggagePrepTime = formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin - transitMin - 15));
+
+  return {
+    flightDepTime,
+    flightNo: String(state?.flightBooking?.inboundFlightNo || inbDefault.flightNo || '').trim(),
+    airline: String(state?.flightBooking?.airline || inbDefault.airline || '').trim(),
+    airportLabel: dest.isOsaka
+      ? '간사이공항 (KIX)'
+      : state?.flightBooking?.arrAirport || dest.airportName || '출발 공항',
+    hubLabel: dest.isOsaka ? '난카이 난바역' : dest.zoneLabel || '도심 출발역',
+    isUserFlightConfigured,
+    airportBufferMin,
+    transitMin,
+    airportArriveTime,
+    cityDepartDeadline,
+    baggagePrepTime,
+  };
 }
 
 export function applyParsedClinicBooking(state, parsed = {}) {
@@ -5950,6 +6180,24 @@ export function computeSummary(tripData, state) {
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, clampTravelerCount(tripData?.meta?.travelerCount, 3));
   const flightCostKrw = sanitizeFlightCostKrw(state?.settings?.flightCostKrw, 0);
   const flightCostJpy = flightCostKrw > 0 ? Math.round(flightCostKrw / rate) : 0;
+  const accommodationNights = computeAccommodationNights(state, tripData);
+  const accommodationNightlyCost = sanitizeFlightCostKrw(state?.accommodation?.nightlyCost, 0);
+  const accommodationNightlyCurrency = sanitizeAccommodationCurrency(
+    state?.accommodation?.nightlyCostCurrency,
+    'KRW',
+  );
+  const accommodationCostKrw =
+    accommodationNightlyCost > 0
+      ? accommodationNightlyCurrency === 'KRW'
+        ? accommodationNightlyCost * accommodationNights
+        : Math.round(accommodationNightlyCost * accommodationNights * rate)
+      : 0;
+  const accommodationCostJpy =
+    accommodationNightlyCost > 0
+      ? accommodationNightlyCurrency === 'JPY'
+        ? accommodationNightlyCost * accommodationNights
+        : Math.round(accommodationCostKrw / rate)
+      : 0;
 
   let totalSpots = 0;
   let completedCount = 0;
@@ -5974,6 +6222,9 @@ export function computeSummary(tripData, state) {
   );
   if (flightCostJpy > 0) {
     categoryTotals.flight.actualJpy += flightCostJpy;
+  }
+  if (accommodationCostJpy > 0) {
+    categoryTotals.lodging.actualJpy += accommodationCostJpy;
   }
 
   const extraByDay = {};
@@ -6071,15 +6322,19 @@ export function computeSummary(tripData, state) {
   });
 
   const localSpentJpy = spotSpentJpy + extraSpentJpy;
-  const totalSpentJpy = localSpentJpy + flightCostJpy;
+  const fixedKrwCosts =
+    flightCostKrw + (accommodationNightlyCurrency === 'KRW' ? accommodationCostKrw : 0);
+  const jpyNativeSpentJpy =
+    localSpentJpy + (accommodationNightlyCurrency === 'JPY' ? accommodationCostJpy : 0);
+  const totalSpentJpy = localSpentJpy + flightCostJpy + accommodationCostJpy;
   const totalSpentKrw =
-    flightCostKrw > 0 ? Math.round(localSpentJpy * rate) + flightCostKrw : Math.round(totalSpentJpy * rate);
+    fixedKrwCosts > 0 ? Math.round(jpyNativeSpentJpy * rate) + fixedKrwCosts : Math.round(totalSpentJpy * rate);
   const totalBudgetKrw = hasExplicitBudgetKrw ? explicitTotalBudgetKrw : Math.round(totalBudgetJpy * rate);
   const remainingBudgetJpy = totalBudgetJpy - totalSpentJpy;
   const remainingBudgetKrw = hasExplicitBudgetKrw
     ? totalBudgetKrw - totalSpentKrw
-    : flightCostKrw > 0
-      ? Math.round((totalBudgetJpy - localSpentJpy) * rate) - flightCostKrw
+    : fixedKrwCosts > 0
+      ? Math.round((totalBudgetJpy - jpyNativeSpentJpy) * rate) - fixedKrwCosts
       : Math.round(remainingBudgetJpy * rate);
   const remainingEstimatedKrw = Math.round(remainingEstimatedJpy * rate);
   const projectedBalanceJpy = remainingBudgetJpy - remainingEstimatedJpy;
@@ -6126,10 +6381,17 @@ export function computeSummary(tripData, state) {
 
   const byCategory = CATEGORY_META.map((meta) => {
     const row = categoryTotals[meta.key];
-    const actualKrw =
-      row.key === 'flight' && flightCostKrw > 0
-        ? Math.round(Math.max(0, row.actualJpy - flightCostJpy) * rate) + flightCostKrw
-        : Math.round(row.actualJpy * rate);
+    let actualKrw = Math.round(row.actualJpy * rate);
+    if (row.key === 'flight' && flightCostKrw > 0) {
+      actualKrw = Math.round(Math.max(0, row.actualJpy - flightCostJpy) * rate) + flightCostKrw;
+    } else if (
+      row.key === 'lodging' &&
+      accommodationCostKrw > 0 &&
+      accommodationNightlyCurrency === 'KRW'
+    ) {
+      actualKrw =
+        Math.round(Math.max(0, row.actualJpy - accommodationCostJpy) * rate) + accommodationCostKrw;
+    }
     return {
       key: row.key,
       label: row.label,
@@ -6142,15 +6404,17 @@ export function computeSummary(tripData, state) {
   });
 
   const sharedSpentJpy = Math.max(0, totalSpentJpy - personalSpentJpy);
-  const sharedLocalJpy = Math.max(0, localSpentJpy - personalSpentJpy);
+  const sharedJpyNative = Math.max(0, jpyNativeSpentJpy - personalSpentJpy);
   const sharedSpentKrw =
-    flightCostKrw > 0 ? Math.round(sharedLocalJpy * rate) + flightCostKrw : Math.round(sharedSpentJpy * rate);
+    fixedKrwCosts > 0 ? Math.round(sharedJpyNative * rate) + fixedKrwCosts : Math.round(sharedSpentJpy * rate);
   const personalSpentKrw = Math.round(personalSpentJpy * rate);
   const perPersonSpentJpy = Math.round(sharedSpentJpy / travelerCount);
   const perPersonSpentKrw =
-    flightCostKrw > 0 ? Math.round(sharedSpentKrw / travelerCount) : Math.round(perPersonSpentJpy * rate);
+    fixedKrwCosts > 0 ? Math.round(sharedSpentKrw / travelerCount) : Math.round(perPersonSpentJpy * rate);
   const perPersonFlightKrw = Math.round(flightCostKrw / travelerCount);
   const perPersonFlightJpy = Math.round(flightCostJpy / travelerCount);
+  const perPersonAccommodationKrw = Math.round(accommodationCostKrw / travelerCount);
+  const perPersonAccommodationJpy = Math.round(accommodationCostJpy / travelerCount);
   const perPersonBudgetJpy = Math.round(totalBudgetJpy / travelerCount);
   const perPersonBudgetKrw = hasExplicitBudgetKrw
     ? Math.round(totalBudgetKrw / travelerCount)
@@ -6158,7 +6422,7 @@ export function computeSummary(tripData, state) {
   const perPersonEstimatedJpy = Math.round(estimatedTotalJpy / travelerCount);
   const perPersonRemainingJpy = Math.round(remainingBudgetJpy / travelerCount);
   const perPersonRemainingKrw =
-    hasExplicitBudgetKrw || flightCostKrw > 0
+    hasExplicitBudgetKrw || fixedKrwCosts > 0
       ? Math.round(remainingBudgetKrw / travelerCount)
       : Math.round(perPersonRemainingJpy * rate);
 
@@ -6214,6 +6478,11 @@ export function computeSummary(tripData, state) {
     extraSpentJpy,
     flightCostKrw,
     flightCostJpy,
+    accommodationNights,
+    accommodationNightlyCost,
+    accommodationNightlyCurrency,
+    accommodationCostKrw,
+    accommodationCostJpy,
     sharedSpentJpy,
     sharedSpentKrw,
     personalSpentJpy,
@@ -6250,6 +6519,8 @@ export function computeSummary(tripData, state) {
       dailyRecommendedKrw: perPersonDailyRecommendedKrw,
       flightKrw: perPersonFlightKrw,
       flightJpy: perPersonFlightJpy,
+      accommodationKrw: perPersonAccommodationKrw,
+      accommodationJpy: perPersonAccommodationJpy,
       spentJpy: perPersonSpentJpy,
       spentKrw: perPersonSpentKrw,
       remainingJpy: perPersonRemainingJpy,
@@ -6318,6 +6589,11 @@ export function formatKakaoSettlementNotice(tripData, state) {
   if (summary.flightCostKrw > 0) {
     lines.push(
       `✈️ 항공권 포함: ${summary.flightCostKrw.toLocaleString('ko-KR')}원 (약 ¥${summary.flightCostJpy.toLocaleString('ko-KR')} · 1인 ${summary.perPerson.flightKrw.toLocaleString('ko-KR')}원)`,
+    );
+  }
+  if (summary.accommodationCostKrw > 0) {
+    lines.push(
+      `🏨 숙소 포함 (${summary.accommodationNights}박): ${summary.accommodationCostKrw.toLocaleString('ko-KR')}원 (약 ¥${summary.accommodationCostJpy.toLocaleString('ko-KR')} · 1인 ${summary.perPerson.accommodationKrw.toLocaleString('ko-KR')}원)`,
     );
   }
 
@@ -6558,6 +6834,8 @@ function normalizeState(raw, tripData) {
   const rawAccCheckIn = typeof raw.accommodation?.checkIn === 'string' ? raw.accommodation.checkIn.trim() : '';
   const rawAccCheckOut = typeof raw.accommodation?.checkOut === 'string' ? raw.accommodation.checkOut.trim() : '';
   const rawAccMemo = typeof raw.accommodation?.memo === 'string' ? raw.accommodation.memo.trim() : '';
+  const rawAccNightlyCost = sanitizeFlightCostKrw(raw.accommodation?.nightlyCost, 0);
+  const rawAccNightlyCurrency = sanitizeAccommodationCurrency(raw.accommodation?.nightlyCostCurrency, 'KRW');
 
   const rawClinicName = typeof raw.clinicBooking?.name === 'string' ? raw.clinicBooking.name.trim() : '';
   const rawClinicArea = typeof raw.clinicBooking?.area === 'string' ? raw.clinicBooking.area.trim() : '';
@@ -6667,6 +6945,8 @@ function normalizeState(raw, tripData) {
       checkIn: rawAccCheckIn,
       checkOut: rawAccCheckOut,
       memo: rawAccMemo,
+      nightlyCost: rawAccNightlyCost,
+      nightlyCostCurrency: rawAccNightlyCurrency,
     },
     clinicBooking: {
       name: rawClinicName,

@@ -627,6 +627,34 @@ function buildFoodBusinessHours(item) {
   };
 }
 
+export const SCHEDULE_HERO_PHOTOS = [
+  {
+    id: 'hero-dotonbori',
+    label: '오사카 도톤보리',
+    url: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f4/Osaka_Dotonbori_Ebisu_Bridge.jpg/500px-Osaka_Dotonbori_Ebisu_Bridge.jpg',
+  },
+  {
+    id: 'hero-castle',
+    label: '오사카성',
+    url: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/c/ca/Osaka_Castle_03bs3200.jpg/500px-Osaka_Castle_03bs3200.jpg',
+  },
+  {
+    id: 'hero-kyoto',
+    label: '교토 후시미 이나리',
+    url: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0e/Torii_path_with_lantern_at_Fushimi_Inari_Taisha_Shrine%2C_Kyoto%2C_Japan.jpg/500px-Torii_path_with_lantern_at_Fushimi_Inari_Taisha_Shrine%2C_Kyoto%2C_Japan.jpg',
+  },
+  {
+    id: 'hero-fuji',
+    label: '후지산',
+    url: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f8/View_of_Mount_Fuji_from_%C5%8Cwakudani_20211202.jpg/500px-View_of_Mount_Fuji_from_%C5%8Cwakudani_20211202.jpg',
+  },
+  {
+    id: 'hero-sky',
+    label: '우메다 스카이빌딩',
+    url: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f9/2018_Umeda_Sky_Building.jpg/500px-2018_Umeda_Sky_Building.jpg',
+  },
+];
+
 export const PLACE_MEDIA_CATALOG = {
   categoryPhotos: {
     airport: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/5/56/%E9%96%A2%E8%A5%BF%E5%9B%BD%E9%9A%9B%E7%A9%BA%E6%B8%AF%E5%85%A8%E4%BD%93%E5%86%99%E7%9C%9F20220811.jpg/330px-%E9%96%A2%E8%A5%BF%E5%9B%BD%E9%9A%9B%E7%A9%BA%E6%B8%AF%E5%85%A8%E4%BD%93%E5%86%99%E7%9C%9F20220811.jpg',
