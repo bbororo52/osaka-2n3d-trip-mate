@@ -3529,31 +3529,96 @@ export function computeTransitPassComparison(tripData, state) {
   };
 }
 
-export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
+export function getSafeBrowserStorage(winLike = typeof window !== 'undefined' ? window : null) {
+  if (!winLike) return null;
+  try {
+    const s = winLike.localStorage;
+    return s && typeof s.getItem === 'function' && typeof s.setItem === 'function' ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createStorageAdapter(
+  storageLike,
+  storageKey = STORAGE_KEY,
+  { fallbackMap = null, memoryOnlyKeys = null } = {},
+) {
+  const memoryStore = fallbackMap instanceof Map ? fallbackMap : new Map();
+  const memKeys = memoryOnlyKeys instanceof Set ? memoryOnlyKeys : new Set();
+
   function loadWithStatus(tripData) {
+    const cachedRaw = memoryStore.get(storageKey);
     if (!storageLike || typeof storageLike.getItem !== 'function') {
+      if (cachedRaw) {
+        try {
+          return {
+            state: importStateJson(cachedRaw, tripData),
+            status: 'unavailable',
+            memoryFallback: true,
+            error: null,
+            message: '브라우저 저장소에 접근할 수 없어 임시 메모리 모드로 실행 중입니다. JSON 백업을 복사해 보관해 주세요.',
+          };
+        } catch {
+          // ignore malformed fallback and fall through to initial state
+        }
+      }
       return {
         state: createInitialState(tripData),
         status: 'unavailable',
+        memoryFallback: true,
         error: null,
-        message: '브라우저 저장소에 접근할 수 없어 임시 모드로 실행합니다.',
+        message: '브라우저 저장소에 접근할 수 없어 임시 메모리 모드로 실행합니다. JSON 백업을 복사해 보관해 주세요.',
       };
     }
+
+    if (memKeys.has(storageKey) && cachedRaw) {
+      try {
+        return {
+          state: importStateJson(cachedRaw, tripData),
+          status: 'ok',
+          memoryFallback: true,
+          error: null,
+          message: '',
+        };
+      } catch {
+        // fall through to storageLike
+      }
+    }
+
     let raw = null;
     try {
       raw = storageLike.getItem(storageKey);
     } catch (error) {
+      if (cachedRaw) {
+        try {
+          return {
+            state: importStateJson(cachedRaw, tripData),
+            status: 'unavailable',
+            memoryFallback: true,
+            error,
+            message: '브라우저 저장소 접근이 차단되어 임시 메모리 모드로 실행 중입니다. JSON 백업을 복사해 보관해 주세요.',
+          };
+        } catch {
+          // fall through
+        }
+      }
       return {
         state: createInitialState(tripData),
         status: 'unavailable',
+        memoryFallback: true,
         error,
-        message: '브라우저 저장소 접근이 차단되어 임시 모드로 실행합니다.',
+        message: '브라우저 저장소 접근이 차단되어 임시 메모리 모드로 실행합니다. JSON 백업을 복사해 보관해 주세요.',
       };
+    }
+    if (!raw && cachedRaw && memKeys.has(storageKey)) {
+      raw = cachedRaw;
     }
     if (!raw) {
       return {
         state: createInitialState(tripData),
         status: 'empty',
+        memoryFallback: false,
         error: null,
         message: '',
       };
@@ -3562,6 +3627,7 @@ export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
       return {
         state: importStateJson(raw, tripData),
         status: 'ok',
+        memoryFallback: memKeys.has(storageKey),
         error: null,
         message: '',
       };
@@ -3569,6 +3635,7 @@ export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
       return {
         state: createInitialState(tripData),
         status: 'corrupted',
+        memoryFallback: false,
         error,
         message: '저장된 여행 데이터가 손상되어 기본 일정으로 안전 복구했습니다.',
       };
@@ -3576,23 +3643,31 @@ export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
   }
 
   function saveWithStatus(state) {
+    const serialized = exportStateJson(state);
+    memoryStore.set(storageKey, serialized);
+
     if (!storageLike || typeof storageLike.setItem !== 'function') {
+      memKeys.add(storageKey);
       return {
         ok: false,
         reason: 'unavailable',
+        usedMemoryFallback: true,
         error: null,
-        message: '브라우저 저장소를 사용할 수 없어 변경 사항이 기기에 저장되지 않았습니다.',
+        message: '브라우저 저장소를 사용할 수 없어 임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.',
       };
     }
     try {
-      storageLike.setItem(storageKey, exportStateJson(state));
+      storageLike.setItem(storageKey, serialized);
+      memKeys.delete(storageKey);
       return {
         ok: true,
         reason: 'ok',
+        usedMemoryFallback: false,
         error: null,
         message: '',
       };
     } catch (error) {
+      memKeys.add(storageKey);
       const msg = String(error?.message || '');
       const isQuota =
         error?.name === 'QuotaExceededError' ||
@@ -3603,10 +3678,11 @@ export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
       return {
         ok: false,
         reason: isQuota ? 'quota' : 'blocked',
+        usedMemoryFallback: true,
         error,
         message: isQuota
-          ? '기기 저장 공간이 부족해 저장에 실패했습니다. JSON 백업을 복사해 보관해 주세요.'
-          : '시크릿 모드 또는 저장소 차단으로 기기 저장에 실패했습니다. JSON 백업을 복사해 보관해 주세요.',
+          ? '기기 저장 공간이 부족해 임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.'
+          : '시크릿 모드 또는 저장소 차단으로 임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.',
       };
     }
   }
@@ -3621,6 +3697,8 @@ export function createStorageAdapter(storageLike, storageKey = STORAGE_KEY) {
       return saveWithStatus(state).ok;
     },
     clear() {
+      memoryStore.delete(storageKey);
+      memKeys.delete(storageKey);
       if (!storageLike || typeof storageLike.removeItem !== 'function') {
         return false;
       }
@@ -3650,6 +3728,9 @@ export function createProfileStorageManager(
   storageLike,
   { baseStorageKey = STORAGE_KEY, metaKey = PROFILE_META_KEY } = {},
 ) {
+  const memoryFallback = new Map();
+  const memoryOnlyKeys = new Set();
+
   function sanitizeProfileName(raw) {
     return typeof raw === 'string' ? raw.trim().slice(0, 20) : '';
   }
@@ -3673,23 +3754,36 @@ export function createProfileStorageManager(
   }
 
   function readRaw(key) {
-    if (!storageLike || typeof storageLike.getItem !== 'function') return null;
+    if (memoryOnlyKeys.has(key) && memoryFallback.has(key)) {
+      return memoryFallback.get(key);
+    }
+    if (!storageLike || typeof storageLike.getItem !== 'function') {
+      return memoryFallback.has(key) ? memoryFallback.get(key) : null;
+    }
     try {
-      return storageLike.getItem(key);
+      const val = storageLike.getItem(key);
+      if ((val === null || val === undefined) && memoryOnlyKeys.has(key) && memoryFallback.has(key)) {
+        return memoryFallback.get(key);
+      }
+      return val;
     } catch {
-      return null;
+      return memoryFallback.has(key) ? memoryFallback.get(key) : null;
     }
   }
 
   function writeRaw(key, value) {
+    memoryFallback.set(key, value);
     if (!storageLike || typeof storageLike.setItem !== 'function') {
-      return { ok: false, error: null };
+      memoryOnlyKeys.add(key);
+      return { ok: false, usedMemoryFallback: true, error: null };
     }
     try {
       storageLike.setItem(key, value);
-      return { ok: true, error: null };
+      memoryOnlyKeys.delete(key);
+      return { ok: true, usedMemoryFallback: false, error: null };
     } catch (error) {
-      return { ok: false, error };
+      memoryOnlyKeys.add(key);
+      return { ok: false, usedMemoryFallback: true, error };
     }
   }
 
@@ -3698,15 +3792,7 @@ export function createProfileStorageManager(
   }
 
   function loadMeta() {
-    if (!storageLike || typeof storageLike.getItem !== 'function') {
-      return {
-        meta: defaultMeta(null),
-        available: false,
-        metaRecovered: false,
-        migratedFromLegacy: false,
-      };
-    }
-
+    const storageAvailable = Boolean(storageLike && typeof storageLike.getItem === 'function');
     const rawMeta = readRaw(metaKey);
     if (!rawMeta) {
       const hasLegacy = Boolean(readRaw(baseStorageKey));
@@ -3714,7 +3800,7 @@ export function createProfileStorageManager(
       saveMeta(meta);
       return {
         meta,
-        available: true,
+        available: storageAvailable,
         metaRecovered: false,
         migratedFromLegacy: hasLegacy,
       };
@@ -3743,7 +3829,7 @@ export function createProfileStorageManager(
         saveMeta(meta);
         return {
           meta,
-          available: true,
+          available: storageAvailable,
           metaRecovered: true,
           migratedFromLegacy: hasLegacy,
         };
@@ -3759,7 +3845,7 @@ export function createProfileStorageManager(
           activeProfileId,
           profiles,
         },
-        available: true,
+        available: storageAvailable,
         metaRecovered: false,
         migratedFromLegacy: false,
       };
@@ -3769,7 +3855,7 @@ export function createProfileStorageManager(
       saveMeta(meta);
       return {
         meta,
-        available: true,
+        available: storageAvailable,
         metaRecovered: true,
         migratedFromLegacy: hasLegacy,
       };
@@ -3777,7 +3863,10 @@ export function createProfileStorageManager(
   }
 
   function adapterFor(profileId) {
-    return createStorageAdapter(storageLike, getProfileStorageKey(profileId, baseStorageKey));
+    return createStorageAdapter(storageLike, getProfileStorageKey(profileId, baseStorageKey), {
+      fallbackMap: memoryFallback,
+      memoryOnlyKeys,
+    });
   }
 
   function findProfile(meta, profileId) {
@@ -3818,7 +3907,7 @@ export function createProfileStorageManager(
     saveActiveState(state, { now = Date.now() } = {}) {
       const { meta } = loadMeta();
       const saveRes = adapterFor(meta.activeProfileId).saveWithStatus(state);
-      if (saveRes.ok) {
+      if (saveRes.ok || saveRes.usedMemoryFallback) {
         const nextProfiles = meta.profiles.map((p) =>
           p.id === meta.activeProfileId ? { ...p, updatedAt: now } : p,
         );
@@ -3856,11 +3945,12 @@ export function createProfileStorageManager(
         ...meta,
         activeProfileId: target.id,
       };
-      saveMeta(nextMeta);
+      const metaSaveRes = saveMeta(nextMeta);
       const loadRes = adapterFor(target.id).loadWithStatus(tripData);
       return {
         ok: true,
         ...loadRes,
+        metaUsedMemoryFallback: Boolean(metaSaveRes.usedMemoryFallback),
         profileId: target.id,
         profile: { ...target },
         profiles: nextMeta.profiles.map((p) => ({ ...p })),
@@ -3905,7 +3995,7 @@ export function createProfileStorageManager(
         : createInitialState(tripData);
 
       const saveRes = adapterFor(newId).saveWithStatus(initialState);
-      if (!saveRes.ok) {
+      if (!saveRes.ok && !saveRes.usedMemoryFallback) {
         return {
           ok: false,
           reason: saveRes.reason,
@@ -3927,6 +4017,9 @@ export function createProfileStorageManager(
 
       return {
         ok: true,
+        usedMemoryFallback: Boolean(saveRes.usedMemoryFallback),
+        storageReason: saveRes.reason,
+        storageMessage: saveRes.message,
         profileId: newId,
         profile: { ...newProfile },
         profiles: nextMeta.profiles.map((p) => ({ ...p })),
@@ -4006,11 +4099,12 @@ export function createProfileStorageManager(
         activeProfileId: nextActiveId,
         profiles: remaining,
       };
-      saveMeta(nextMeta);
+      const metaSaveRes = saveMeta(nextMeta);
       const loadResult = adapterFor(nextActiveId).loadWithStatus(tripData);
       const nextActiveProfile = findProfile(nextMeta, nextActiveId);
       return {
         ok: true,
+        metaUsedMemoryFallback: Boolean(metaSaveRes.usedMemoryFallback),
         activeProfileId: nextActiveId,
         profile: { ...nextActiveProfile },
         profiles: remaining.map((p) => ({ ...p })),
@@ -4152,4 +4246,578 @@ export function computeOverlayHistoryTransition({
     return { action: 'back', nextHasGuard: false };
   }
   return { action: 'none', nextHasGuard: Boolean(hasHistoryGuard) };
+}
+
+export function formatSpotExpenseWithCommas(raw) {
+  if (raw === null || raw === undefined) return '';
+  const str = String(raw);
+  if (!str.trim()) return '';
+  if (!/^[\d,\s]+$/.test(str)) {
+    return str;
+  }
+  const digits = str.replace(/[,\s]/g, '');
+  if (!digits) return '';
+  const normalized = digits.replace(/^0+(?=\d)/, '');
+  return normalized.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+export function computeFormattedNumericCursor(prevValue, prevCursor, nextValue) {
+  const prev = String(prevValue ?? '');
+  const next = String(nextValue ?? '');
+  const clampedCursor = Math.max(0, Math.min(Number(prevCursor) || 0, prev.length));
+  const digitsBeforeCursor = (prev.slice(0, clampedCursor).match(/\d/g) || []).length;
+  if (digitsBeforeCursor === 0) return 0;
+  let seenDigits = 0;
+  for (let i = 0; i < next.length; i += 1) {
+    if (/\d/.test(next[i])) {
+      seenDigits += 1;
+      if (seenDigits === digitsBeforeCursor) {
+        return i + 1;
+      }
+    }
+  }
+  return next.length;
+}
+
+export function detectInAppBrowser(userAgent = '', currentUrl = '') {
+  const ua = String(userAgent || '');
+  const url = String(currentUrl || '');
+  const isKakaoTalk = /KAKAOTALK/i.test(ua);
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const hasHttpUrl = /^https?:\/\//i.test(url);
+  const externalOpenUrl =
+    isKakaoTalk && hasHttpUrl ? `kakaotalk://web/openExternal?url=${encodeURIComponent(url)}` : '';
+  return {
+    isInApp: isKakaoTalk,
+    isKakaoTalk,
+    browserName: isKakaoTalk ? 'KakaoTalk' : '',
+    isIos,
+    isAndroid,
+    externalOpenUrl,
+    guideMessage: isKakaoTalk
+      ? '카카오톡 인앱 브라우저에서는 홈 화면 추가(PWA)와 백업 파일 다운로드가 제한될 수 있습니다. 외부 브라우저(사파리·크롬)로 열어 이용해 주세요.'
+      : '',
+  };
+}
+
+export async function copyTextWithFallback(text, { navLike, docLike } = {}) {
+  const str = String(text ?? '');
+  const nav = navLike !== undefined ? navLike : typeof navigator !== 'undefined' ? navigator : null;
+  const doc = docLike !== undefined ? docLike : typeof document !== 'undefined' ? document : null;
+
+  if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(str);
+      return { ok: true, method: 'clipboard' };
+    } catch {
+      // fall back to execCommand
+    }
+  }
+
+  if (doc && typeof doc.createElement === 'function' && doc.body && typeof doc.execCommand === 'function') {
+    let textarea = null;
+    try {
+      textarea = doc.createElement('textarea');
+      textarea.value = str;
+      textarea.readOnly = true;
+      textarea.setAttribute?.('readonly', '');
+      if (textarea.style) {
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.left = '-9999px';
+        textarea.style.opacity = '0';
+      }
+      doc.body.appendChild(textarea);
+      if (typeof textarea.focus === 'function') textarea.focus();
+      if (typeof textarea.select === 'function') textarea.select();
+      if (typeof textarea.setSelectionRange === 'function') {
+        textarea.setSelectionRange(0, str.length);
+      }
+      const copied = Boolean(doc.execCommand('copy'));
+      if (copied) {
+        return { ok: true, method: 'execCommand' };
+      }
+    } catch {
+      // ignore execCommand error
+    } finally {
+      if (textarea) {
+        if (typeof textarea.remove === 'function') {
+          textarea.remove();
+        } else if (typeof doc.body.removeChild === 'function') {
+          try {
+            doc.body.removeChild(textarea);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: false, method: 'failed' };
+}
+
+export const SYNC_ROOM_STORAGE_KEY = 'osaka-trip-mate-sync-room-v1';
+
+export function sanitizeSyncRoomCode(raw) {
+  if (typeof raw !== 'string') return '';
+  const clean = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '')
+    .replace(/^-+|-+$/g, '');
+  if (!/^[a-z0-9][a-z0-9-]{4,30}[a-z0-9]$/.test(clean)) {
+    return '';
+  }
+  return clean;
+}
+
+export function generateSyncRoomCode(prefix = 'osaka') {
+  const cleanPrefix =
+    String(prefix || 'osaka')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 12) || 'osaka';
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let token = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(10);
+    crypto.getRandomValues(bytes);
+    for (let i = 0; i < bytes.length; i += 1) {
+      token += alphabet[bytes[i] % alphabet.length];
+    }
+  } else {
+    for (let i = 0; i < 10; i += 1) {
+      token += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+  }
+  return sanitizeSyncRoomCode(`${cleanPrefix}-${token}`);
+}
+
+export function parseSyncRoomQueryParam(search = '') {
+  if (!search || typeof search !== 'string') return '';
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search : `?${search}`);
+    return sanitizeSyncRoomCode(params.get('room') || '');
+  } catch {
+    return '';
+  }
+}
+
+export function stripSensitiveForSync(state, tripData) {
+  const normalized = importStateJson(exportStateJson(state), tripData);
+  return {
+    ...normalized,
+    bookingSecrets: {
+      passengerName: '',
+      agencyRef: '',
+      ticketNo: '',
+      airlineRef: '',
+    },
+    showSensitive: false,
+  };
+}
+
+export function mergeRemoteSyncState(localState, remoteState, tripData) {
+  const normalizedRemote = importStateJson(exportStateJson(remoteState), tripData);
+  const localSecrets =
+    localState?.bookingSecrets && typeof localState.bookingSecrets === 'object'
+      ? {
+          passengerName: String(localState.bookingSecrets.passengerName || ''),
+          agencyRef: String(localState.bookingSecrets.agencyRef || ''),
+          ticketNo: String(localState.bookingSecrets.ticketNo || ''),
+          airlineRef: String(localState.bookingSecrets.airlineRef || ''),
+        }
+      : {
+          passengerName: '',
+          agencyRef: '',
+          ticketNo: '',
+          airlineRef: '',
+        };
+  return {
+    ...normalizedRemote,
+    bookingSecrets: localSecrets,
+    showSensitive: Boolean(localState?.showSensitive),
+    activeTab: localState?.activeTab || normalizedRemote.activeTab,
+    activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,
+  };
+}
+
+export function createTripSyncClient({
+  roomCode = '',
+  endpoint = '/api/trip-sync',
+  clientId = '',
+  fetchFn = typeof fetch === 'function' ? fetch.bind(globalThis) : null,
+  getOnline = () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+  onRemoteState = null,
+  onStatusChange = null,
+  pollIntervalMs = 5000,
+  debounceMs = 450,
+} = {}) {
+  const cleanRoom = sanitizeSyncRoomCode(roomCode);
+  const myClientId =
+    typeof clientId === 'string' && clientId.trim()
+      ? clientId.trim().slice(0, 64)
+      : `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+  let status = 'idle';
+  let stateRev = 0;
+  let updatedAt = null;
+  let message = '';
+  let pendingState = null;
+  let latestTripData = null;
+  let pollTimer = null;
+  let pushTimer = null;
+  let destroyed = false;
+
+  function setStatus(nextStatus, nextMessage = '') {
+    status = nextStatus;
+    message = nextMessage;
+    onStatusChange?.(getStatusSnapshot());
+  }
+
+  function getStatusSnapshot() {
+    return {
+      roomCode: cleanRoom,
+      clientId: myClientId,
+      status,
+      rev: stateRev,
+      updatedAt,
+      message,
+      hasPending: Boolean(pendingState),
+    };
+  }
+
+  async function parseJsonSafe(res) {
+    if (!res) return { ok: false, data: null };
+    try {
+      const text = await res.text();
+      if (!text) return { ok: false, data: null };
+      return { ok: true, data: JSON.parse(text) };
+    } catch {
+      return { ok: false, data: null };
+    }
+  }
+
+  async function pull() {
+    if (destroyed || !cleanRoom) {
+      return { ok: false, reason: 'invalid-room' };
+    }
+    if (!getOnline()) {
+      setStatus('offline', '오프라인 대기 중 · 연결 시 자동 동기화');
+      return { ok: false, reason: 'offline' };
+    }
+    if (typeof fetchFn !== 'function') {
+      setStatus('unsupported', '동기화 네트워크 기능을 사용할 수 없습니다.');
+      return { ok: false, reason: 'unsupported' };
+    }
+
+    setStatus('syncing', '동기화 확인 중...');
+    try {
+      const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
+      const res = await fetchFn(targetUrl, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+      });
+      const parsed = await parseJsonSafe(res);
+      if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+        setStatus('unsupported', 'Netlify 주소에서 자동 동기화가 활성화됩니다.');
+        return { ok: false, reason: 'unsupported' };
+      }
+
+      const data = parsed.data;
+      if (res.status === 404 && data.reason === 'not-found') {
+        setStatus('synced', '');
+        return { ok: true, empty: true, rev: stateRev };
+      }
+
+      if (!res.ok || !data.ok) {
+        setStatus('error', data.message || '동기화 확인에 실패했습니다.');
+        return { ok: false, reason: data.reason || 'http-error', status: res.status };
+      }
+
+      const nextRev = Number(data.rev || 0);
+      if (nextRev > stateRev) {
+        stateRev = nextRev;
+        updatedAt = Number(data.updatedAt || Date.now());
+        const isSelf = Boolean(data.updatedBy && data.updatedBy === myClientId);
+        if (!isSelf && data.state) {
+          onRemoteState?.(data);
+        }
+      }
+      setStatus('synced', '');
+      return {
+        ok: true,
+        rev: stateRev,
+        updatedAt,
+        updatedBy: data.updatedBy || '',
+      };
+    } catch {
+      if (!getOnline()) {
+        setStatus('offline', '오프라인 대기 중 · 연결 시 자동 동기화');
+        return { ok: false, reason: 'offline' };
+      }
+      setStatus('error', '동기화 서버 연결을 확인해 주세요.');
+      return { ok: false, reason: 'network-error' };
+    }
+  }
+
+  async function push(stateObj, tripData = latestTripData, { force = false } = {}) {
+    if (destroyed || !cleanRoom) {
+      return { ok: false, reason: 'invalid-room' };
+    }
+    if (tripData) {
+      latestTripData = tripData;
+    }
+    const payloadState = stripSensitiveForSync(stateObj, tripData || latestTripData);
+    if (!getOnline()) {
+      pendingState = payloadState;
+      setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
+      return { ok: false, reason: 'offline' };
+    }
+    if (typeof fetchFn !== 'function') {
+      setStatus('unsupported', '동기화 네트워크 기능을 사용할 수 없습니다.');
+      return { ok: false, reason: 'unsupported' };
+    }
+
+    setStatus('syncing', '동행자와 동기화 중...');
+    try {
+      const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
+      const res = await fetchFn(targetUrl, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({
+          state: payloadState,
+          baseRev: stateRev,
+          clientId: myClientId,
+          force: Boolean(force),
+        }),
+      });
+      const parsed = await parseJsonSafe(res);
+      if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+        setStatus('unsupported', 'Netlify 주소에서 자동 동기화가 활성화됩니다.');
+        return { ok: false, reason: 'unsupported' };
+      }
+
+      const data = parsed.data;
+      if (res.status === 409 && data.reason === 'conflict') {
+        stateRev = Number(data.rev || stateRev);
+        updatedAt = Number(data.updatedAt || Date.now());
+        pendingState = null;
+        if (data.state) {
+          onRemoteState?.(data);
+        }
+        setStatus('synced', '다른 동행자의 최신 변경을 먼저 반영했습니다.');
+        return { ok: false, reason: 'conflict', remote: data };
+      }
+
+      if (!res.ok || !data.ok) {
+        pendingState = payloadState;
+        setStatus('error', data.message || '동기화 저장에 실패했습니다.');
+        return { ok: false, reason: data.reason || 'http-error', status: res.status };
+      }
+
+      stateRev = Number(data.rev || stateRev + 1);
+      updatedAt = Number(data.updatedAt || Date.now());
+      pendingState = null;
+      setStatus('synced', '');
+      return { ok: true, rev: stateRev, updatedAt };
+    } catch {
+      pendingState = payloadState;
+      if (!getOnline()) {
+        setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
+        return { ok: false, reason: 'offline' };
+      }
+      setStatus('error', '네트워크 불안정으로 잠시 후 다시 동기화합니다.');
+      return { ok: false, reason: 'network-error' };
+    }
+  }
+
+  function schedulePush(stateObj, tripData) {
+    if (destroyed || !cleanRoom) return;
+    if (tripData) {
+      latestTripData = tripData;
+    }
+    pendingState = stripSensitiveForSync(stateObj, tripData || latestTripData);
+    if (!getOnline()) {
+      setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
+      return;
+    }
+    if (pushTimer) {
+      clearTimeout(pushTimer);
+    }
+    pushTimer = setTimeout(() => {
+      pushTimer = null;
+      if (pendingState && !destroyed) {
+        push(pendingState, latestTripData);
+      }
+    }, Math.max(0, Number(debounceMs) || 0));
+  }
+
+  async function flushPending(tripData = latestTripData) {
+    if (destroyed || !cleanRoom) return { ok: false, reason: 'invalid-room' };
+    if (tripData) {
+      latestTripData = tripData;
+    }
+    if (!pendingState) {
+      return pull();
+    }
+    return push(pendingState, latestTripData);
+  }
+
+  function startPolling(tripData = null) {
+    if (tripData) {
+      latestTripData = tripData;
+    }
+    if (destroyed || !cleanRoom || pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (!destroyed && getOnline() && status !== 'unsupported') {
+        if (pendingState) {
+          flushPending(latestTripData);
+        } else {
+          pull();
+        }
+      }
+    }, Math.max(1500, Number(pollIntervalMs) || 5000));
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function destroy() {
+    destroyed = true;
+    stopPolling();
+    if (pushTimer) {
+      clearTimeout(pushTimer);
+      pushTimer = null;
+    }
+    pendingState = null;
+  }
+
+  return {
+    pull,
+    push,
+    schedulePush,
+    flushPending,
+    startPolling,
+    stopPolling,
+    destroy,
+    getStatusSnapshot,
+  };
+}
+
+export function shouldInterceptOfflineMapClick(isOffline, href = '') {
+  return Boolean(isOffline) && /google\.[^/]+\/maps|maps\.app\.goo\.gl/i.test(String(href || ''));
+}
+
+export function resolveOfflineMapCopyPayload({
+  name = '',
+  address = '',
+  mapQuery = '',
+  area = '',
+} = {}) {
+  const cleanName = String(name || '').trim();
+  const cleanAddr = String(address || '').trim();
+  const cleanQuery = String(mapQuery || '').trim();
+  const cleanArea = String(area || '').trim();
+  const isQueryUrl = /^https?:\/\//i.test(cleanQuery);
+
+  let copyText = '';
+  if (cleanAddr) {
+    copyText = cleanName && !cleanAddr.includes(cleanName) ? `${cleanName} · ${cleanAddr}` : cleanAddr;
+  } else if (cleanQuery && !isQueryUrl) {
+    copyText = cleanName && !cleanQuery.includes(cleanName) ? `${cleanName} · ${cleanQuery}` : cleanQuery;
+  } else {
+    copyText = [cleanName, cleanArea].filter(Boolean).join(' · ') || '오사카 여행 장소';
+  }
+
+  const addressText = cleanAddr || (!isQueryUrl ? cleanQuery : '');
+  return {
+    copyText,
+    displayName: cleanName || cleanArea || '장소',
+    addressText,
+    hasJapaneseAddress: /[\u3040-\u30ff\u4e00-\u9faf]/.test(copyText),
+  };
+}
+
+export function computeBudgetConversion({
+  scope = 'total',
+  currency = 'JPY',
+  amount = 0,
+  travelerCount = 3,
+  krwPer100 = 920,
+} = {}) {
+  const safeScope = scope === 'perPerson' ? 'perPerson' : 'total';
+  const safeCurrency = currency === 'KRW' ? 'KRW' : 'JPY';
+  const safeCount = Math.max(1, Math.min(12, Math.round(Number(travelerCount) || 3)));
+  const parsedRate = Number(String(krwPer100 ?? 920).replace(/,/g, '').trim());
+  const safeKrwPer100 = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 920;
+  const exchangeRate = safeKrwPer100 / 100;
+
+  const parsedRaw = Number(String(amount ?? 0).replace(/,/g, '').trim());
+  const safeAmount = Number.isFinite(parsedRaw) && parsedRaw >= 0 ? Math.round(parsedRaw) : 0;
+
+  let totalJpy = 0;
+  let perPersonJpy = 0;
+  let totalKrw = 0;
+  let perPersonKrw = 0;
+
+  if (safeCurrency === 'KRW') {
+    totalKrw = safeScope === 'perPerson' ? safeAmount * safeCount : safeAmount;
+    perPersonKrw = Math.round(totalKrw / safeCount);
+    totalJpy = Math.round(totalKrw / exchangeRate);
+    perPersonJpy = Math.round(totalJpy / safeCount);
+  } else {
+    totalJpy = safeScope === 'perPerson' ? safeAmount * safeCount : safeAmount;
+    perPersonJpy = Math.round(totalJpy / safeCount);
+    totalKrw = Math.round(totalJpy * exchangeRate);
+    perPersonKrw = Math.round(perPersonJpy * exchangeRate);
+  }
+
+  return {
+    scope: safeScope,
+    currency: safeCurrency,
+    travelerCount: safeCount,
+    krwPer100: safeKrwPer100,
+    exchangeRate,
+    inputAmount: safeAmount,
+    totalJpy,
+    perPersonJpy,
+    totalKrw,
+    perPersonKrw,
+  };
+}
+
+export function convertBudgetInputOnScopeChange({
+  prevScope = 'total',
+  nextScope = 'total',
+  currency = 'JPY',
+  amount = 0,
+  travelerCount = 3,
+  krwPer100 = 920,
+} = {}) {
+  const conversion = computeBudgetConversion({
+    scope: prevScope,
+    currency,
+    amount,
+    travelerCount,
+    krwPer100,
+  });
+  const targetScope = nextScope === 'perPerson' ? 'perPerson' : 'total';
+  return {
+    scope: targetScope,
+    jpy: targetScope === 'perPerson' ? conversion.perPersonJpy : conversion.totalJpy,
+    krw: targetScope === 'perPerson' ? conversion.perPersonKrw : conversion.totalKrw,
+    conversion,
+  };
 }

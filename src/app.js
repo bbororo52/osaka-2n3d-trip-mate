@@ -2,6 +2,7 @@ import { FOOD_CATEGORIES, TRIP_DATA, getTripDataForPreset } from './data/tripDat
 import {
   OVERLAY_HISTORY_STATE_KEY,
   STORAGE_KEY,
+  SYNC_ROOM_STORAGE_KEY,
   addCustomAddedSpot,
   addExtraExpense,
   applyRecommendedAccommodation,
@@ -10,8 +11,10 @@ import {
   calculateDistanceMeters,
   calculateTaxFreeShopping,
   clearManualNowSpot,
+  computeBudgetConversion,
   computeChecklistProgress,
   computeClinicChecklistProgress,
+  computeFormattedNumericCursor,
   computeOverlayHistoryTransition,
   computePreservedScrollY,
   computeScheduleTimeDiffs,
@@ -19,8 +22,12 @@ import {
   computeSummary,
   computeTransitPassComparison,
   computeTripBalanceReport,
+  convertBudgetInputOnScopeChange,
+  copyTextWithFallback,
   createProfileStorageManager,
   createStorageAdapter,
+  createTripSyncClient,
+  detectInAppBrowser,
   dismissQuickGuide,
   evaluateDaySchedule,
   exportStateJson,
@@ -30,6 +37,8 @@ import {
   formatDistanceLabel,
   formatKakaoScheduleNotice,
   formatKakaoSettlementNotice,
+  formatSpotExpenseWithCommas,
+  generateSyncRoomCode,
   getAdjacentDayId,
   getDayAllSpots,
   getDayExecutionSummary,
@@ -40,12 +49,15 @@ import {
   getOpenOverlayLayerCount,
   getOrderedDaySpots,
   getResetImpactSummary,
+  getSafeBrowserStorage,
   getSpotCoords,
   getSpotTimingStatus,
   getUpcomingKeyDeadlines,
   importStateJson,
   maskSensitiveValue,
+  mergeRemoteSyncState,
   parseDayQueryParam,
+  parseSyncRoomQueryParam,
   partitionChecklistItemsByStatus,
   partitionDaySpotsByStatus,
   prefersReducedMotion,
@@ -59,7 +71,9 @@ import {
   resetVisitsOnly,
   resolveCustomSpotMapQuery,
   resolveNextOverlayToClose,
+  resolveOfflineMapCopyPayload,
   resolveSpotView,
+  sanitizeSyncRoomCode,
   selectPlanB,
   selectSpotTransit,
   setActiveDay,
@@ -69,6 +83,7 @@ import {
   setSpotExpense,
   setSpotNote,
   shiftDayTimeOffset,
+  shouldInterceptOfflineMapClick,
   toggleChecklistItem,
   toggleExtraExpensePersonal,
   toggleShowSensitive,
@@ -84,8 +99,11 @@ import {
 } from './core/tripStore.js';
 
 const VALID_HASH_TABS = new Set(['schedule', 'budget', 'flight', 'checklist']);
-const profileStore = createProfileStorageManager(
-  typeof window !== 'undefined' ? window.localStorage : null,
+const safeLocalStorage = getSafeBrowserStorage(typeof window !== 'undefined' ? window : null);
+const profileStore = createProfileStorageManager(safeLocalStorage);
+const inAppBrowserInfo = detectInAppBrowser(
+  typeof navigator !== 'undefined' ? navigator.userAgent : '',
+  typeof window !== 'undefined' ? window.location.href : '',
 );
 
 const initialLoadResult = profileStore.loadActiveState(TRIP_DATA);
@@ -103,6 +121,7 @@ let storageHealth = {
   message: initialLoadResult.message || '',
   bannerDismissed: false,
 };
+let inAppBannerDismissed = false;
 let lastUndoSnapshot = null;
 const spotExpenseErrors = {};
 const spotExpenseDrafts = {};
@@ -133,6 +152,7 @@ const expandedPastDays = new Set();
 const expandedCompletedChecklists = new Set();
 let lastRenderedTab = null;
 let pendingScrollAnchorSelector = null;
+let pendingFocusSelector = null;
 let skipNextScrollRestore = false;
 let recentFeedbackSpotId = null;
 let recentFeedbackType = null;
@@ -144,6 +164,28 @@ let ignoreNextOverlayPopstate = false;
 let gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
 let isOffline = typeof navigator !== 'undefined' ? navigator.onLine === false : false;
 let isSwReady = false;
+const budgetEditorDrafts = {
+  'quick-onboarding': { scope: 'total', lastCurrency: 'JPY' },
+  'integrated-settings': { scope: 'total', lastCurrency: 'JPY' },
+};
+let activeSyncRoomCode = '';
+try {
+  const urlRoom =
+    typeof window !== 'undefined' ? parseSyncRoomQueryParam(window.location.search || '') : '';
+  const storedRoom = safeLocalStorage ? sanitizeSyncRoomCode(safeLocalStorage.getItem(SYNC_ROOM_STORAGE_KEY) || '') : '';
+  activeSyncRoomCode = urlRoom || storedRoom;
+} catch {
+  activeSyncRoomCode = '';
+}
+let tripSyncClient = null;
+let syncUiState = {
+  roomCode: activeSyncRoomCode,
+  status: activeSyncRoomCode ? 'idle' : 'off',
+  rev: 0,
+  updatedAt: null,
+  message: '',
+  hasPending: false,
+};
 
 const mainEl = document.getElementById('app-main');
 const headerChipsEl = document.getElementById('header-chips');
@@ -173,6 +215,11 @@ function getDayQueryNumber(dayId) {
 function buildAppRelativeUrl(tabId, dayId = state.activeDayId) {
   const params = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
   params.set('day', getDayQueryNumber(dayId));
+  if (activeSyncRoomCode) {
+    params.set('room', activeSyncRoomCode);
+  } else {
+    params.delete('room');
+  }
   const basePath = typeof window !== 'undefined' ? window.location.pathname : '/';
   return `${basePath}?${params.toString()}#${tabId}`;
 }
@@ -316,15 +363,122 @@ function showToast(message, { undoable = false } = {}) {
   }, 2200);
 }
 
-function commitState(nextState, toastMsg = '', { undoable = false } = {}) {
-  lastUndoSnapshot = undoable ? { prevState: state } : null;
-  state = nextState;
+function setDragScrollLock(locked) {
+  if (typeof document === 'undefined' || !document.body) return;
+  document.body.classList.toggle('is-drag-scroll-locked', Boolean(locked));
+}
+
+function saveRoomCodeToBrowser(roomCode) {
+  if (!safeLocalStorage) return;
+  try {
+    if (roomCode) {
+      safeLocalStorage.setItem(SYNC_ROOM_STORAGE_KEY, roomCode);
+    } else {
+      safeLocalStorage.removeItem(SYNC_ROOM_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota/security failure
+  }
+}
+
+function applyRemoteSyncedState(remote) {
+  if (!remote || !remote.state) return;
+  const merged = mergeRemoteSyncState(state, remote.state, TRIP_DATA);
+  state = merged;
+  lastUndoSnapshot = null;
   const saveResult = profileStore.saveActiveState(state);
-  if (saveResult.ok) {
+  if (saveResult.profiles) {
     profileState = {
       activeProfileId: saveResult.profileId,
       profiles: saveResult.profiles,
     };
+  }
+  render();
+  showToast('🔄 동행자가 변경한 최신 일정·지출을 반영했습니다.');
+}
+
+function disconnectSyncRoom({ clearUrlAndStorage = true } = {}) {
+  if (tripSyncClient) {
+    tripSyncClient.destroy();
+    tripSyncClient = null;
+  }
+  if (clearUrlAndStorage) {
+    activeSyncRoomCode = '';
+    saveRoomCodeToBrowser('');
+    syncUiState = {
+      roomCode: '',
+      status: 'off',
+      rev: 0,
+      updatedAt: null,
+      message: '',
+      hasPending: false,
+    };
+    if (typeof window !== 'undefined') {
+      syncHashToTab(state.activeTab, state.activeDayId);
+    }
+    render();
+  }
+}
+
+function connectSyncRoom(roomCode, { pushInitialIfEmpty = false } = {}) {
+  const cleanRoom = sanitizeSyncRoomCode(roomCode);
+  if (!cleanRoom) return false;
+  if (tripSyncClient) {
+    tripSyncClient.destroy();
+    tripSyncClient = null;
+  }
+  activeSyncRoomCode = cleanRoom;
+  saveRoomCodeToBrowser(cleanRoom);
+  if (typeof window !== 'undefined') {
+    syncHashToTab(state.activeTab, state.activeDayId);
+  }
+  tripSyncClient = createTripSyncClient({
+    roomCode: cleanRoom,
+    onRemoteState(remote) {
+      applyRemoteSyncedState(remote);
+    },
+    onStatusChange(snapshot) {
+      syncUiState = snapshot;
+      renderProfileBar();
+    },
+  });
+  syncUiState = tripSyncClient.getStatusSnapshot();
+  renderProfileBar();
+
+  tripSyncClient.pull().then((pullRes) => {
+    if (pullRes?.ok && pullRes.empty && pushInitialIfEmpty && tripSyncClient) {
+      tripSyncClient.push(state, TRIP_DATA);
+    }
+  });
+  tripSyncClient.startPolling(TRIP_DATA);
+  return true;
+}
+
+function buildSyncShareUrl(roomCode = activeSyncRoomCode) {
+  const dayNum = getDayQueryNumber(state.activeDayId);
+  if (typeof window === 'undefined' || window.location.protocol === 'file:') {
+    const base = 'https://bbororo52.github.io/osaka-2n3d-trip-mate/';
+    return roomCode ? `${base}?day=${dayNum}&room=${encodeURIComponent(roomCode)}#${state.activeTab}` : `${base}?day=${dayNum}#${state.activeTab}`;
+  }
+  const params = new URLSearchParams(window.location.search);
+  params.set('day', dayNum);
+  if (roomCode) {
+    params.set('room', roomCode);
+  }
+  return `${window.location.origin}${window.location.pathname}?${params.toString()}#${state.activeTab}`;
+}
+
+function commitState(nextState, toastMsg = '', { undoable = false, skipSyncPush = false } = {}) {
+  lastUndoSnapshot = undoable ? { prevState: state } : null;
+  state = nextState;
+  const saveResult = profileStore.saveActiveState(state);
+  if (saveResult.profiles) {
+    profileState = {
+      activeProfileId: saveResult.profileId,
+      profiles: saveResult.profiles,
+    };
+  }
+  if (saveResult.ok) {
     if (storageHealth.status !== 'corrupted') {
       storageHealth = { status: 'ok', message: '', bannerDismissed: false };
     }
@@ -334,6 +488,9 @@ function commitState(nextState, toastMsg = '', { undoable = false } = {}) {
       message: saveResult.message,
       bannerDismissed: false,
     };
+  }
+  if (!skipSyncPush && tripSyncClient && activeSyncRoomCode) {
+    tripSyncClient.schedulePush(state, TRIP_DATA);
   }
   render();
   if (toastMsg) showToast(toastMsg, { undoable });
@@ -346,6 +503,8 @@ function resetTransientUiForProfileSwitch() {
   activePhraseId = null;
   pendingResetScope = null;
   activeDrag = null;
+  setDragScrollLock(false);
+  pendingFocusSelector = null;
   showSecretEditForm = false;
   openSpotDrawers.clear();
   openSpotDetails.clear();
@@ -402,6 +561,54 @@ function renderProfileBar() {
     `
     : '';
 
+  const syncBarHtml = (() => {
+    if (!activeSyncRoomCode) {
+      return `
+        <div class="sync-bar" aria-label="동행자 3명 실시간 동기화">
+          <div class="sync-status-wrap">
+            <span class="sync-status-pill">👥 3명 동행 화면 공유</span>
+            <span class="small muted">한 명이 바꾸면 나머지 2명도 똑같이 보입니다</span>
+          </div>
+          <div class="sync-bar-actions">
+            <button type="button" class="btn btn-sm btn-primary" data-action="start-team-sync">🔗 3명 공동 동기화 시작</button>
+          </div>
+        </div>
+      `;
+    }
+    const statusLabelMap = {
+      synced: '🟢 3명 자동 동기화 중',
+      syncing: '🔄 동기화 중...',
+      offline: '📴 오프라인 대기 중',
+      unsupported: 'ℹ️ Netlify 주소에서 실시간 반영',
+      error: '⚠️ 재연결 대기 중',
+      idle: '🔄 연결 준비 중...',
+    };
+    const pillClass =
+      syncUiState.status === 'synced'
+        ? 'is-synced'
+        : syncUiState.status === 'syncing' || syncUiState.status === 'idle'
+          ? 'is-syncing'
+          : syncUiState.status === 'offline' || syncUiState.status === 'error'
+            ? 'is-offline'
+            : '';
+    const statusText = statusLabelMap[syncUiState.status] || '🔄 연결 중';
+    const roomShort = activeSyncRoomCode.slice(-6).toUpperCase();
+    return `
+      <div class="sync-bar" aria-label="동행자 3명 실시간 동기화 상태">
+        <div class="sync-status-wrap">
+          <span class="sync-status-pill ${pillClass}">${escapeHtml(statusText)}</span>
+          <span class="small muted">방 ${escapeHtml(roomShort)} · 예약번호 제외</span>
+          ${syncUiState.message && syncUiState.status !== 'synced' ? `<span class="small muted">(${escapeHtml(syncUiState.message)})</span>` : ''}
+        </div>
+        <div class="sync-bar-actions">
+          <button type="button" class="btn btn-sm btn-soft" data-action="copy-sync-link">🔗 공유 링크 복사</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="sync-now">↻ 지금 맞춤</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="leave-team-sync">해제</button>
+        </div>
+      </div>
+    `;
+  })();
+
   profileBarEl.innerHTML = `
     <div class="profile-bar-row">
       <div class="profile-pills">
@@ -411,6 +618,7 @@ function renderProfileBar() {
       ${savedLabel ? `<span class="stat-chip">${escapeHtml(activeProfile.name)} · ${escapeHtml(savedLabel)}</span>` : ''}
     </div>
     ${addFormHtml}
+    ${syncBarHtml}
   `;
 }
 
@@ -458,7 +666,7 @@ function switchTab(nextTab, { syncHash = true } = {}) {
   if (syncHash) {
     syncHashToTab(nextTab);
   }
-  commitState(setActiveTab(state, nextTab));
+  commitState(setActiveTab(state, nextTab), '', { skipSyncPush: true });
   if (typeof window !== 'undefined') {
     const savedY = Number(tabScrollPositions[nextTab] || 0);
     const restoreScroll = () => window.scrollTo({ top: savedY, behavior: 'auto' });
@@ -485,7 +693,7 @@ function renderHeaderChips(summary) {
     ? `${summary.travelerCount}인 초과 ${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
     : `${summary.travelerCount}인 잔액 ${formatJpy(summary.remainingBudgetJpy)} (1인 ${formatJpy(summary.perPerson.remainingJpy)})`;
   const networkChip = isOffline
-    ? '<span class="stat-chip warn">📴 오프라인 모드</span>'
+    ? '<span class="stat-chip is-offline-badge" role="status">📴 오프라인 · 지도 클릭 시 주소 복사</span>'
     : isSwReady
       ? '<span class="stat-chip">📶 오프라인 준비됨</span>'
       : '';
@@ -494,6 +702,63 @@ function renderHeaderChips(summary) {
     <span class="stat-chip">진행 ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)</span>
     <span class="${remainClass}">${remainLabel}</span>
     ${networkChip}
+  `;
+}
+
+function renderOfflineStatusBanner() {
+  if (!isOffline) return '';
+  return `
+    <section class="offline-status-banner" role="status" aria-live="polite">
+      <div><strong>📴 오프라인 모드 · 저장된 일정·체크·예산 사용 가능</strong></div>
+      <div class="small">인터넷이 없는 상태에서는 <strong>📍 지도</strong> 버튼을 누르면 구글맵 오류 페이지 대신 <strong>일본어 주소·장소명이 자동 복사</strong>되어 오프라인 지도 앱에 바로 붙여넣을 수 있습니다.</div>
+    </section>
+  `;
+}
+
+function renderMapLinkAttributes({ name = '', address = '', mapQuery = '', area = '' } = {}) {
+  return `data-map-link="true" data-map-name="${escapeHtml(name)}" data-map-address="${escapeHtml(address)}" data-map-query="${escapeHtml(mapQuery)}" data-map-area="${escapeHtml(area)}"`;
+}
+
+function formatBudgetConversionPreviewHtml(conv) {
+  return `전체 <strong>${formatJpy(conv.totalJpy)}</strong> (${formatKrw(conv.totalKrw)}) · 1인당 <strong>${formatJpy(conv.perPersonJpy)}</strong> (${formatKrw(conv.perPersonKrw)}) · 적용 환율 100엔=${Math.round(conv.krwPer100).toLocaleString('ko-KR')}원`;
+}
+
+function renderBudgetEditorSection(formKey, { travelerCount, krwPer100, totalBudgetJpy }) {
+  const draft = budgetEditorDrafts[formKey] || { scope: 'total', lastCurrency: 'JPY' };
+  const scope = draft.scope === 'perPerson' ? 'perPerson' : 'total';
+  const conv = computeBudgetConversion({
+    scope: 'total',
+    currency: 'JPY',
+    amount: totalBudgetJpy,
+    travelerCount,
+    krwPer100,
+  });
+  const jpyDisplayVal = formatSpotExpenseWithCommas(scope === 'perPerson' ? conv.perPersonJpy : conv.totalJpy);
+  const krwDisplayVal = formatSpotExpenseWithCommas(scope === 'perPerson' ? conv.perPersonKrw : conv.totalKrw);
+
+  return `
+    <div class="budget-editor-box" data-budget-editor="${escapeHtml(formKey)}">
+      <div class="budget-editor-head">
+        <span class="field-label" style="margin:0;">여행 예산 기준 · 원화(₩)↔엔화(¥) 자동 환산</span>
+        <div class="budget-scope-toggle" role="group" aria-label="예산 입력 기준 선택">
+          <button type="button" class="budget-scope-btn ${scope === 'total' ? 'is-active' : ''}" data-action="toggle-budget-scope" data-form-key="${escapeHtml(formKey)}" data-scope="total" aria-pressed="${String(scope === 'total')}">${conv.travelerCount}인 총액</button>
+          <button type="button" class="budget-scope-btn ${scope === 'perPerson' ? 'is-active' : ''}" data-action="toggle-budget-scope" data-form-key="${escapeHtml(formKey)}" data-scope="perPerson" aria-pressed="${String(scope === 'perPerson')}">1인당 금액</button>
+        </div>
+      </div>
+      <input type="hidden" name="budgetScope" value="${escapeHtml(scope)}" />
+      <input type="hidden" name="totalBudgetJpy" value="${conv.totalJpy}" />
+      <div class="budget-currency-pair">
+        <label class="field-label">
+          <span data-budget-jpy-label>${scope === 'perPerson' ? '1인당 예산 (JPY · ¥)' : `${conv.travelerCount}인 총 예산 (JPY · ¥)`}</span>
+          <input type="text" inputmode="numeric" name="budgetJpyInput" data-budget-field="jpy" class="input" value="${escapeHtml(jpyDisplayVal)}" placeholder="예: 225,000" required />
+        </label>
+        <label class="field-label">
+          <span data-budget-krw-label>${scope === 'perPerson' ? '1인당 원화 환산 (KRW · 원)' : `${conv.travelerCount}인 총 원화 환산 (KRW · 원)`}</span>
+          <input type="text" inputmode="numeric" name="budgetKrwInput" data-budget-field="krw" class="input" value="${escapeHtml(krwDisplayVal)}" placeholder="예: 2,070,000" required />
+        </label>
+      </div>
+      <div class="budget-convert-preview" data-budget-preview aria-live="polite">${formatBudgetConversionPreviewHtml(conv)}</div>
+    </div>
   `;
 }
 
@@ -513,7 +778,27 @@ function renderStorageBadge() {
   if (storageHealth.status === 'corrupted') {
     return '<span class="badge badge-amber">⚠️ 복구됨</span>';
   }
-  return '<span class="badge badge-danger">⚠️ 저장 실패</span>';
+  return '<span class="badge badge-danger">⚠️ 임시 메모리 모드</span>';
+}
+
+function renderInAppBrowserBanner() {
+  if (!inAppBrowserInfo.isKakaoTalk || inAppBannerDismissed) {
+    return '';
+  }
+  const externalBtnHtml = inAppBrowserInfo.externalOpenUrl
+    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(inAppBrowserInfo.externalOpenUrl)}">🌐 외부 브라우저로 열기</a>`
+    : '';
+  return `
+    <section class="inapp-browser-banner" role="region" aria-label="외부 브라우저 이용 안내">
+      <div><strong>💬 카카오톡 인앱 브라우저 안내</strong></div>
+      <div class="small">${escapeHtml(inAppBrowserInfo.guideMessage)}</div>
+      <div class="inapp-browser-actions">
+        ${externalBtnHtml}
+        <button type="button" class="btn btn-sm btn-soft" data-action="copy-external-url">🔗 주소 복사</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-inapp-banner">닫기</button>
+      </div>
+    </section>
+  `;
 }
 
 function renderStorageStatusBanner() {
@@ -526,7 +811,7 @@ function renderStorageStatusBanner() {
     storageHealth.status === 'unavailable';
   return `
     <section class="storage-status-banner ${isDanger ? 'is-danger' : ''}" role="alert">
-      <div><strong>${isDanger ? '⚠️ 로컬 저장 실패 안내' : '⚠️ 손상 데이터 복구 안내'}</strong></div>
+      <div><strong>${isDanger ? '⚠️ 임시 메모리 모드로 동작 중' : '⚠️ 손상 데이터 복구 안내'}</strong></div>
       <div class="small">${escapeHtml(storageHealth.message)}</div>
       <div class="storage-status-actions">
         <button type="button" class="btn btn-sm btn-soft" data-action="export-copy">📋 JSON 백업 복사</button>
@@ -623,7 +908,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       }
       <div class="now-actions">
         <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 방문 완료</button>
-        <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+        <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
         <button type="button" class="btn btn-soft" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">자세히</button>
       </div>
       ${
@@ -702,7 +987,7 @@ function renderScheduleTab(summary) {
           <div class="small">14:50 간사이공항 T1 출발(진에어 LJ0330) 기준 12:20 공항 도착 목표입니다. 11:15까지 코인라커·보냉백(기내 휴대)을 정리하고 난카이 난바역으로 출발하세요.</div>
           ${airportTransitHtml}
           <div class="input-row">
-            <a class="btn btn-sm btn-primary" href="${escapeHtml(buildGoogleMapsUrl('Nankai Namba Station Osaka'))}" target="_blank" rel="noopener noreferrer">📍 난카이 난바역 길찾기</a>
+            <a class="btn btn-sm btn-primary" href="${escapeHtml(buildGoogleMapsUrl('Nankai Namba Station Osaka'))}" ${renderMapLinkAttributes({ name: '난카이 난바역 (南海なんば駅)', address: '大阪府大阪市中央区難波5-1-60', mapQuery: 'Nankai Namba Station Osaka', area: '난바' })} target="_blank" rel="noopener noreferrer">📍 난카이 난바역 길찾기</a>
             <button type="button" class="btn btn-sm btn-ghost" data-action="go-flight-tab">✈️ 항공·수하물 확인</button>
           </div>
         </section>
@@ -896,12 +1181,13 @@ function renderScheduleTab(summary) {
             <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="1000">+¥1,000</button>
             <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="3000">+¥3,000</button>
             <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="5000">+¥5,000</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="add-spot-chip" data-spot-id="${escapeHtml(r.id)}" data-amount="10000">+¥10,000</button>
             <button type="button" class="btn btn-sm btn-ghost" data-action="use-estimated-expense" data-spot-id="${escapeHtml(r.id)}" data-amount="${r.estimatedJpy}">예상금액 입력</button>
           </div>
           ${(() => {
             const expenseError = spotExpenseErrors[r.id] || '';
             const expenseInputVal =
-              spotExpenseDrafts[r.id] ?? (r.actualJpy !== null ? String(r.actualJpy) : '');
+              spotExpenseDrafts[r.id] ?? (r.actualJpy !== null ? formatSpotExpenseWithCommas(r.actualJpy) : '');
             return `
               <form class="input-row" data-form="spot-expense" data-spot-id="${escapeHtml(r.id)}" novalidate>
                 <input
@@ -909,7 +1195,7 @@ function renderScheduleTab(summary) {
                   inputmode="numeric"
                   class="input input-inline ${expenseError ? 'is-invalid' : ''}"
                   name="amountJpy"
-                  placeholder="${count}인 실제 지출 엔화 (예: 7500)"
+                  placeholder="${count}인 실제 지출 엔화 (예: 7,500)"
                   value="${escapeHtml(expenseInputVal)}"
                   aria-invalid="${Boolean(expenseError)}"
                 />
@@ -1018,7 +1304,7 @@ function renderScheduleTab(summary) {
             <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
               ${r.completed ? '✓ 완료됨' : '✓ 완료'}
             </button>
-            <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+            <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
           </div>
           ${expandedBodyHtml}
         </article>
@@ -1080,7 +1366,7 @@ function renderScheduleTab(summary) {
               </div>
               <div class="gps-toolbar-actions">
                 <button type="button" class="btn btn-sm btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(nearest.dayId)}" data-spot-id="${escapeHtml(nearest.spotId)}">카드 보기</button>
-                <a class="btn btn-sm btn-primary" href="${escapeHtml(nearest.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 내 위치 출발</a>
+                <a class="btn btn-sm btn-primary" href="${escapeHtml(nearest.mapUrl)}" ${renderMapLinkAttributes({ name: nearest.name, address: nearest.address || '', mapQuery: nearest.mapQuery || nearest.name, area: nearest.area || '' })} target="_blank" rel="noopener noreferrer">📍 내 위치 출발</a>
               </div>
             </div>
           `
@@ -1154,10 +1440,11 @@ function renderQuickOnboardingCard(summary) {
           100엔당 원화 (KRW)
           <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
         </label>
-        <label class="field-label">
-          ${count}인 총 여행 예산 (JPY)
-          <input type="number" name="totalBudgetJpy" class="input" min="0" step="1000" value="${state.settings.totalBudgetJpy}" required />
-        </label>
+        ${renderBudgetEditorSection('quick-onboarding', {
+          travelerCount: count,
+          krwPer100: ratePer100,
+          totalBudgetJpy: state.settings.totalBudgetJpy,
+        })}
         <label class="field-label">
           동행자 1 (선택)
           <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
@@ -1873,7 +2160,7 @@ function renderFlightTab() {
         </div>
         <div class="input-row">
           <button type="button" class="btn btn-sm btn-matcha" data-action="apply-rec-acc" data-rec-id="${escapeHtml(rec.id)}">이 숙소로 적용</button>
-          <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(rec.mapQuery))}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+          <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(rec.mapQuery))}" ${renderMapLinkAttributes({ name: rec.name, address: rec.address || '', mapQuery: rec.mapQuery, area: rec.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
         </div>
       </div>
     `,
@@ -1895,7 +2182,7 @@ function renderFlightTab() {
         </div>
         <div class="input-row">
           <button type="button" class="btn btn-sm btn-clinic" data-action="apply-rec-clinic" data-rec-id="${escapeHtml(rec.id)}">이 후보로 입력</button>
-          <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(rec.mapQuery))}" target="_blank" rel="noopener noreferrer">📍 구글맵 검색</a>
+          <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(rec.mapQuery))}" ${renderMapLinkAttributes({ name: rec.name, address: rec.address || '', mapQuery: rec.mapQuery, area: rec.area })} target="_blank" rel="noopener noreferrer">📍 구글맵 검색</a>
         </div>
       </div>
     `,
@@ -2153,7 +2440,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         </div>
         ${
           accMapUrl
-            ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
+            ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" ${renderMapLinkAttributes({ name: acc.name || '확정 숙소', address: acc.address || '', mapQuery: accMapQuery, area: acc.area || '' })} target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
             : '<span class="badge">주소 입력 시 구글맵 활성화</span>'
         }
       </div>
@@ -2204,7 +2491,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         </div>
         ${
           clinicMapUrl
-            ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
+            ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" ${renderMapLinkAttributes({ name: clinic.name || '클리닉', address: clinic.address || '', mapQuery: clinicMapQuery, area: clinic.area || '' })} target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
             : '<span class="badge badge-clinic">사전 예약 필수</span>'
         }
       </div>
@@ -2510,10 +2797,11 @@ function renderChecklistTab() {
             100엔당 원화 (KRW)
             <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
           </label>
-          <label class="field-label">
-            ${travelerCount}인 총 여행 예산 (JPY)
-            <input type="number" name="totalBudgetJpy" class="input" min="0" step="1000" value="${state.settings.totalBudgetJpy}" required />
-          </label>
+          ${renderBudgetEditorSection('integrated-settings', {
+            travelerCount,
+            krwPer100: ratePer100,
+            totalBudgetJpy: state.settings.totalBudgetJpy,
+          })}
           <label class="field-label">
             동행자 1
             <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
@@ -2667,7 +2955,7 @@ function renderPlanBSheet() {
                 <button type="button" class="btn btn-sm ${isSelected ? 'btn-matcha' : 'btn-primary'}" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="${escapeHtml(pb.id)}">
                   ${isSelected ? '✓ 현재 적용 중' : isFoodSpot ? '이 맛집으로 변경' : '이 대안으로 교체'}
                 </button>
-                <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(pb.mapQuery))}" target="_blank" rel="noopener noreferrer">📍 지도</a>
+                <a class="btn btn-sm btn-ghost" href="${escapeHtml(buildGoogleMapsUrl(pb.mapQuery))}" ${renderMapLinkAttributes({ name: pb.name, address: pb.address || '', mapQuery: pb.mapQuery, area: pb.area || '' })} target="_blank" rel="noopener noreferrer">📍 지도</a>
               </div>
             </div>
           `;
@@ -2825,7 +3113,8 @@ function readFallbackStateJson() {
     return exportStateJson(state);
   } catch {
     try {
-      return (typeof window !== 'undefined' && window.localStorage?.getItem(STORAGE_KEY)) || '{}';
+      const storage = getSafeBrowserStorage(typeof window !== 'undefined' ? window : null);
+      return (storage && storage.getItem(STORAGE_KEY)) || '{}';
     } catch {
       return '{}';
     }
@@ -2876,20 +3165,14 @@ function renderFatalErrorFallback(err) {
   if (copyBtn) {
     copyBtn.addEventListener('click', () => {
       const jsonText = readFallbackStateJson();
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard
-          .writeText(jsonText)
-          .then(() => {
-            if (statusEl) statusEl.textContent = '백업 JSON을 클립보드에 복사했습니다.';
-          })
-          .catch(() => {
-            window.prompt('아래 백업 JSON을 복사해 보관하세요.', jsonText);
-            if (statusEl) statusEl.textContent = '복사 창에서 백업 JSON을 확인해 주세요.';
-          });
-      } else {
+      copyTextWithFallback(jsonText).then((res) => {
+        if (res.ok) {
+          if (statusEl) statusEl.textContent = '백업 JSON을 클립보드에 복사했습니다.';
+          return;
+        }
         window.prompt('아래 백업 JSON을 복사해 보관하세요.', jsonText);
         if (statusEl) statusEl.textContent = '복사 창에서 백업 JSON을 확인해 주세요.';
-      }
+      });
     });
   }
 
@@ -2960,7 +3243,8 @@ function render() {
       mainEl.style.minHeight = `${prevMainHeight}px`;
     }
 
-    const bannerHtml = renderStorageStatusBanner();
+    const bannerHtml =
+      renderOfflineStatusBanner() + renderInAppBrowserBanner() + renderStorageStatusBanner();
     if (state.activeTab === 'schedule') {
       mainEl.innerHTML = bannerHtml + renderScheduleTab(summary);
     } else if (state.activeTab === 'budget') {
@@ -3009,6 +3293,18 @@ function render() {
     skipNextScrollRestore = false;
     lastRenderedTab = state.activeTab;
 
+    if (pendingFocusSelector) {
+      const focusEl = mainEl.querySelector(pendingFocusSelector);
+      if (focusEl && typeof focusEl.focus === 'function') {
+        try {
+          focusEl.focus({ preventScroll: true });
+        } catch {
+          focusEl.focus();
+        }
+      }
+      pendingFocusSelector = null;
+    }
+
     renderPlanBSheet();
     renderResetConfirmModal();
     renderPhraseOverlay();
@@ -3021,34 +3317,170 @@ function render() {
   } catch (err) {
     if (mainEl) mainEl.style.minHeight = '';
     pendingScrollAnchorSelector = null;
+    pendingFocusSelector = null;
     skipNextScrollRestore = false;
     renderFatalErrorFallback(err);
   }
 }
 
-function fallbackCopySos(copyText, sosName) {
-  try {
-    const textarea = document.createElement('textarea');
-    textarea.value = copyText;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    textarea.style.pointerEvents = 'none';
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-    document.body.removeChild(textarea);
-    if (ok) {
-      showToast(`📋 ${sosName} 정보를 복사했습니다.`);
-      return;
+function copyWithFeedback(text, successMsg, promptLabel) {
+  return copyTextWithFallback(text).then((res) => {
+    if (res.ok) {
+      showToast(successMsg);
+      return true;
     }
-  } catch {
-    // ignore and fall through to guidance toast
+    if (typeof window !== 'undefined' && typeof window.prompt === 'function' && promptLabel) {
+      window.prompt(promptLabel, text);
+      showToast('복사 창에서 내용을 길게 눌러 복사해 주세요.');
+    } else {
+      showToast('클립보드 복사를 지원하지 않는 환경입니다. 화면에서 길게 눌러 복사해 주세요.');
+    }
+    return false;
+  });
+}
+
+function resolvePostCollapseFocusSelector(dayObj, nextState, activeData = getActiveTripData()) {
+  if (!dayObj || dayObj.id !== nextState.activeDayId) {
+    return null;
   }
-  showToast('클립보드 복사를 지원하지 않는 환경입니다. 화면의 주소를 길게 눌러 복사해 주세요.');
+  const evaluated = evaluateDaySchedule(dayObj, nextState, activeData);
+  const { activeSpots } = partitionDaySpotsByStatus(evaluated.spots);
+  if (activeSpots.length > 0) {
+    return `#spot-card-${escapeSelectorValue(activeSpots[0].id)} .spot-summary-trigger`;
+  }
+  return '.past-spots-bar [data-action="toggle-past-spots"]';
+}
+
+function resolveProfileTransitionStorageHealth({
+  prevHealth = storageHealth,
+  saveRes = null,
+  loadRes = null,
+  metaUsedMemoryFallback = false,
+} = {}) {
+  if (loadRes && (loadRes.status === 'corrupted' || loadRes.status === 'unavailable')) {
+    return {
+      status: loadRes.status,
+      message:
+        loadRes.message ||
+        prevHealth?.message ||
+        '브라우저 저장소를 사용할 수 없어 임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.',
+      bannerDismissed: false,
+    };
+  }
+  if (saveRes && !saveRes.ok) {
+    return {
+      status: saveRes.reason || 'unavailable',
+      message:
+        saveRes.message ||
+        prevHealth?.message ||
+        '임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.',
+      bannerDismissed: false,
+    };
+  }
+  if (loadRes?.memoryFallback || metaUsedMemoryFallback) {
+    const prevIsMemory =
+      prevHealth?.status === 'quota' ||
+      prevHealth?.status === 'blocked' ||
+      prevHealth?.status === 'unavailable';
+    return {
+      status: prevIsMemory ? prevHealth.status : 'unavailable',
+      message:
+        prevHealth?.message ||
+        '기기 저장소에 기록하지 못해 임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.',
+      bannerDismissed: false,
+    };
+  }
+  return { status: 'ok', message: '', bannerDismissed: false };
+}
+
+function syncBudgetEditorFormInputs(form, { activeField = null } = {}) {
+  if (!form) return null;
+  const formKey = form.dataset.form || 'quick-onboarding';
+  const draft = budgetEditorDrafts[formKey] || (budgetEditorDrafts[formKey] = { scope: 'total', lastCurrency: 'JPY' });
+
+  const scopeInput = form.querySelector('input[name="budgetScope"]');
+  const totalHiddenInput = form.querySelector('input[name="totalBudgetJpy"]');
+  const countInput = form.querySelector('input[name="travelerCount"]');
+  const rateInput = form.querySelector('input[name="krwPer100"]');
+  const jpyInput = form.querySelector('input[name="budgetJpyInput"]');
+  const krwInput = form.querySelector('input[name="budgetKrwInput"]');
+  const previewEl = form.querySelector('[data-budget-preview]');
+  const jpyLabelEl = form.querySelector('[data-budget-jpy-label]');
+  const krwLabelEl = form.querySelector('[data-budget-krw-label]');
+  const totalScopeBtn = form.querySelector('[data-action="toggle-budget-scope"][data-scope="total"]');
+
+  const scope = scopeInput?.value === 'perPerson' ? 'perPerson' : 'total';
+  draft.scope = scope;
+
+  if (activeField === 'jpy') {
+    draft.lastCurrency = 'JPY';
+  } else if (activeField === 'krw') {
+    draft.lastCurrency = 'KRW';
+  }
+
+  const currency = draft.lastCurrency === 'KRW' ? 'KRW' : 'JPY';
+  const sourceInput = currency === 'KRW' ? krwInput : jpyInput;
+  const travelerCount = Number(countInput?.value || state.settings.travelerCount || 3);
+  const krwPer100 = Number(rateInput?.value || Math.round((state.settings.exchangeRate || 9.2) * 100));
+
+  const conv = computeBudgetConversion({
+    scope,
+    currency,
+    amount: sourceInput ? sourceInput.value : state.settings.totalBudgetJpy,
+    travelerCount,
+    krwPer100,
+  });
+
+  const targetJpyDisplay = scope === 'perPerson' ? conv.perPersonJpy : conv.totalJpy;
+  const targetKrwDisplay = scope === 'perPerson' ? conv.perPersonKrw : conv.totalKrw;
+
+  if (jpyInput && activeField !== 'jpy') {
+    jpyInput.value = formatSpotExpenseWithCommas(targetJpyDisplay);
+  }
+  if (krwInput && activeField !== 'krw') {
+    krwInput.value = formatSpotExpenseWithCommas(targetKrwDisplay);
+  }
+  if (totalHiddenInput) {
+    totalHiddenInput.value = String(conv.totalJpy);
+  }
+  if (totalScopeBtn) {
+    totalScopeBtn.textContent = `${conv.travelerCount}인 총액`;
+  }
+  if (jpyLabelEl) {
+    jpyLabelEl.textContent =
+      scope === 'perPerson' ? '1인당 예산 (JPY · ¥)' : `${conv.travelerCount}인 총 예산 (JPY · ¥)`;
+  }
+  if (krwLabelEl) {
+    krwLabelEl.textContent =
+      scope === 'perPerson' ? '1인당 원화 환산 (KRW · 원)' : `${conv.travelerCount}인 총 원화 환산 (KRW · 원)`;
+  }
+  if (previewEl) {
+    previewEl.innerHTML = formatBudgetConversionPreviewHtml(conv);
+  }
+  return conv;
 }
 
 document.addEventListener('click', (event) => {
+  const mapLink = event.target.closest('a[data-map-link="true"]');
+  if (mapLink) {
+    const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (shouldInterceptOfflineMapClick(offlineNow, mapLink.getAttribute('href') || '')) {
+      event.preventDefault();
+      const payload = resolveOfflineMapCopyPayload({
+        name: mapLink.dataset.mapName || '',
+        address: mapLink.dataset.mapAddress || '',
+        mapQuery: mapLink.dataset.mapQuery || '',
+        area: mapLink.dataset.mapArea || '',
+      });
+      copyWithFeedback(
+        payload.copyText,
+        `📴 오프라인 상태라 구글맵 대신 주소를 복사했습니다: ${payload.copyText}`,
+        '오프라인 상태입니다. 아래 장소·일본어 주소를 복사해 오프라인 지도에 붙여넣으세요.',
+      );
+      return;
+    }
+  }
+
   const navBtn = event.target.closest('.nav-btn[data-tab]');
   if (navBtn) {
     event.preventDefault();
@@ -3064,36 +3496,138 @@ document.addEventListener('click', (event) => {
   pendingScrollAnchorSelector = captureInteractionAnchor(actionEl);
 
   if (action === 'copy-page-link') {
-    const dayNum = getDayQueryNumber(state.activeDayId);
-    const shareUrl =
-      window.location.protocol === 'file:'
-        ? `https://bbororo52.github.io/osaka-2n3d-trip-mate/?day=${dayNum}#${state.activeTab}`
-        : `${window.location.origin}${buildAppRelativeUrl(state.activeTab, state.activeDayId)}`;
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard
-        .writeText(shareUrl)
-        .then(() => showToast('현재 페이지 링크를 복사했습니다!'))
-        .catch(() => {
-          window.prompt('아래 링크를 복사해 공유하세요.', shareUrl);
-        });
-    } else {
-      window.prompt('아래 링크를 복사해 공유하세요.', shareUrl);
+    const shareUrl = buildSyncShareUrl(activeSyncRoomCode);
+    copyWithFeedback(
+      shareUrl,
+      activeSyncRoomCode
+        ? '3명 공동 동기화 링크를 복사했습니다!'
+        : '현재 페이지 링크를 복사했습니다!',
+      '아래 링크를 복사해 공유하세요.',
+    );
+    return;
+  }
+
+  if (action === 'start-team-sync') {
+    const roomCode = activeSyncRoomCode || generateSyncRoomCode('osaka');
+    connectSyncRoom(roomCode, { pushInitialIfEmpty: true });
+    const shareUrl = buildSyncShareUrl(roomCode);
+    copyWithFeedback(
+      shareUrl,
+      '3명 공동 동기화를 시작하고 공유 링크를 복사했습니다! 카톡에 붙여넣어 함께 여세요.',
+      '아래 3명 공동 동기화 전용 링크를 복사해 동행자에게 보내세요.',
+    );
+    return;
+  }
+
+  if (action === 'copy-sync-link') {
+    if (!activeSyncRoomCode) return;
+    const shareUrl = buildSyncShareUrl(activeSyncRoomCode);
+    copyWithFeedback(
+      shareUrl,
+      '동행자 3명 공유 링크를 복사했습니다! 이 링크로 열면 자동으로 같은 화면이 동기화됩니다.',
+      '아래 공유 링크를 복사해 동행자에게 전달하세요.',
+    );
+    return;
+  }
+
+  if (action === 'sync-now') {
+    if (!tripSyncClient) return;
+    tripSyncClient.flushPending(TRIP_DATA).then((res) => {
+      if (res?.ok) {
+        showToast('🔄 최신 동행자 기록과 동기화를 완료했습니다.');
+      } else if (res?.reason === 'unsupported') {
+        showToast('ℹ️ Netlify 배포 주소에서 자동 동기화가 동작합니다.');
+      } else if (res?.reason === 'offline') {
+        showToast('📴 오프라인 상태입니다. 연결 시 자동 동기화됩니다.');
+      }
+    });
+    return;
+  }
+
+  if (action === 'leave-team-sync') {
+    disconnectSyncRoom({ clearUrlAndStorage: true });
+    showToast('3명 공동 동기화를 해제했습니다. 이 기기에만 독립 저장됩니다.');
+    return;
+  }
+
+  if (action === 'toggle-budget-scope') {
+    const form = actionEl.closest('form');
+    if (!form) return;
+    const nextScope = actionEl.dataset.scope === 'perPerson' ? 'perPerson' : 'total';
+    const formKey = form.dataset.form || actionEl.dataset.formKey || 'quick-onboarding';
+    const draft = budgetEditorDrafts[formKey] || (budgetEditorDrafts[formKey] = { scope: 'total', lastCurrency: 'JPY' });
+    const prevScope = form.querySelector('input[name="budgetScope"]')?.value === 'perPerson' ? 'perPerson' : 'total';
+    const currency = draft.lastCurrency === 'KRW' ? 'KRW' : 'JPY';
+    const jpyInput = form.querySelector('input[name="budgetJpyInput"]');
+    const krwInput = form.querySelector('input[name="budgetKrwInput"]');
+    const countInput = form.querySelector('input[name="travelerCount"]');
+    const rateInput = form.querySelector('input[name="krwPer100"]');
+
+    const rawJpy = String(jpyInput?.value ?? '').trim();
+    const rawKrw = String(krwInput?.value ?? '').trim();
+    let sourceCurrency = currency;
+    let sourceScope = prevScope;
+    let sourceAmount = currency === 'KRW' ? rawKrw : rawJpy;
+    if (!sourceAmount) {
+      if (currency === 'KRW' && rawJpy) {
+        sourceCurrency = 'JPY';
+        sourceAmount = rawJpy;
+      } else if (currency === 'JPY' && rawKrw) {
+        sourceCurrency = 'KRW';
+        sourceAmount = rawKrw;
+      } else {
+        sourceCurrency = 'JPY';
+        sourceScope = 'total';
+        sourceAmount = state.settings.totalBudgetJpy;
+      }
     }
+
+    const converted = convertBudgetInputOnScopeChange({
+      prevScope: sourceScope,
+      nextScope,
+      currency: sourceCurrency,
+      amount: sourceAmount,
+      travelerCount: Number(countInput?.value || state.settings.travelerCount || 3),
+      krwPer100: Number(rateInput?.value || Math.round((state.settings.exchangeRate || 9.2) * 100)),
+    });
+
+    draft.scope = converted.scope;
+    const scopeInput = form.querySelector('input[name="budgetScope"]');
+    if (scopeInput) scopeInput.value = converted.scope;
+    if (jpyInput) jpyInput.value = formatSpotExpenseWithCommas(converted.jpy);
+    if (krwInput) krwInput.value = formatSpotExpenseWithCommas(converted.krw);
+
+    for (const btn of form.querySelectorAll('[data-action="toggle-budget-scope"]')) {
+      const isActive = btn.dataset.scope === converted.scope;
+      btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+    syncBudgetEditorFormInputs(form);
     return;
   }
 
   if (action === 'copy-kakao-notice') {
     const noticeText = formatKakaoScheduleNotice(getActiveTripData(), state);
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard
-        .writeText(noticeText)
-        .then(() => showToast('카톡 일정 공지를 복사했습니다!'))
-        .catch(() => {
-          window.prompt('아래 일정을 복사해 카톡에 붙여넣으세요.', noticeText);
-        });
-    } else {
-      window.prompt('아래 일정을 복사해 카톡에 붙여넣으세요.', noticeText);
-    }
+    copyWithFeedback(noticeText, '카톡 일정 공지를 복사했습니다!', '아래 일정을 복사해 카톡에 붙여넣으세요.');
+    return;
+  }
+
+  if (action === 'dismiss-inapp-banner') {
+    inAppBannerDismissed = true;
+    render();
+    return;
+  }
+
+  if (action === 'copy-external-url') {
+    const targetUrl =
+      typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.href)
+        ? window.location.href
+        : 'https://bbororo52.github.io/osaka-2n3d-trip-mate/';
+    copyWithFeedback(
+      targetUrl,
+      '주소를 복사했습니다! 사파리·크롬 주소창에 붙여넣어 열어 주세요.',
+      '아래 주소를 복사해 사파리 또는 크롬에서 열어 주세요.',
+    );
     return;
   }
 
@@ -3154,16 +3688,11 @@ document.addEventListener('click', (event) => {
 
   if (action === 'copy-kakao-settlement') {
     const noticeText = formatKakaoSettlementNotice(getActiveTripData(), state);
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard
-        .writeText(noticeText)
-        .then(() => showToast('카톡 정산 요약을 복사했습니다!'))
-        .catch(() => {
-          window.prompt('아래 정산 요약을 복사해 카톡에 붙여넣으세요.', noticeText);
-        });
-    } else {
-      window.prompt('아래 정산 요약을 복사해 카톡에 붙여넣으세요.', noticeText);
-    }
+    copyWithFeedback(
+      noticeText,
+      '카톡 정산 요약을 복사했습니다!',
+      '아래 정산 요약을 복사해 카톡에 붙여넣으세요.',
+    );
     return;
   }
 
@@ -3174,14 +3703,7 @@ document.addEventListener('click', (event) => {
       showToast('복사할 주소·연락처 정보가 없습니다.');
       return;
     }
-    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard
-        .writeText(copyText)
-        .then(() => showToast(`📋 ${sosName} 정보를 복사했습니다.`))
-        .catch(() => fallbackCopySos(copyText, sosName));
-    } else {
-      fallbackCopySos(copyText, sosName);
-    }
+    copyWithFeedback(copyText, `📋 ${sosName} 정보를 복사했습니다.`, `아래 ${sosName} 정보를 복사하세요.`);
     return;
   }
 
@@ -3269,7 +3791,7 @@ document.addEventListener('click', (event) => {
   if (action === 'select-day') {
     pendingScrollAnchorSelector = null;
     clearRecentTimeShifts();
-    commitState(setActiveDay(state, actionEl.dataset.dayId));
+    commitState(setActiveDay(state, actionEl.dataset.dayId), '', { skipSyncPush: true });
     return;
   }
 
@@ -3314,7 +3836,7 @@ document.addEventListener('click', (event) => {
     collapsedSpotDetails.delete(spotId);
     skipNextScrollRestore = true;
     syncOverlayHistoryGuard();
-    commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId));
+    commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId), '', { skipSyncPush: true });
     const target = document.getElementById(`spot-card-${spotId}`);
     if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -3329,6 +3851,7 @@ document.addEventListener('click', (event) => {
     const prevNowId = getNowSpot(activeData, state)?.spot?.id || null;
     const nextState = toggleSpotComplete(state, spotId);
     const nextNowId = getNowSpot(activeData, nextState)?.spot?.id || null;
+    const spotDay = findDayBySpotId(activeData, spotId);
     if (!wasDone) {
       openSpotDetails.delete(spotId);
       openSpotDrawers.delete(spotId);
@@ -3337,12 +3860,12 @@ document.addEventListener('click', (event) => {
       if (nextNowId && nextNowId !== prevNowId) {
         recentPromotedNowSpotId = nextNowId;
       }
-      const spotDay = findDayBySpotId(activeData, spotId);
       triggerUiFeedback('complete', {
         spotId,
         dayId: spotDay?.id || state.activeDayId,
         label: '✓ 완료!',
       });
+      pendingFocusSelector = resolvePostCollapseFocusSelector(spotDay, nextState, activeData);
     } else {
       collapsedSpotDetails.delete(spotId);
     }
@@ -3358,17 +3881,21 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-skip') {
     const { spotId } = actionEl.dataset;
     const wasSkipped = state.skippedSpotIds.includes(spotId);
+    const activeData = getActiveTripData();
+    const spotDay = findDayBySpotId(activeData, spotId);
+    const nextState = toggleSpotSkip(state, spotId);
     if (!wasSkipped) {
       openSpotDetails.delete(spotId);
       openSpotDrawers.delete(spotId);
       collapsedSpotDetails.add(spotId);
+      pendingFocusSelector = resolvePostCollapseFocusSelector(spotDay, nextState, activeData);
     } else {
       collapsedSpotDetails.delete(spotId);
     }
     syncOverlayHistoryGuard();
     commitScheduleChangeWithDiff(
       spotId,
-      toggleSpotSkip(state, spotId),
+      nextState,
       wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시해 접었습니다.',
       { undoable: true },
     );
@@ -3399,6 +3926,7 @@ document.addEventListener('click', (event) => {
     } else {
       collapsedSpotDetails.add(spotId);
     }
+    pendingFocusSelector = `#spot-card-${escapeSelectorValue(spotId)} .spot-summary-trigger`;
     syncOverlayHistoryGuard();
     render();
     return;
@@ -3477,10 +4005,14 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-skip-from-sheet') {
     const { spotId } = actionEl.dataset;
     const wasSkipped = state.skippedSpotIds.includes(spotId);
+    const activeData = getActiveTripData();
+    const spotDay = findDayBySpotId(activeData, spotId);
+    const nextState = toggleSpotSkip(state, spotId);
     if (!wasSkipped) {
       openSpotDetails.delete(spotId);
       openSpotDrawers.delete(spotId);
       collapsedSpotDetails.add(spotId);
+      pendingFocusSelector = resolvePostCollapseFocusSelector(spotDay, nextState, activeData);
     } else {
       collapsedSpotDetails.delete(spotId);
     }
@@ -3488,7 +4020,7 @@ document.addEventListener('click', (event) => {
     syncOverlayHistoryGuard();
     commitScheduleChangeWithDiff(
       spotId,
-      toggleSpotSkip(state, spotId),
+      nextState,
       wasSkipped ? '일정을 복구하고 시각·동선을 재계산했습니다.' : '일정을 뺐습니다. 이후 시각·동선·예산이 자동 조정됩니다.',
       { undoable: true },
     );
@@ -3647,14 +4179,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'export-copy') {
     const json = exportStateJson(state);
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard
-        .writeText(json)
-        .then(() => showToast('백업 JSON을 클립보드에 복사했습니다.'))
-        .catch(() => showToast('복사에 실패했습니다. 파일 저장을 이용해 주세요.'));
-    } else {
-      showToast('이 브라우저에서는 파일 저장을 이용해 주세요.');
-    }
+    copyWithFeedback(json, '백업 JSON을 클립보드에 복사했습니다.', '아래 백업 JSON을 복사해 보관하세요.');
     return;
   }
 
@@ -3673,7 +4198,7 @@ document.addEventListener('click', (event) => {
     };
     if (state.activeDayId !== nowInfo.dayId) {
       clearRecentTimeShifts();
-      commitState(setActiveDay(state, nowInfo.dayId));
+      commitState(setActiveDay(state, nowInfo.dayId), '', { skipSyncPush: true });
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         window.requestAnimationFrame(scrollToTarget);
       } else {
@@ -3717,6 +4242,8 @@ document.addEventListener('click', (event) => {
       return;
     }
     activeDrag = null;
+    setDragScrollLock(false);
+    pendingFocusSelector = null;
     activePhraseId = null;
     editingExpenseId = null;
     lastUndoSnapshot = null;
@@ -3748,12 +4275,13 @@ document.addEventListener('click', (event) => {
   if (action === 'switch-profile') {
     const targetId = actionEl.dataset.profileId || '';
     if (!targetId || targetId === profileState.activeProfileId) return;
-    profileStore.saveActiveState(state);
+    const prevSaveRes = profileStore.saveActiveState(state);
     const res = profileStore.switchProfile(targetId, TRIP_DATA);
     if (!res.ok) {
       showToast('선택한 사람 기록으로 전환하지 못했습니다.');
       return;
     }
+    const prevHealth = storageHealth;
     resetTransientUiForProfileSwitch();
     showProfileAddForm = false;
     state = res.state;
@@ -3761,11 +4289,12 @@ document.addEventListener('click', (event) => {
       activeProfileId: res.profileId,
       profiles: res.profiles,
     };
-    storageHealth = {
-      status: res.status === 'corrupted' || res.status === 'unavailable' ? res.status : 'ok',
-      message: res.message || '',
-      bannerDismissed: false,
-    };
+    storageHealth = resolveProfileTransitionStorageHealth({
+      prevHealth,
+      saveRes: prevSaveRes,
+      loadRes: res,
+      metaUsedMemoryFallback: res.metaUsedMemoryFallback,
+    });
     render();
     showToast(`👤 ${res.profile.name} 기록으로 전환했습니다.`);
     return;
@@ -3780,6 +4309,7 @@ document.addEventListener('click', (event) => {
       showToast(res.message || '프로필을 삭제할 수 없습니다.');
       return;
     }
+    const prevHealth = storageHealth;
     resetTransientUiForProfileSwitch();
     showProfileAddForm = false;
     state = res.loadResult.state;
@@ -3787,14 +4317,11 @@ document.addEventListener('click', (event) => {
       activeProfileId: res.activeProfileId,
       profiles: res.profiles,
     };
-    storageHealth = {
-      status:
-        res.loadResult.status === 'corrupted' || res.loadResult.status === 'unavailable'
-          ? res.loadResult.status
-          : 'ok',
-      message: res.loadResult.message || '',
-      bannerDismissed: false,
-    };
+    storageHealth = resolveProfileTransitionStorageHealth({
+      prevHealth,
+      loadRes: res.loadResult,
+      metaUsedMemoryFallback: res.metaUsedMemoryFallback,
+    });
     render();
     showToast(`🗑️ ${targetName} 기록을 삭제하고 ${res.profile.name} 기록으로 전환했습니다.`);
     return;
@@ -3962,16 +4489,22 @@ document.addEventListener('submit', (event) => {
   }
 
   if (formType === 'quick-onboarding' || formType === 'integrated-settings') {
+    const conv = syncBudgetEditorFormInputs(form);
     const travelerCount = Number(formData.get('travelerCount'));
     const krwPer100 = Number(formData.get('krwPer100'));
-    const totalBudgetJpy = Number(formData.get('totalBudgetJpy'));
+    const rawTotalBudgetJpy = conv ? conv.totalJpy : Number(formData.get('totalBudgetJpy'));
     const exchangeRate = Number.isFinite(krwPer100) && krwPer100 > 0 ? krwPer100 / 100 : state.settings.exchangeRate;
     const companionNames = [
       String(formData.get('companion1') || ''),
       String(formData.get('companion2') || ''),
       String(formData.get('companion3') || ''),
     ];
-    let nextState = updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, companionNames });
+    let nextState = updateSettings(state, {
+      exchangeRate,
+      totalBudgetJpy: rawTotalBudgetJpy,
+      travelerCount,
+      companionNames,
+    });
     if (formType === 'quick-onboarding') {
       nextState = dismissQuickGuide(nextState, true);
       commitState(nextState, '여행 기본 설정을 저장하고 시작합니다!');
@@ -3991,6 +4524,7 @@ document.addEventListener('submit', (event) => {
         airlineRef: String(formData.get('airlineRef') || ''),
       }),
       '예약정보를 이 기기 로컬 저장소에 저장했습니다.',
+      { skipSyncPush: true },
     );
     return;
   }
@@ -4043,7 +4577,13 @@ document.addEventListener('submit', (event) => {
       activeProfileId: res.profileId,
       profiles: res.profiles,
     };
-    storageHealth = { status: 'ok', message: '', bannerDismissed: false };
+    storageHealth = res.usedMemoryFallback
+      ? {
+          status: res.storageReason || 'unavailable',
+          message: res.storageMessage || '임시 메모리 모드로 동작 중입니다. JSON 백업을 복사해 보관해 주세요.',
+          bannerDismissed: false,
+        }
+      : { status: 'ok', message: '', bannerDismissed: false };
     render();
     showToast(`👤 ${res.profile.name} 기록을 만들고 전환했습니다.`);
     return;
@@ -4099,8 +4639,22 @@ document.addEventListener('input', (event) => {
   const expenseForm = event.target?.closest?.('form[data-form="spot-expense"]');
   if (expenseForm && event.target.name === 'amountJpy') {
     const { spotId } = expenseForm.dataset;
+    const raw = String(event.target.value ?? '');
+    const formatted = formatSpotExpenseWithCommas(raw);
+    if (formatted !== raw) {
+      const prevCursor = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : raw.length;
+      const nextCursor = computeFormattedNumericCursor(raw, prevCursor, formatted);
+      event.target.value = formatted;
+      if (typeof event.target.setSelectionRange === 'function') {
+        try {
+          event.target.setSelectionRange(nextCursor, nextCursor);
+        } catch {
+          // ignore selection range failure on unsupported input states
+        }
+      }
+    }
     if (spotId) {
-      spotExpenseDrafts[spotId] = String(event.target.value ?? '');
+      spotExpenseDrafts[spotId] = formatted;
       if (spotExpenseErrors[spotId]) {
         delete spotExpenseErrors[spotId];
         event.target.classList.remove('is-invalid');
@@ -4119,6 +4673,33 @@ document.addEventListener('input', (event) => {
     const resultEl = document.getElementById('taxfree-result');
     if (resultEl) {
       resultEl.innerHTML = renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate);
+    }
+    return;
+  }
+
+  const budgetSettingsForm = event.target?.closest?.('form[data-form="quick-onboarding"], form[data-form="integrated-settings"]');
+  if (budgetSettingsForm && event.target?.name) {
+    const fieldName = event.target.name;
+    if (fieldName === 'budgetJpyInput' || fieldName === 'budgetKrwInput') {
+      const raw = String(event.target.value ?? '');
+      const formatted = formatSpotExpenseWithCommas(raw);
+      if (formatted !== raw) {
+        const prevCursor = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : raw.length;
+        const nextCursor = computeFormattedNumericCursor(raw, prevCursor, formatted);
+        event.target.value = formatted;
+        if (typeof event.target.setSelectionRange === 'function') {
+          try {
+            event.target.setSelectionRange(nextCursor, nextCursor);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      syncBudgetEditorFormInputs(budgetSettingsForm, {
+        activeField: fieldName === 'budgetJpyInput' ? 'jpy' : 'krw',
+      });
+    } else if (fieldName === 'travelerCount' || fieldName === 'krwPer100') {
+      syncBudgetEditorFormInputs(budgetSettingsForm);
     }
   }
 });
@@ -4250,6 +4831,7 @@ if (typeof document !== 'undefined') {
 
     event.preventDefault();
     clearDragVisuals();
+    setDragScrollLock(true);
     activeDrag = {
       pointerId: event.pointerId,
       spotId,
@@ -4269,6 +4851,16 @@ if (typeof document !== 'undefined') {
     }
   });
 
+  document.addEventListener(
+    'touchmove',
+    (event) => {
+      if (activeDrag) {
+        event.preventDefault();
+      }
+    },
+    { passive: false },
+  );
+
   document.addEventListener('pointermove', (event) => {
     if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     event.preventDefault();
@@ -4286,6 +4878,7 @@ if (typeof document !== 'undefined') {
     if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     const dragState = activeDrag;
     activeDrag = null;
+    setDragScrollLock(false);
     clearDragVisuals();
     if (cancelled || !dragState.targetSpotId || dragState.targetSpotId === dragState.spotId) {
       return;
@@ -4339,13 +4932,24 @@ if (typeof window !== 'undefined') {
     isOffline = false;
     render();
     showToast('네트워크가 다시 연결되었습니다.');
+    if (tripSyncClient) {
+      tripSyncClient.flushPending(TRIP_DATA);
+    }
   });
 
   window.addEventListener('offline', () => {
     isOffline = true;
     render();
-    showToast('오프라인 상태입니다. 저장된 일정은 계속 사용할 수 있습니다.');
+    showToast('오프라인 상태입니다. 저장된 일정은 계속 사용하며 지도 클릭 시 주소가 자동 복사됩니다.');
   });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && tripSyncClient && !isOffline) {
+        tripSyncClient.pull();
+      }
+    });
+  }
 
   if (
     window.location.protocol !== 'file:' &&
@@ -4413,9 +5017,9 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
       const target = event.target;
       if (
         target &&
-        (target.closest('.spot-drag-handle') ||
-          target.closest('.custom-spot-add-card') ||
-          target.closest('input, textarea, select, [data-action="select-transit"]'))
+        target.closest(
+          'input, textarea, select, button, a, summary, details, .spot-drag-handle, .timeline.is-reordering, .spot-actions, .spot-drawer, .spot-summary-trigger, .transit-option-bar, .custom-spot-add-card, .day-tabs, .profile-bar',
+        )
       ) {
         daySwipeState = null;
         return;
@@ -4448,7 +5052,7 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
         const nextDayId = getAdjacentDayId(getActiveTripData().days, state.activeDayId, dir);
         if (nextDayId) {
           clearRecentTimeShifts();
-          commitState(setActiveDay(state, nextDayId));
+          commitState(setActiveDay(state, nextDayId), '', { skipSyncPush: true });
         }
       }
     },
@@ -4465,3 +5069,7 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
 }
 
 render();
+
+if (activeSyncRoomCode) {
+  connectSyncRoom(activeSyncRoomCode, { pushInitialIfEmpty: false });
+}
