@@ -79,6 +79,7 @@ import {
   formatSpotExpenseWithCommas,
   generateSyncRoomCode,
   getAdjacentDayId,
+  getAfterSpotShiftSummary,
   getDayAllSpots,
   getDayExecutionSummary,
   getEmergencySosContacts,
@@ -131,6 +132,7 @@ import {
   resetBookingsOnly,
   resetDaySpotOrder,
   resetDayTimeOffset,
+  resetScheduleAfterSpot,
   resetExpensesOnly,
   resetTripState,
   resetVisitsOnly,
@@ -156,6 +158,7 @@ import {
   setSpotNote,
   setVjwQrMeta,
   shiftDayTimeOffset,
+  shiftScheduleAfterSpot,
   shouldInterceptOfflineMapClick,
   shouldProtectLocalBookingsFromEmptyRemote,
   speakText,
@@ -479,7 +482,10 @@ function buildAppRelativeUrl(tabId, dayId = state.activeDayId) {
   }
   params.delete('arrivalSpot');
   params.delete('arrivalDay');
+  params.delete('arrivalAction');
   params.delete('nearbyZone');
+  params.delete('nearbyItem');
+  params.delete('nearbyType');
   const basePath = typeof window !== 'undefined' ? window.location.pathname : '/';
   return `${basePath}?${params.toString()}#${tabId}`;
 }
@@ -2366,6 +2372,33 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
     `now-timetable-${resolved.id}`,
     '🕒 열차 시간표 · 다음 출발편 보기',
   );
+  const afterShift = nowDay
+    ? getAfterSpotShiftSummary(nowDay, state, resolved.id)
+    : { affectedCount: 0, hasShift: false, currentOffsetMin: 0, offsetLabel: '정시' };
+  const nowShiftBarHtml =
+    afterShift.affectedCount > 0
+      ? `
+        <div class="now-shift-bar" aria-label="현재 스팟 이후 일정 시각 조정">
+          <div class="now-shift-meta">
+            <span class="small"><strong>⏱️ 이후 일정 ${afterShift.affectedCount}곳</strong></span>
+            ${
+              afterShift.hasShift
+                ? `<span class="badge badge-accent">${escapeHtml(afterShift.offsetLabel)}</span>`
+                : '<span class="small muted">정시</span>'
+            }
+          </div>
+          <div class="now-shift-actions">
+            <button type="button" class="btn btn-sm btn-soft" data-action="shift-after-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}" data-delta="30">+30분 미루기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="shift-after-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}" data-delta="-30">-30분</button>
+            ${
+              afterShift.hasShift
+                ? `<button type="button" class="btn btn-sm btn-ghost" data-action="reset-after-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">↺ 되돌리기</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `
+      : '';
 
   return `
     <section class="now-card ${nowTiming.isOverdue ? 'is-overdue' : ''} ${isEnteringNow ? 'is-entering' : ''}" aria-label="지금 갈 다음 스팟">
@@ -2396,6 +2429,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
         <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
         <button type="button" class="btn btn-soft" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">자세히</button>
       </div>
+      ${nowShiftBarHtml}
       ${
         nowInfo.isManualNow
           ? '<button type="button" class="btn btn-sm btn-ghost now-auto-reset-btn" data-action="clear-now-spot">↺ 자동 순서로 복귀</button>'
@@ -2868,7 +2902,7 @@ function renderScheduleTab(summary) {
         <span class="badge ${dayEval.offsetMin !== 0 ? 'badge-accent' : ''}">${escapeHtml(dayEval.offsetLabel)}</span>
         <button type="button" class="btn btn-sm btn-soft" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="30">+30분</button>
         ${
-          dayEval.offsetMin !== 0
+          dayEval.offsetMin !== 0 || dayEval.hasSpotTimeShifts
             ? `<button type="button" class="btn btn-sm btn-ghost" data-action="reset-day-time" data-day-id="${escapeHtml(currentDay.id)}">정시 초기화</button>`
             : ''
         }
@@ -7177,7 +7211,6 @@ async function startArrivalWatch({ silent = false, isAuto = false, requestNotifi
 }
 
 function tryAutoStartGpsWatch({ fromVisibility = false } = {}) {
-  if (arrivalWatchEnabled) return;
   if (
     typeof navigator === 'undefined' ||
     !navigator.geolocation ||
@@ -7187,11 +7220,17 @@ function tryAutoStartGpsWatch({ fromVisibility = false } = {}) {
   }
   const pref = readGpsAutoPref();
   if (pref === 'off') return;
+  if (arrivalWatchEnabled) {
+    if (fromVisibility && (!gpsState.updatedAt || Date.now() - gpsState.updatedAt >= 60000)) {
+      startArrivalWatch({ silent: true, isAuto: true, requestNotification: false });
+    }
+    return;
+  }
   if (pref === 'on') {
     startArrivalWatch({ silent: true, isAuto: true, requestNotification: false });
     return;
   }
-  if (!fromVisibility && typeof navigator.permissions?.query === 'function') {
+  if (typeof navigator.permissions?.query === 'function') {
     navigator.permissions
       .query({ name: 'geolocation' })
       .then((status) => {
@@ -7203,33 +7242,53 @@ function tryAutoStartGpsWatch({ fromVisibility = false } = {}) {
   }
 }
 
-function openNearbyRecoSection({ anchor = 'destination', spotId = null, zone = null } = {}) {
+function openNearbyRecoSection({ anchor = 'destination', spotId = null, zone = null, itemId = '', itemType = '' } = {}) {
+  const nextKind =
+    (itemType === 'food' || itemType === 'sightseeing') &&
+    nearbyRecoUiState.kind !== 'all' &&
+    nearbyRecoUiState.kind !== itemType
+      ? 'all'
+      : nearbyRecoUiState.kind;
   nearbyRecoUiState = {
     ...nearbyRecoUiState,
     anchor,
+    kind: nextKind,
+    ...(itemId ? { foodCategory: 'all' } : {}),
     spotId: spotId || null,
     zone: zone || null,
   };
   pendingOpenDetailsKeys.add('sched-nearby-reco');
+  let stateChanged = false;
+  if (!state.quickGuideDismissed) {
+    state = dismissQuickGuide(state, true);
+    stateChanged = true;
+  }
   if (state.activeTab !== 'schedule') {
     state = setActiveTab(state, 'schedule');
+    stateChanged = true;
+  }
+  if (stateChanged) {
     profileStore.saveActiveState(state);
   }
   render();
   const section = document.getElementById('nearby-reco-section');
   if (section) {
     if ('open' in section) section.open = true;
-    if (typeof section.scrollIntoView === 'function') {
-      section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    const targetCard = itemId
+      ? section.querySelector(`[data-nearby-item-id="${escapeSelectorValue(itemId)}"]`)
+      : null;
+    const scrollTarget = targetCard || section;
+    if (typeof scrollTarget.scrollIntoView === 'function') {
+      scrollTarget.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
     }
   }
 }
 
-function handleNearbyRecoNotificationAction({ zone = '' } = {}) {
+function handleNearbyRecoNotificationAction({ zone = '', itemId = '', itemType = '' } = {}) {
   if (zone) {
-    openNearbyRecoSection({ anchor: 'zone', zone });
+    openNearbyRecoSection({ anchor: 'zone', zone, itemId, itemType });
   } else {
-    openNearbyRecoSection({ anchor: gpsState.coords ? 'gps' : 'destination' });
+    openNearbyRecoSection({ anchor: gpsState.coords ? 'gps' : 'destination', itemId, itemType });
   }
 }
 
@@ -7243,25 +7302,56 @@ function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayI
   const found = findSpotById(spotId);
   if (!found || !found.spot) return;
 
-  if (action === 'complete') {
-    pendingArrivalSpot = null;
-    renderArrivalConfirmModal();
-    if (dayId && state.activeDayId !== dayId) {
-      state = setActiveDay(setActiveTab(state, 'schedule'), dayId);
-    } else if (state.activeTab !== 'schedule') {
-      state = setActiveTab(state, 'schedule');
-    }
-    applySpotCompletionWithOptionalTime(spotId, getCurrentLocalMinutes());
-    return;
-  }
-
   const targetDay =
     (dayId ? activeData.days.find((d) => d.id === dayId) : null) ||
     found.day ||
     findDayBySpotId(activeData, spotId);
-  const view = resolveSpotView(found.spot, state, targetDay?.id || state.activeDayId, activeData);
+  const targetDayId = targetDay?.id || state.activeDayId;
+
+  let stateChanged = false;
+  if (!state.quickGuideDismissed) {
+    state = dismissQuickGuide(state, true);
+    stateChanged = true;
+  }
+  if (state.activeTab !== 'schedule') {
+    state = setActiveTab(state, 'schedule');
+    stateChanged = true;
+  }
+  if (targetDayId && state.activeDayId !== targetDayId) {
+    state = setActiveDay(state, targetDayId);
+    stateChanged = true;
+  }
+  if (stateChanged) {
+    profileStore.saveActiveState(state);
+  }
+
+  pendingOpenDetailsKeys.add('sched-full-timeline');
+  if (action === 'complete') {
+    pendingArrivalSpot = null;
+    renderArrivalConfirmModal();
+    applySpotCompletionWithOptionalTime(spotId, getCurrentLocalMinutes());
+    const completedCard = document.getElementById(`spot-card-${spotId}`);
+    if (completedCard && typeof completedCard.scrollIntoView === 'function') {
+      completedCard.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+    }
+    return;
+  }
+
+  openSpotDetails.add(spotId);
+  collapsedSpotDetails.delete(spotId);
+  render();
+  const timelineDetails = document.querySelector('details[data-details-key="sched-full-timeline"]');
+  if (timelineDetails && 'open' in timelineDetails) {
+    timelineDetails.open = true;
+  }
+  const spotCardEl = document.getElementById(`spot-card-${spotId}`);
+  if (spotCardEl && typeof spotCardEl.scrollIntoView === 'function') {
+    spotCardEl.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+  }
+
+  const view = resolveSpotView(found.spot, state, targetDayId, activeData);
   openArrivalConfirmModal({
-    dayId: targetDay?.id || state.activeDayId,
+    dayId: targetDayId,
     dayShortLabel: targetDay?.shortLabel || '',
     spotId,
     name: view.name,
@@ -8819,6 +8909,37 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'shift-after-spot') {
+    const { dayId, spotId, delta } = actionEl.dataset;
+    const deltaMin = Number(delta || 0);
+    const targetDay = (getActiveTripData()?.days || []).find((d) => d.id === dayId);
+    if (!targetDay || !spotId || !Number.isFinite(deltaMin) || deltaMin === 0) return;
+    const next = shiftScheduleAfterSpot(state, targetDay, spotId, deltaMin);
+    const afterSummary = getAfterSpotShiftSummary(targetDay, next, spotId);
+    const dirMsg = deltaMin > 0 ? '+30분 뒤로 미뤘습니다' : '30분 앞으로 당겼습니다';
+    commitScheduleChangeWithDiff(
+      spotId,
+      next,
+      `⏱️ 이후 일정 ${afterSummary.affectedCount}곳을 ${dirMsg} (${afterSummary.offsetLabel}).`,
+      { undoable: true },
+    );
+    return;
+  }
+
+  if (action === 'reset-after-spot') {
+    const { dayId, spotId } = actionEl.dataset;
+    const targetDay = (getActiveTripData()?.days || []).find((d) => d.id === dayId);
+    if (!targetDay || !spotId) return;
+    const next = resetScheduleAfterSpot(state, targetDay, spotId);
+    commitScheduleChangeWithDiff(
+      spotId,
+      next,
+      '↺ 현재 스팟 이후 일정 시각을 원래대로 되돌렸습니다.',
+      { undoable: true },
+    );
+    return;
+  }
+
   if (action === 'shift-day-time') {
     const { dayId, delta } = actionEl.dataset;
     const deltaMin = Number(delta || 0);
@@ -8831,7 +8952,8 @@ document.addEventListener('click', (event) => {
 
   if (action === 'reset-day-time') {
     const { dayId } = actionEl.dataset;
-    commitState(resetDayTimeOffset(state, dayId), '해당 일자 시각을 정시로 초기화했습니다.');
+    const targetDay = (getActiveTripData()?.days || []).find((d) => d.id === dayId) || null;
+    commitState(resetDayTimeOffset(state, dayId, targetDay), '해당 일자 시각을 정시로 초기화했습니다.');
     return;
   }
 
@@ -10846,7 +10968,10 @@ const initialBootParams =
   typeof window !== 'undefined' ? new URLSearchParams(window.location.search || '') : null;
 const initialArrivalSpot = initialBootParams ? initialBootParams.get('arrivalSpot') || '' : '';
 const initialArrivalDay = initialBootParams ? initialBootParams.get('arrivalDay') || '' : '';
+const initialArrivalAction = initialBootParams ? initialBootParams.get('arrivalAction') || 'confirm' : 'confirm';
 const initialNearbyZone = initialBootParams ? initialBootParams.get('nearbyZone') || '' : '';
+const initialNearbyItem = initialBootParams ? initialBootParams.get('nearbyItem') || '' : '';
+const initialNearbyType = initialBootParams ? initialBootParams.get('nearbyType') || '' : '';
 const initialQueryDay =
   typeof window !== 'undefined' ? parseDayQueryParam(window.location.search, getActiveTripData().days) : null;
 const initialHashTab = getTabFromHash();
@@ -11020,9 +11145,7 @@ if (typeof window !== 'undefined') {
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        if (!isOffline) {
-          tryAutoStartGpsWatch({ fromVisibility: true });
-        }
+        tryAutoStartGpsWatch({ fromVisibility: true });
         if (tripSyncClient && !isOffline) {
           const now = Date.now();
           if (now - lastVisibilitySyncAt >= 3000) {
@@ -11190,12 +11313,16 @@ try {
     hydrateActiveProfileAttachments();
     if (initialArrivalSpot) {
       handleArrivalNotificationAction({
-        action: 'confirm',
+        action: initialArrivalAction || 'confirm',
         spotId: initialArrivalSpot,
         dayId: initialArrivalDay,
       });
-    } else if (initialNearbyZone) {
-      handleNearbyRecoNotificationAction({ zone: initialNearbyZone });
+    } else if (initialNearbyZone || initialNearbyItem) {
+      handleNearbyRecoNotificationAction({
+        zone: initialNearbyZone,
+        itemId: initialNearbyItem,
+        itemType: initialNearbyType,
+      });
     }
     tryAutoStartGpsWatch();
     if (activeSyncRoomCode) {

@@ -75,7 +75,7 @@ a {
   position: static;
   background: var(--bg);
   border-top: 1px solid var(--border);
-  padding: 14px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+  padding: 14px 16px calc(88px + env(safe-area-inset-bottom, 0px));
 }
 
 .app-header.hidden {
@@ -169,7 +169,7 @@ a {
 
 .app-main {
   flex: 1;
-  padding: 14px 16px calc(28px + env(safe-area-inset-bottom, 0px));
+  padding: calc(14px + env(safe-area-inset-top, 0px)) 16px calc(86px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -891,18 +891,23 @@ a {
   color: var(--text-muted);
 }
 
-/* Sticky Top Web Navigation */
+/* Fixed Bottom Navigation */
 .top-nav {
-  position: sticky;
-  top: 0;
-  z-index: 25;
+  position: fixed;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  z-index: 30;
   width: 100%;
+  max-width: 600px;
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
+  border-bottom: none;
+  box-shadow: 0 -4px 16px rgba(35, 31, 32, 0.06);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 6px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
   gap: 4px;
 }
 
@@ -928,8 +933,19 @@ a {
 }
 
 .nav-icon {
-  font-size: 1.15rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
   line-height: 1;
+}
+
+.nav-icon-svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .nav-label {
@@ -1024,7 +1040,7 @@ a {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(76px + env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%) translateY(16px);
   z-index: 60;
   background: var(--text);
@@ -1943,7 +1959,7 @@ body.is-drag-scroll-locked {
 .jump-now-fab {
   position: fixed;
   right: 16px;
-  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(76px + env(safe-area-inset-bottom, 0px));
   z-index: 40;
   min-height: 46px;
   padding: 0 16px;
@@ -3832,7 +3848,7 @@ details[open] > .info-card-summary .info-card-chevron {
 }
 
 .budget-flight-summary .btn {
-  min-height: 40px;
+  min-height: 44px;
   white-space: nowrap;
 }
 
@@ -4508,4 +4524,34 @@ summary:focus-visible,
   align-items: center;
   gap: 6px;
   margin-top: 2px;
+}
+
+.now-shift-bar {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.now-shift-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.now-shift-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }

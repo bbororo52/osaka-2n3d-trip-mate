@@ -76,8 +76,22 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+function resolveNotificationTargetUrl(relPath = './#schedule') {
+  const base =
+    (self.registration && self.registration.scope) ||
+    (self.location && (self.location.href || self.location.origin)) ||
+    'https://localhost/';
+  try {
+    return new URL(relPath, base).href;
+  } catch {
+    return relPath;
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
+  if (event.notification && typeof event.notification.close === 'function') {
+    event.notification.close();
+  }
   const data = event.notification?.data && typeof event.notification.data === 'object' ? event.notification.data : {};
   const kind = typeof data.kind === 'string' ? data.kind : 'arrival';
   const spotId = typeof data.spotId === 'string' ? data.spotId : '';
@@ -93,16 +107,36 @@ self.addEventListener('notificationclick', (event) => {
     return;
   }
 
+  const buildColdOpenTargetUrl = () => {
+    const params = new URLSearchParams();
+    if (kind === 'nearby-reco') {
+      if (zone) params.set('nearbyZone', zone);
+      if (itemId) params.set('nearbyItem', itemId);
+      if (itemType) params.set('nearbyType', itemType);
+    } else {
+      if (spotId) params.set('arrivalSpot', spotId);
+      if (dayId) params.set('arrivalDay', dayId);
+      if (action && action !== 'confirm') params.set('arrivalAction', action);
+    }
+    const qs = params.toString();
+    return resolveNotificationTargetUrl(`./${qs ? `?${qs}` : ''}#schedule`);
+  };
+  const targetUrl = buildColdOpenTargetUrl();
+
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      const scope = self.registration && typeof self.registration.scope === 'string' ? self.registration.scope : '';
+      const sameOriginClients = clientsList.filter((c) => {
+        try {
+          return new URL(c.url).origin === self.location.origin;
+        } catch {
+          return false;
+        }
+      });
       const targetClient =
-        clientsList.find((c) => {
-          try {
-            return new URL(c.url).origin === self.location.origin;
-          } catch {
-            return false;
-          }
-        }) || clientsList[0];
+        (scope ? sameOriginClients.find((c) => typeof c.url === 'string' && c.url.startsWith(scope)) : null) ||
+        sameOriginClients[0] ||
+        clientsList[0];
 
       if (targetClient) {
         if (typeof targetClient.postMessage === 'function') {
@@ -123,26 +157,24 @@ self.addEventListener('notificationclick', (event) => {
             });
           }
         }
+        if (action === 'later') {
+          return undefined;
+        }
         if (typeof targetClient.focus === 'function') {
-          return targetClient.focus();
+          return Promise.resolve(targetClient.focus()).catch(() =>
+            typeof self.clients.openWindow === 'function' ? self.clients.openWindow(targetUrl) : undefined,
+          );
         }
         return undefined;
       }
 
+      if (kind !== 'nearby-reco' && action === 'later') {
+        return undefined;
+      }
       if (typeof self.clients.openWindow !== 'function') {
         return undefined;
       }
-      if (kind === 'nearby-reco') {
-        const query = zone ? `?nearbyZone=${encodeURIComponent(zone)}` : '';
-        return self.clients.openWindow(`./${query}#schedule`);
-      }
-      if (action === 'later') {
-        return undefined;
-      }
-      const query = spotId
-        ? `?arrivalSpot=${encodeURIComponent(spotId)}${dayId ? `&arrivalDay=${encodeURIComponent(dayId)}` : ''}`
-        : '';
-      return self.clients.openWindow(`./${query}#schedule`);
+      return self.clients.openWindow(targetUrl);
     }),
   );
 });

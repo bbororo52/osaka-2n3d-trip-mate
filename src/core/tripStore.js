@@ -586,6 +586,7 @@ export function createInitialState(tripData) {
     manualNowSpotId: null,
     daySpotOrders: {},
     dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
+    spotTimeOffsets: {},
     customAddedSpots,
     completedSpotIds: [],
     spotCompletedAt: {},
@@ -1280,13 +1281,14 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const note = typeof state?.spotNotes?.[spot.id] === 'string' ? state.spotNotes[spot.id] : '';
 
   const rawOffset = dayId ? clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0) : 0;
+  const spotOffsetMin = clampOffsetMinutes(state?.spotTimeOffsets?.[spot.id] || 0);
   const baseMin = parseTimeToMinutes(spot.time);
   const autoMin =
     scheduleOverride && Number.isFinite(scheduleOverride.autoMin) ? scheduleOverride.autoMin : baseMin;
   const autoTime = autoMin !== null ? formatMinutesToTime(autoMin) : spot.time || '';
   const isAutoAdjusted = !completed && !skipped && autoMin !== null && baseMin !== null && autoMin !== baseMin;
 
-  const effectiveOffset = !completed && !skipped ? rawOffset : 0;
+  const effectiveOffset = !completed && !skipped ? clampOffsetMinutes(rawOffset + spotOffsetMin) : 0;
   const effectiveMin = autoMin !== null ? autoMin + effectiveOffset : null;
   const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time || '';
   const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== autoTime;
@@ -1364,6 +1366,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     effectiveMin,
     effectiveTime,
     isShifted,
+    spotOffsetMin: !completed && !skipped ? spotOffsetMin : 0,
     timeOffsetMin: isShifted ? effectiveOffset : 0,
     durationMin: effectiveDurationMin,
     zone: c.activeZone,
@@ -2603,9 +2606,13 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         const useSelectedIncoming = isCustomTransit && !spot.transitCostIncludedInSpot && activeTransit;
         const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
         const legMinutes = useSelectedIncoming ? activeTransit.durationMin : transit.minutes;
-        const projectedArrival = prevActive.autoMin + prevActive.durationMin + legMinutes;
+        const prevResolved = resolvedSpots[prevActive.resolvedIndex];
+        const prevStartMin =
+          prevResolved && Number(prevResolved.spotOffsetMin || 0) > 0 && Number.isFinite(prevResolved.effectiveMin)
+            ? prevResolved.effectiveMin
+            : prevActive.autoMin;
+        const projectedArrival = prevStartMin + prevActive.durationMin + legMinutes;
         if (projectedArrival > baseMin) {
-          const prevResolved = resolvedSpots[prevActive.resolvedIndex];
           if (prevResolved) {
             prevResolved.warnings.push({
               spotId: prevActive.id,
@@ -2733,6 +2740,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     dayId,
     offsetMin,
     offsetLabel: formatOffsetLabel(offsetMin),
+    hasSpotTimeShifts: resolvedSpots.some((r) => !r.completed && !r.skipped && Number(r.spotOffsetMin || 0) !== 0),
     shiftedCount,
     isCustomOrder,
     spots: resolvedSpots,
@@ -3301,9 +3309,23 @@ export function shiftDayTimeOffset(state, dayId, deltaMin) {
   };
 }
 
-export function resetDayTimeOffset(state, dayId) {
+export function resetDayTimeOffset(state, dayId, day = null) {
   if (!dayId) return state;
   const currentOffsets = state?.dayTimeOffsets || {};
+  let nextSpotTimeOffsets = state?.spotTimeOffsets;
+  if (day && state?.spotTimeOffsets && typeof state.spotTimeOffsets === 'object') {
+    const cloned = { ...state.spotTimeOffsets };
+    let removed = false;
+    for (const spot of getDayAllSpots(day, state)) {
+      if (spot?.id && spot.id in cloned) {
+        delete cloned[spot.id];
+        removed = true;
+      }
+    }
+    if (removed) {
+      nextSpotTimeOffsets = cloned;
+    }
+  }
   return {
     ...state,
     dayTimeOffsets: {
@@ -3313,6 +3335,85 @@ export function resetDayTimeOffset(state, dayId) {
       ...currentOffsets,
       [dayId]: 0,
     },
+    ...(nextSpotTimeOffsets !== undefined ? { spotTimeOffsets: nextSpotTimeOffsets } : {}),
+  };
+}
+
+export function getAfterSpotShiftSummary(day, state, anchorSpotId) {
+  const orderedSpots = day ? getOrderedDaySpots(day, state) : [];
+  const cleanAnchor = typeof anchorSpotId === 'string' ? anchorSpotId.trim() : '';
+  const anchorIdx = cleanAnchor ? orderedSpots.findIndex((s) => s && s.id === cleanAnchor) : -1;
+  const completedSet = new Set(Array.isArray(state?.completedSpotIds) ? state.completedSpotIds : []);
+  const skippedSet = new Set(Array.isArray(state?.skippedSpotIds) ? state.skippedSpotIds : []);
+
+  const targetSpots =
+    anchorIdx >= 0
+      ? orderedSpots
+          .slice(anchorIdx + 1)
+          .filter((s) => s && s.id && !completedSet.has(s.id) && !skippedSet.has(s.id) && !s.isFixedTime)
+      : [];
+
+  const offsets = targetSpots.map((s) => clampOffsetMinutes(state?.spotTimeOffsets?.[s.id] || 0));
+  const currentOffsetMin = offsets.length > 0 ? offsets[0] : 0;
+  const hasShift = offsets.some((v) => v !== 0);
+
+  return {
+    anchorSpotId: cleanAnchor,
+    targetSpotIds: targetSpots.map((s) => s.id),
+    affectedCount: targetSpots.length,
+    currentOffsetMin,
+    offsetLabel: formatOffsetLabel(currentOffsetMin),
+    hasShift,
+  };
+}
+
+export function shiftScheduleAfterSpot(state, day, anchorSpotId, deltaMin = 30) {
+  const delta = Number(deltaMin);
+  if (!day || !anchorSpotId || !Number.isFinite(delta) || delta === 0) return state;
+  const summary = getAfterSpotShiftSummary(day, state, anchorSpotId);
+  if (summary.targetSpotIds.length === 0) return state;
+
+  const nextSpotTimeOffsets = {
+    ...(state?.spotTimeOffsets && typeof state.spotTimeOffsets === 'object' ? state.spotTimeOffsets : {}),
+  };
+  for (const id of summary.targetSpotIds) {
+    const prevVal = Number(nextSpotTimeOffsets[id] || 0);
+    const nextVal = clampOffsetMinutes(prevVal + delta);
+    if (nextVal === 0) {
+      delete nextSpotTimeOffsets[id];
+    } else {
+      nextSpotTimeOffsets[id] = nextVal;
+    }
+  }
+
+  return {
+    ...state,
+    spotTimeOffsets: nextSpotTimeOffsets,
+  };
+}
+
+export function resetScheduleAfterSpot(state, day, anchorSpotId) {
+  if (!day || !anchorSpotId || !state?.spotTimeOffsets || typeof state.spotTimeOffsets !== 'object') {
+    return state;
+  }
+  const orderedSpots = getOrderedDaySpots(day, state);
+  const cleanAnchor = typeof anchorSpotId === 'string' ? anchorSpotId.trim() : '';
+  const anchorIdx = cleanAnchor ? orderedSpots.findIndex((s) => s && s.id === cleanAnchor) : -1;
+  if (anchorIdx < 0) return state;
+
+  const nextSpotTimeOffsets = { ...state.spotTimeOffsets };
+  let removed = false;
+  for (const s of orderedSpots.slice(anchorIdx + 1)) {
+    if (s?.id && s.id in nextSpotTimeOffsets) {
+      delete nextSpotTimeOffsets[s.id];
+      removed = true;
+    }
+  }
+  if (!removed) return state;
+
+  return {
+    ...state,
+    spotTimeOffsets: nextSpotTimeOffsets,
   };
 }
 
@@ -3589,6 +3690,8 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
   delete nextTransitSelections[cleanId];
   const nextSpotCompletedAt = { ...(state?.spotCompletedAt || {}) };
   delete nextSpotCompletedAt[cleanId];
+  const nextSpotTimeOffsets = { ...(state?.spotTimeOffsets || {}) };
+  delete nextSpotTimeOffsets[cleanId];
 
   return {
     ...state,
@@ -3602,6 +3705,7 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
     daySpotOrders: nextOrders,
     completedSpotIds: (state?.completedSpotIds || []).filter((id) => id !== cleanId),
     spotCompletedAt: nextSpotCompletedAt,
+    spotTimeOffsets: nextSpotTimeOffsets,
     skippedSpotIds: (state?.skippedSpotIds || []).filter((id) => id !== cleanId),
     spotExpenses: nextSpotExpenses,
     spotNotes: nextSpotNotes,
@@ -6253,6 +6357,18 @@ function normalizeState(raw, tripData) {
     }
   }
 
+  const spotTimeOffsets = {};
+  if (raw.spotTimeOffsets && typeof raw.spotTimeOffsets === 'object' && !Array.isArray(raw.spotTimeOffsets)) {
+    for (const [k, v] of Object.entries(raw.spotTimeOffsets)) {
+      if (typeof k === 'string' && k.trim()) {
+        const clamped = clampOffsetMinutes(v);
+        if (clamped !== 0) {
+          spotTimeOffsets[k.trim()] = clamped;
+        }
+      }
+    }
+  }
+
   const manualNowSpotId =
     typeof raw.manualNowSpotId === 'string' && raw.manualNowSpotId.trim() ? raw.manualNowSpotId.trim() : null;
 
@@ -6266,6 +6382,7 @@ function normalizeState(raw, tripData) {
     manualNowSpotId,
     daySpotOrders,
     dayTimeOffsets,
+    spotTimeOffsets,
     customAddedSpots,
     completedSpotIds: toStringArray(raw.completedSpotIds),
     spotCompletedAt,
@@ -6365,6 +6482,7 @@ export function resetVisitsOnly(state) {
     ...state,
     completedSpotIds: [],
     spotCompletedAt: {},
+    spotTimeOffsets: {},
     skippedSpotIds: [],
     manualNowSpotId: null,
   };
