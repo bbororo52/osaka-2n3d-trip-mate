@@ -93,6 +93,15 @@ a {
   gap: 6px;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.header-settings-btn,
 .share-link-btn {
   white-space: nowrap;
 }
@@ -2039,6 +2048,31 @@ body.is-drag-scroll-locked {
   flex: 1 1 150px;
 }
 
+.fatal-backup-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fatal-backup-fallback.hidden {
+  display: none;
+}
+
+.fatal-backup-textarea {
+  width: 100%;
+  min-height: 120px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
 /* 1-tap Japanese dining phrase cards & fullscreen overlay */
 .phrase-grid {
   display: grid;
@@ -3325,6 +3359,235 @@ body.is-drag-scroll-locked {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.flight-cost-card .budget-editor-box,
+.flight-cost-box {
+  grid-column: 1 / -1;
+}
+
+.budget-flight-summary {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.budget-flight-summary .btn {
+  min-height: 40px;
+  white-space: nowrap;
+}
+
+.sr-only-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.booking-attachment-panel {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.attachment-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.attachment-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.attachment-thumb-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.attachment-thumb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.attachment-thumb-img {
+  width: 88px;
+  height: 66px;
+  object-fit: cover;
+  border-radius: 9px;
+  display: block;
+}
+
+.attachment-thumb-meta {
+  min-width: 0;
+  flex: 1 1 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.attachment-ocr-status {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.attachment-ocr-status.is-error {
+  border-color: rgba(217, 78, 40, 0.35);
+  color: var(--danger);
+}
+
+.attachment-ocr-preview {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid rgba(46, 125, 91, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attachment-ocr-field-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.84rem;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.image-viewer-modal {
+  z-index: 120;
+}
+
+.image-viewer-backdrop {
+  background: rgba(18, 16, 15, 0.82);
+}
+
+.image-viewer-panel {
+  position: relative;
+  z-index: 1;
+  width: min(94vw, 920px);
+  max-height: 90vh;
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.image-viewer-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.image-viewer-stage {
+  overflow: auto;
+  max-height: calc(90vh - 88px);
+  background: #171514;
+  border-radius: 12px;
+  padding: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.image-viewer-img {
+  max-width: 100%;
+  max-height: calc(90vh - 108px);
+  object-fit: contain;
+  border-radius: 8px;
+  cursor: zoom-in;
+  display: block;
+}
+
+.image-viewer-img.is-zoomed {
+  max-width: none;
+  max-height: none;
+  width: auto;
+  height: auto;
+  cursor: zoom-out;
+}
+
+.pwa-install-banner {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(217, 78, 40, 0.28);
+  background: linear-gradient(135deg, #fff8f3 0%, #ffffff 100%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.arrival-watch-bar {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.arrival-watch-btn.is-active {
+  background: var(--matcha);
+  color: #ffffff;
+  border-color: var(--matcha);
+}
+
+.arrival-modal-panel {
+  width: min(92vw, 440px);
+}
+
+.completed-time-badge {
+  background: rgba(46, 125, 91, 0.14);
+  color: var(--matcha);
+  border: 1px solid rgba(46, 125, 91, 0.28);
+}
+
+
+
 
 
 

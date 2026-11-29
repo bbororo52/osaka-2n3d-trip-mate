@@ -1,9 +1,11 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v4';
+const CACHE_NAME = 'osaka-trip-mate-static-v5';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './manifest.webmanifest',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
   './src/app.js',
   './src/core/tripStore.js',
   './src/data/tripData.js',
@@ -71,5 +73,49 @@ self.addEventListener('fetch', (event) => {
         return response;
       })
       .catch(() => caches.match(request)),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = event.notification?.data && typeof event.notification.data === 'object' ? event.notification.data : {};
+  const spotId = typeof data.spotId === 'string' ? data.spotId : '';
+  const dayId = typeof data.dayId === 'string' ? data.dayId : '';
+  const action = event.action || 'confirm';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      const targetClient =
+        clientsList.find((c) => {
+          try {
+            return new URL(c.url).origin === self.location.origin;
+          } catch {
+            return false;
+          }
+        }) || clientsList[0];
+
+      if (targetClient) {
+        if (typeof targetClient.postMessage === 'function') {
+          targetClient.postMessage({
+            type: 'ARRIVAL_NOTIFICATION_ACTION',
+            action,
+            spotId,
+            dayId,
+          });
+        }
+        if (typeof targetClient.focus === 'function') {
+          return targetClient.focus();
+        }
+        return undefined;
+      }
+
+      if (action === 'later' || typeof self.clients.openWindow !== 'function') {
+        return undefined;
+      }
+      const query = spotId
+        ? `?arrivalSpot=${encodeURIComponent(spotId)}${dayId ? `&arrivalDay=${encodeURIComponent(dayId)}` : ''}`
+        : '';
+      return self.clients.openWindow(`./${query}#schedule`);
+    }),
   );
 });

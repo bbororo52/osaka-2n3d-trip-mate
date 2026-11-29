@@ -13,6 +13,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="mobile-web-app-capable" content="yes" />
     <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="192x192" href="./icons/icon-192.png" />
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="ko_KR" />
     <meta property="og:site_name" content="오사카 2박 3일 동행 가이드" />
@@ -93,11 +94,14 @@
       <header class="app-header">
         <div class="header-top">
           <div>
-            <p class="header-eyebrow">12.8(화) ~ 12.10(목) · 진에어 왕복 · 성인 남자 3명</p>
+            <p class="header-eyebrow" id="header-eyebrow">12.8(화) ~ 12.10(목) · 진에어 왕복 · 성인 남자 3명</p>
             <h1 class="header-title">오사카 2박 3일 먹방·클리닉 동선</h1>
           </div>
           <div class="header-right">
-            <button type="button" class="btn btn-sm btn-soft share-link-btn" data-action="copy-page-link">🔗 링크 복사</button>
+            <div class="header-actions">
+              <button type="button" class="btn btn-sm btn-soft header-settings-btn" data-action="open-basic-info-sheet">⚙️ 기본정보</button>
+              <button type="button" class="btn btn-sm btn-soft share-link-btn" data-action="copy-page-link">🔗 링크 복사</button>
+            </div>
             <div class="header-chips" id="header-chips" aria-live="polite"></div>
           </div>
         </div>
@@ -190,6 +194,27 @@
       </div>
     </div>
 
+    <div
+      id="basic-info-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="basic-info-sheet-title"
+    >
+      <div class="sheet-backdrop" data-action="close-basic-info-sheet"></div>
+      <div class="sheet-panel">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">어느 탭에서나 즉시 변경</p>
+            <h2 id="basic-info-sheet-title" class="sheet-title">⚙️ 여행 기본정보 설정</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-basic-info-sheet">닫기</button>
+        </div>
+        <div id="basic-info-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
     <button
       type="button"
       id="jump-now-fab"
@@ -215,6 +240,46 @@
           <button type="button" class="btn btn-ghost" data-action="close-reset-modal">취소</button>
           <button type="button" class="btn btn-danger" data-action="confirm-reset">초기화 실행</button>
         </div>
+      </div>
+    </div>
+
+    <div
+      id="image-viewer-modal"
+      class="modal image-viewer-modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="image-viewer-title"
+    >
+      <div class="modal-backdrop image-viewer-backdrop" data-action="close-image-viewer"></div>
+      <div class="image-viewer-panel">
+        <div class="image-viewer-header">
+          <div style="min-width:0;">
+            <h2 id="image-viewer-title" class="section-title" style="margin:0;">예약 확인서 이미지</h2>
+            <p id="image-viewer-meta" class="small muted" style="margin:2px 0 0;"></p>
+          </div>
+          <div class="input-row">
+            <button type="button" id="image-viewer-zoom-btn" class="btn btn-sm btn-soft" data-action="toggle-image-zoom">🔍 확대</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="close-image-viewer">✕ 닫기</button>
+          </div>
+        </div>
+        <div id="image-viewer-stage" class="image-viewer-stage"></div>
+      </div>
+    </div>
+
+    <div
+      id="arrival-confirm-modal"
+      class="modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="arrival-modal-title"
+    >
+      <div class="modal-backdrop" data-action="close-arrival-modal"></div>
+      <div class="modal-panel arrival-modal-panel">
+        <div class="input-row" style="justify-content:space-between;align-items:center;">
+          <h2 id="arrival-modal-title" class="section-title" style="margin:0;">📍 장소 도착 감지</h2>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-arrival-modal">닫기</button>
+        </div>
+        <div id="arrival-modal-body" class="list-stack"></div>
       </div>
     </div>
 

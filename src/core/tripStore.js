@@ -5,6 +5,7 @@ export const DEFAULT_COURSE_PRESET = 'sightseeing-food';
 export const VALID_PRESETS = new Set(['sightseeing-food']);
 
 const CATEGORY_META = [
+  { key: 'flight', label: '항공권' },
   { key: 'food', label: '식비 · 먹방' },
   { key: 'lodging', label: '숙소 (2박)' },
   { key: 'clinic', label: '병원 · 마운자로' },
@@ -15,12 +16,25 @@ const CATEGORY_META = [
 
 export function mapExpenseCategoryToKey(category) {
   const value = typeof category === 'string' ? category.trim() : '';
+  if (value === 'flight' || value.includes('항공') || value.includes('비행')) return 'flight';
   if (value === 'food' || value.includes('식비') || value.includes('편의점') || value.includes('먹방')) return 'food';
   if (value === 'lodging' || value.includes('숙소')) return 'lodging';
   if (value === 'clinic' || value.includes('병원') || value.includes('마운자로')) return 'clinic';
   if (value === 'transit' || value.includes('교통') || value.includes('공항')) return 'transit';
   if (value === 'activity' || value.includes('관광')) return 'activity';
   return 'other';
+}
+
+function sanitizeFlightCostKrw(val, fallback = 0) {
+  if (typeof val === 'string') {
+    const stripped = val.replace(/,/g, '').trim();
+    if (!stripped) return 0;
+    const parsed = Number(stripped);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : fallback;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.round(num);
 }
 
 function clampTravelerCount(val, fallback = 3) {
@@ -70,6 +84,26 @@ function cloneDefaultClinicBooking(tripData) {
   };
 }
 
+function sanitizeBookingAttachmentMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const fileName = typeof raw.fileName === 'string' ? raw.fileName.trim().slice(0, 120) : '';
+  const rawMime = typeof raw.mimeType === 'string' ? raw.mimeType.trim().toLowerCase() : '';
+  const mimeType = ['image/jpeg', 'image/png', 'image/webp'].includes(rawMime) ? rawMime : 'image/jpeg';
+  const sizeBytes = Number.isFinite(Number(raw.sizeBytes)) && Number(raw.sizeBytes) >= 0 ? Math.round(Number(raw.sizeBytes)) : 0;
+  const width = Number.isFinite(Number(raw.width)) && Number(raw.width) >= 0 ? Math.round(Number(raw.width)) : 0;
+  const height = Number.isFinite(Number(raw.height)) && Number(raw.height) >= 0 ? Math.round(Number(raw.height)) : 0;
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0 ? Math.round(Number(raw.updatedAt)) : 0;
+  if (!fileName && !sizeBytes && !updatedAt) return null;
+  return {
+    fileName: fileName || '예약 확인서.jpg',
+    mimeType,
+    sizeBytes,
+    width,
+    height,
+    updatedAt,
+  };
+}
+
 export function createInitialState(tripData) {
   const firstDayId = tripData?.days?.[0]?.id || 'day1';
   const defaultRate = Number(tripData?.meta?.defaultExchangeRate) > 0 ? Number(tripData.meta.defaultExchangeRate) : 9.2;
@@ -92,6 +126,7 @@ export function createInitialState(tripData) {
     dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
     customAddedSpots,
     completedSpotIds: [],
+    spotCompletedAt: {},
     skippedSpotIds: [],
     planBSelections: {},
     customSpotOverrides: {},
@@ -105,6 +140,7 @@ export function createInitialState(tripData) {
       totalBudgetJpy: defaultBudget,
       travelerCount: defaultTravelers,
       companionNames: [],
+      flightCostKrw: 0,
     },
     accommodation: cloneDefaultAccommodation(tripData),
     clinicBooking: cloneDefaultClinicBooking(tripData),
@@ -113,6 +149,10 @@ export function createInitialState(tripData) {
       agencyRef: '',
       ticketNo: '',
       airlineRef: '',
+    },
+    bookingAttachments: {
+      flight: null,
+      clinic: null,
     },
     showSensitive: false,
   };
@@ -128,6 +168,26 @@ export function parseTimeToMinutes(timeStr) {
     return null;
   }
   return hours * 60 + mins;
+}
+
+export function sanitizeCompletedAtMinutes(val) {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const parsedTime = parseTimeToMinutes(trimmed);
+    if (parsedTime !== null && parsedTime >= 0 && parsedTime <= 1800) {
+      return parsedTime;
+    }
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 0 && num <= 1800) {
+      return Math.round(num);
+    }
+    return null;
+  }
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+  const rounded = Math.round(val);
+  if (rounded < 0 || rounded > 1800) return null;
+  return rounded;
 }
 
 export function formatMinutesToTime(totalMinutes) {
@@ -180,13 +240,30 @@ function isValidCoord(coord) {
   );
 }
 
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+    .replaceAll('`', '&#96;');
+}
+
 export function buildGoogleMapsUrl(query, originCoords = null) {
   const trimmed = typeof query === 'string' ? query.trim() : '';
   if (!trimmed) {
     return 'https://www.google.com/maps';
   }
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
+  if (/^https?:\/\/[^\s<>"'`]+$/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return trimmed;
+      }
+    } catch {
+      // 잘못된 URL 형식이면 아래 Google Maps 검색 경로로 폴백한다.
+    }
   }
   let url = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(trimmed)}`;
   if (isValidCoord(originCoords)) {
@@ -723,6 +800,12 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
 
   const completed = Boolean(state?.completedSpotIds?.includes(spot.id));
   const skipped = Boolean(state?.skippedSpotIds?.includes(spot.id));
+  const completedAtMin =
+    completed && scheduleOverride && scheduleOverride.completedAtMin !== undefined
+      ? sanitizeCompletedAtMinutes(scheduleOverride.completedAtMin)
+      : completed
+        ? sanitizeCompletedAtMinutes(state?.spotCompletedAt?.[spot.id])
+        : null;
   const rawExpense = state?.spotExpenses?.[spot.id];
   const actualJpy = Number.isFinite(rawExpense) && rawExpense > 0 ? Math.round(rawExpense) : null;
   const note = typeof state?.spotNotes?.[spot.id] === 'string' ? state.spotNotes[spot.id] : '';
@@ -861,6 +944,9 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     originalEstimatedJpy: Number(spot.estimatedJpy || 0),
     planBs: c.planBs,
     completed,
+    completedAtMin,
+    completedAtTime: completedAtMin !== null ? formatMinutesToTime(completedAtMin) : '',
+    hasActualCompletedAt: completedAtMin !== null,
     skipped,
     actualJpy,
     perPersonActualJpy: actualJpy !== null ? Math.round(actualJpy / travelerCount) : null,
@@ -956,27 +1042,31 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     const transitDeltaMin = isCustomTransit ? activeTransit.durationMin - defaultTransit.durationMin : 0;
 
     if (completed) {
+      const actualCompletedAt = sanitizeCompletedAtMinutes(state?.spotCompletedAt?.[spot.id]);
       const completedAutoMin =
-        baseMin !== null
-          ? baseMin
-          : prevActive && prevActive.autoMin !== null
-            ? roundMinutesTo5(prevActive.autoMin + prevActive.durationMin + 15)
-            : 12 * 60;
+        actualCompletedAt !== null
+          ? actualCompletedAt
+          : baseMin !== null
+            ? baseMin
+            : prevActive && prevActive.autoMin !== null
+              ? roundMinutesTo5(prevActive.autoMin + prevActive.durationMin + 15)
+              : 12 * 60;
       const view = resolveSpotView(spot, state, dayId, tripData, {
         autoMin: completedAutoMin,
         prevZone,
+        completedAtMin: actualCompletedAt,
       });
       resolvedSpots.push(view);
       prevActive = {
         id: spot.id,
         name: c.activeName,
         autoMin: completedAutoMin,
-        durationMin: view.durationMin,
+        durationMin: actualCompletedAt !== null ? 0 : view.durationMin,
         zone: c.activeZone,
         isFixedTime,
         resolvedIndex: resolvedSpots.length - 1,
       };
-      segmentDirty = false;
+      segmentDirty = actualCompletedAt !== null;
       continue;
     }
 
@@ -1404,6 +1494,48 @@ export function findNearestSpots(
 
   candidates.sort((a, b) => a.distanceMeters - b.distanceMeters);
   return candidates.slice(0, maxItems);
+}
+
+export function detectArrivedSpot(
+  tripData,
+  state,
+  userCoords,
+  { radiusMeters = 120, maxAccuracyMeters = 250, accuracyMeters = null, dayId = null, excludedSpotIds = [] } = {},
+) {
+  if (!isValidCoord(userCoords)) return null;
+  if (accuracyMeters !== null && accuracyMeters !== undefined) {
+    const acc = Number(accuracyMeters);
+    if (!Number.isFinite(acc) || acc > maxAccuracyMeters) return null;
+  }
+  const maxRadius = Number(radiusMeters) > 0 ? Number(radiusMeters) : 120;
+  const excludedSet = new Set(Array.isArray(excludedSpotIds) ? excludedSpotIds : Array.from(excludedSpotIds || []));
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const targetDays = dayId ? days.filter((d) => d && d.id === dayId) : days;
+
+  let best = null;
+  for (const day of targetDays) {
+    const evaluated = evaluateDaySchedule(day, state, tripData);
+    for (const resolved of evaluated.spots || []) {
+      if (!resolved || resolved.skipped || resolved.completed) continue;
+      if (excludedSet.has(resolved.id)) continue;
+      const coords = resolved.coords || getSpotCoords(resolved, tripData);
+      const distanceMeters = calculateDistanceMeters(userCoords, coords);
+      if (distanceMeters === null || distanceMeters > maxRadius) continue;
+      if (!best || distanceMeters < best.distanceMeters) {
+        best = {
+          dayId: day.id,
+          dayShortLabel: day.shortLabel || day.id,
+          spotId: resolved.id,
+          name: resolved.name,
+          effectiveTime: resolved.effectiveTime || '',
+          distanceMeters,
+          distanceLabel: formatDistanceLabel(distanceMeters),
+          coords,
+        };
+      }
+    }
+  }
+  return best;
 }
 
 export function getSpotTargetTimestampMs(day, effectiveMin, defaultYear = 2026) {
@@ -1918,6 +2050,8 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
   delete nextCustomOverrides[cleanId];
   const nextTransitSelections = { ...(state?.transitSelections || {}) };
   delete nextTransitSelections[cleanId];
+  const nextSpotCompletedAt = { ...(state?.spotCompletedAt || {}) };
+  delete nextSpotCompletedAt[cleanId];
 
   return {
     ...state,
@@ -1930,6 +2064,7 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
     },
     daySpotOrders: nextOrders,
     completedSpotIds: (state?.completedSpotIds || []).filter((id) => id !== cleanId),
+    spotCompletedAt: nextSpotCompletedAt,
     skippedSpotIds: (state?.skippedSpotIds || []).filter((id) => id !== cleanId),
     spotExpenses: nextSpotExpenses,
     spotNotes: nextSpotNotes,
@@ -1971,7 +2106,7 @@ export function formatKakaoScheduleNotice(tripData, state) {
   return lines.join('\n');
 }
 
-export function toggleSpotComplete(state, spotId) {
+export function toggleSpotComplete(state, spotId, options = null) {
   if (!spotId) return state;
   const already = state.completedSpotIds.includes(spotId);
   const completedSpotIds = already
@@ -1981,12 +2116,59 @@ export function toggleSpotComplete(state, spotId) {
     ? state.skippedSpotIds
     : state.skippedSpotIds.filter((id) => id !== spotId);
   const manualNowSpotId = !already && state.manualNowSpotId === spotId ? null : state.manualNowSpotId ?? null;
+  const nextSpotCompletedAt = { ...(state?.spotCompletedAt || {}) };
+  if (already) {
+    delete nextSpotCompletedAt[spotId];
+  } else if (options && options.completedAtMin !== undefined) {
+    const cleanMin = sanitizeCompletedAtMinutes(options.completedAtMin);
+    if (cleanMin !== null) {
+      nextSpotCompletedAt[spotId] = cleanMin;
+    } else {
+      delete nextSpotCompletedAt[spotId];
+    }
+  }
 
   return {
     ...state,
     completedSpotIds,
+    spotCompletedAt: nextSpotCompletedAt,
     skippedSpotIds,
     manualNowSpotId,
+  };
+}
+
+export function completeSpotAtTime(state, spotId, completedAtMin = null) {
+  if (!spotId) return state;
+  const cleanId = String(spotId);
+  const completedSpotIds = state.completedSpotIds.includes(cleanId)
+    ? state.completedSpotIds
+    : [...state.completedSpotIds, cleanId];
+  const skippedSpotIds = (state.skippedSpotIds || []).filter((id) => id !== cleanId);
+  const manualNowSpotId = state.manualNowSpotId === cleanId ? null : state.manualNowSpotId ?? null;
+  const nextSpotCompletedAt = { ...(state?.spotCompletedAt || {}) };
+  const cleanMin = sanitizeCompletedAtMinutes(completedAtMin);
+  if (cleanMin !== null) {
+    nextSpotCompletedAt[cleanId] = cleanMin;
+  } else {
+    delete nextSpotCompletedAt[cleanId];
+  }
+
+  return {
+    ...state,
+    completedSpotIds,
+    spotCompletedAt: nextSpotCompletedAt,
+    skippedSpotIds,
+    manualNowSpotId,
+  };
+}
+
+export function clearSpotCompletedAt(state, spotId) {
+  if (!spotId || !state?.spotCompletedAt || !(spotId in state.spotCompletedAt)) return state;
+  const nextSpotCompletedAt = { ...state.spotCompletedAt };
+  delete nextSpotCompletedAt[spotId];
+  return {
+    ...state,
+    spotCompletedAt: nextSpotCompletedAt,
   };
 }
 
@@ -2000,10 +2182,15 @@ export function toggleSpotSkip(state, spotId) {
     ? state.completedSpotIds
     : state.completedSpotIds.filter((id) => id !== spotId);
   const manualNowSpotId = !already && state.manualNowSpotId === spotId ? null : state.manualNowSpotId ?? null;
+  const nextSpotCompletedAt = { ...(state?.spotCompletedAt || {}) };
+  if (!already) {
+    delete nextSpotCompletedAt[spotId];
+  }
 
   return {
     ...state,
     completedSpotIds,
+    spotCompletedAt: nextSpotCompletedAt,
     skippedSpotIds,
     manualNowSpotId,
   };
@@ -2274,7 +2461,7 @@ export function setSpotNote(state, spotId, note) {
   };
 }
 
-export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, companionNames } = {}) {
+export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCount, companionNames, flightCostKrw } = {}) {
   const nextRate = Number(exchangeRate);
   const nextBudget = Number(totalBudgetJpy);
   const nextCount = travelerCount !== undefined ? clampTravelerCount(travelerCount, state.settings.travelerCount || 3) : (state.settings.travelerCount || 3);
@@ -2282,6 +2469,9 @@ export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCo
     companionNames !== undefined
       ? sanitizeCompanionNames(companionNames)
       : sanitizeCompanionNames(state?.settings?.companionNames);
+  const prevFlight = sanitizeFlightCostKrw(state?.settings?.flightCostKrw, 0);
+  const nextFlightCostKrw =
+    flightCostKrw !== undefined ? sanitizeFlightCostKrw(flightCostKrw, prevFlight) : prevFlight;
 
   return {
     ...state,
@@ -2290,6 +2480,7 @@ export function updateSettings(state, { exchangeRate, totalBudgetJpy, travelerCo
       totalBudgetJpy: Number.isFinite(nextBudget) && nextBudget >= 0 ? Math.round(nextBudget) : state.settings.totalBudgetJpy,
       travelerCount: nextCount,
       companionNames: nextCompanions,
+      flightCostKrw: nextFlightCostKrw,
     },
   };
 }
@@ -2371,6 +2562,317 @@ export function updateBookingSecrets(state, patch = {}) {
       airlineRef: sanitize('airlineRef'),
     },
   };
+}
+
+export function setBookingAttachmentMeta(state, slot, meta) {
+  if (slot !== 'flight' && slot !== 'clinic') return state;
+  const cleanMeta = sanitizeBookingAttachmentMeta(meta);
+  const prev = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    bookingAttachments: {
+      flight: slot === 'flight' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.flight),
+      clinic: slot === 'clinic' ? cleanMeta : sanitizeBookingAttachmentMeta(prev.clinic),
+    },
+  };
+}
+
+export function clearBookingAttachmentMeta(state, slot) {
+  if (slot !== 'flight' && slot !== 'clinic') return state;
+  const prev = state?.bookingAttachments && typeof state.bookingAttachments === 'object' ? state.bookingAttachments : {};
+  return {
+    ...state,
+    bookingAttachments: {
+      flight: slot === 'flight' ? null : sanitizeBookingAttachmentMeta(prev.flight),
+      clinic: slot === 'clinic' ? null : sanitizeBookingAttachmentMeta(prev.clinic),
+    },
+  };
+}
+
+function normalizeParsedPassengerName(raw) {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b(?:MR|MS|MRS|MISS|MSTR)\b\.?/gi, ' ')
+    .replace(/[^A-Za-z/\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.includes('/')) {
+    cleaned = cleaned.replace(/\s*\/\s*/, '/').trim();
+    const parts = cleaned.split('/');
+    if (parts.length >= 2 && parts[0].length >= 2 && parts[1].length >= 2) {
+      return `${parts[0].toUpperCase()}/${parts[1].replace(/\s+/g, ' ').trim().toUpperCase()}`.slice(0, 50);
+    }
+  }
+  const words = cleaned.split(/\s+/).filter((w) => w.length >= 2);
+  if (words.length >= 2 && words.length <= 4) {
+    return words.join(' ').toUpperCase().slice(0, 50);
+  }
+  return '';
+}
+
+export function parseFlightBookingText(rawText) {
+  const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n') : '';
+  const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
+
+  let ticketNo = '';
+  const labeledTicketMatch = text.match(
+    /(?:티켓\s*번호|항공권\s*번호|e[-\s]?ticket(?:\s*no\.?)?|ticket\s*no\.?|etkt)\s*[:：#-]?\s*([0-9][0-9\-\s]{11,16}[0-9])/i,
+  );
+  if (labeledTicketMatch) {
+    const digits = labeledTicketMatch[1].replace(/\D/g, '');
+    if (digits.length === 13) ticketNo = digits;
+  }
+  if (!ticketNo) {
+    const fallbackTicketMatch = text.match(/(?<!\d)(\d{3}[-\s]?\d{10})(?!\d)/);
+    if (fallbackTicketMatch) {
+      const digits = fallbackTicketMatch[1].replace(/\D/g, '');
+      if (digits.length === 13) ticketNo = digits;
+    }
+  }
+
+  let airlineRef = '';
+  const labeledAirlineMatch = text.match(
+    /(?:항공사\s*예약\s*(?:번호|코드)|진에어\s*예약\s*(?:번호|코드)|대한항공\s*예약\s*(?:번호|코드)|제주항공\s*예약\s*(?:번호|코드)|티웨이\s*예약\s*(?:번호|코드)|pnr|record\s*locator|booking\s*ref(?:erence)?|confirmation(?:\s*code)?|예약\s*코드)\s*[:：#-]?\s*([A-Z0-9]{6})\b/i,
+  );
+  if (labeledAirlineMatch) {
+    airlineRef = labeledAirlineMatch[1].toUpperCase();
+  }
+  if (!airlineRef) {
+    const mixedTokens = text.match(/(?<![A-Z0-9])(?=[A-Z0-9]{6}(?![A-Z0-9]))(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6}/g) || [];
+    for (const token of mixedTokens) {
+      if (!ticketNo || !ticketNo.includes(token)) {
+        airlineRef = token;
+        break;
+      }
+    }
+  }
+
+  let agencyRef = '';
+  for (const line of lines) {
+    if (/(?:항공사|진에어|대한항공|제주항공|티웨이|pnr|record\s*locator|티켓\s*번호|항공권\s*번호|e[-\s]?ticket)/i.test(line)) {
+      continue;
+    }
+    const m = line.match(
+      /(?:마이리얼트립(?:\s*예약\s*번호)?|대행사(?:\s*예약\s*번호)?|주문\s*번호|예약\s*번호|booking\s*id|order\s*no\.?|agency\s*ref(?:erence)?)\s*[:：#-]?\s*([A-Za-z0-9][A-Za-z0-9\-]{4,22}[A-Za-z0-9])/i,
+    );
+    if (m) {
+      const cand = m[1].trim();
+      const candDigits = cand.replace(/\D/g, '');
+      if (cand.toUpperCase() !== airlineRef && candDigits !== ticketNo) {
+        agencyRef = cand;
+        break;
+      }
+    }
+  }
+
+  let passengerName = '';
+  for (const line of lines) {
+    const m = line.match(
+      /(?:대표\s*)?(?:탑승객(?:\s*명|\s*영문명)?|승객명?|성명|passenger(?:\s*name)?|pax|name)\s*[:：-]?\s*([^\n]+)/i,
+    );
+    if (m) {
+      const normalized = normalizeParsedPassengerName(m[1]);
+      if (normalized) {
+        passengerName = normalized;
+        break;
+      }
+    }
+  }
+  if (!passengerName) {
+    const slashMatch = text.match(/\b([A-Z]{2,20}\/[A-Z]{2,20})(?:\s+(?:MR|MS|MRS|MISS))?\b/);
+    if (slashMatch) {
+      passengerName = normalizeParsedPassengerName(slashMatch[1]);
+    }
+  }
+
+  let flightCostKrw = 0;
+  const labeledCostMatch = text.match(
+    /(?:총\s*결제\s*금액|결제\s*금액|총\s*항공권\s*금액|항공권\s*금액|합계\s*금액|총액|합계|total(?:\s*amount)?|amount|krw)\s*[:：-]?\s*(?:KRW|₩)?\s*([\d,]{5,10})\s*(?:원|KRW)?/i,
+  );
+  const rawCostMatch = labeledCostMatch || text.match(/(?:KRW|₩)\s*([\d,]{5,10})\b|([\d,]{5,10})\s*원/);
+  if (rawCostMatch) {
+    const num = Number((rawCostMatch[1] || rawCostMatch[2] || '').replace(/,/g, ''));
+    if (Number.isFinite(num) && num >= 10000 && num <= 50000000) {
+      flightCostKrw = Math.round(num);
+    }
+  }
+
+  const matchedFields = [];
+  if (passengerName) matchedFields.push('passengerName');
+  if (agencyRef) matchedFields.push('agencyRef');
+  if (ticketNo) matchedFields.push('ticketNo');
+  if (airlineRef) matchedFields.push('airlineRef');
+  if (flightCostKrw > 0) matchedFields.push('flightCostKrw');
+
+  return {
+    passengerName,
+    agencyRef,
+    ticketNo,
+    airlineRef,
+    flightCostKrw,
+    matchedFields,
+  };
+}
+
+export function parseClinicBookingText(rawText) {
+  const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n') : '';
+  const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
+
+  let name = '';
+  for (const line of lines) {
+    const m = line.match(
+      /(?:병원명|클리닉명|병원|클리닉|지점|clinic(?:\s*name)?|hospital|クリニック名?|医院名?|病院名?)\s*[:：-]\s*(.+)/i,
+    );
+    if (m && m[1].trim()) {
+      name = m[1].trim().slice(0, 80);
+      break;
+    }
+  }
+  if (!name) {
+    for (const line of lines) {
+      if (/(?:클리닉|의원|병원|피부과|clinic|hospital|クリニック|医院|病院)/i.test(line) && !/(?:주소|address|住所)/i.test(line)) {
+        name = line.slice(0, 80);
+        break;
+      }
+    }
+  }
+
+  let visitTime = '';
+  const timePatterns = [
+    /\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:\s*\([^)]+\))?\s*\d{1,2}:\d{2}/,
+    /\d{1,2}[/.]\d{1,2}(?:\s*\([^)]+\))?\s*\d{1,2}:\d{2}/,
+    /\d{1,2}월\s*\d{1,2}일(?:\s*\([^)]+\))?(?:\s*(?:오전|오후))?\s*\d{1,2}:\d{2}/,
+    /\d{1,2}月\s*\d{1,2}日(?:\s*(?:午前|午後))?\s*\d{1,2}:\d{2}/,
+  ];
+  for (const pat of timePatterns) {
+    const m = text.match(pat);
+    if (m) {
+      visitTime = m[0].replace(/\s+/g, ' ').trim().slice(0, 50);
+      break;
+    }
+  }
+
+  let area = '';
+  for (const line of lines) {
+    const m = line.match(/(?:권역|출구|지역|위치|역|area|station|最寄駅|エリア)\s*[:：-]\s*(.+)/i);
+    if (m && m[1].trim()) {
+      area = m[1].trim().slice(0, 60);
+      break;
+    }
+  }
+  if (!area) {
+    const areaKeywords = [
+      { re: /신사이바시|心斎橋|shinsaibashi/i, label: '신사이바시' },
+      { re: /우메다|梅田|umeda/i, label: '우메다' },
+      { re: /난바|難波|namba/i, label: '난바' },
+      { re: /도톤보리|道頓堀|dotonbori/i, label: '도톤보리' },
+      { re: /텐노지|天王寺|tennoji/i, label: '텐노지' },
+    ];
+    for (const kw of areaKeywords) {
+      if (kw.re.test(text)) {
+        area = kw.label;
+        break;
+      }
+    }
+  }
+
+  let address = '';
+  for (const line of lines) {
+    const m = line.match(/(?:병원\s*주소|주소|오시는\s*길|address|住所|所在地)\s*[:：-]\s*(.+)/i);
+    if (m && m[1].trim()) {
+      address = m[1].trim().slice(0, 140);
+      break;
+    }
+  }
+  if (!address) {
+    for (const line of lines) {
+      if (/(?:大阪府|大阪市|〒\s?\d{3}-?\d{4}|Osaka.*(?:Chuo|Kita|Naniwa|Nishi))/i.test(line)) {
+        address = line.slice(0, 140);
+        break;
+      }
+    }
+  }
+
+  let estimatedJpy = 0;
+  const labeledJpyMatch = text.match(
+    /(?:예상\s*(?:비용|금액|진료)|진료비|처방|총액|금액|fee|price|total|料金|費用|合計)\s*[:：-]?\s*(?:¥|￥|JPY)?\s*([\d,]{3,8})\s*(?:엔|円|JPY)?/i,
+  );
+  const rawJpyMatch = labeledJpyMatch || text.match(/(?:¥|￥|JPY)\s*([\d,]{3,8})\b|([\d,]{3,8})\s*(?:엔|円)/i);
+  if (rawJpyMatch) {
+    const num = Number((rawJpyMatch[1] || rawJpyMatch[2] || '').replace(/,/g, ''));
+    if (Number.isFinite(num) && num >= 100 && num <= 5000000) {
+      estimatedJpy = Math.round(num);
+    }
+  }
+
+  const memoParts = [];
+  for (const line of lines) {
+    const m = line.match(/(?:메모|준비물|안내사항|주의사항|예약\s*번호|참고|note|memo|備考|持ち物)\s*[:：-]\s*(.+)/i);
+    if (m && m[1].trim()) {
+      memoParts.push(m[1].trim());
+      if (memoParts.length >= 2) break;
+    }
+  }
+  if (memoParts.length === 0) {
+    for (const line of lines) {
+      if (/(?:여권|보냉백|처방전|접수)/.test(line) && line !== name && line !== address) {
+        memoParts.push(line);
+        break;
+      }
+    }
+  }
+  const memo = memoParts.join(' · ').slice(0, 160);
+
+  const matchedFields = [];
+  if (name) matchedFields.push('name');
+  if (area) matchedFields.push('area');
+  if (visitTime) matchedFields.push('visitTime');
+  if (address) matchedFields.push('address');
+  if (estimatedJpy > 0) matchedFields.push('estimatedJpy');
+  if (memo) matchedFields.push('memo');
+
+  return {
+    name,
+    area,
+    visitTime,
+    address,
+    estimatedJpy,
+    memo,
+    matchedFields,
+  };
+}
+
+export function applyParsedFlightBooking(state, parsed = {}) {
+  if (!parsed || typeof parsed !== 'object') return state;
+  const secretsPatch = {};
+  for (const key of ['passengerName', 'agencyRef', 'ticketNo', 'airlineRef']) {
+    if (typeof parsed[key] === 'string' && parsed[key].trim()) {
+      secretsPatch[key] = parsed[key].trim();
+    }
+  }
+  let nextState = Object.keys(secretsPatch).length > 0 ? updateBookingSecrets(state, secretsPatch) : state;
+  const cost = Number(parsed.flightCostKrw);
+  if (Number.isFinite(cost) && cost > 0) {
+    nextState = updateSettings(nextState, { flightCostKrw: Math.round(cost) });
+  }
+  return nextState;
+}
+
+export function applyParsedClinicBooking(state, parsed = {}) {
+  if (!parsed || typeof parsed !== 'object') return state;
+  const patch = {};
+  for (const key of ['name', 'area', 'visitTime', 'address', 'memo']) {
+    if (typeof parsed[key] === 'string' && parsed[key].trim()) {
+      patch[key] = parsed[key].trim();
+    }
+  }
+  const est = Number(parsed.estimatedJpy);
+  if (Number.isFinite(est) && est > 0) {
+    patch.estimatedJpy = Math.round(est);
+  }
+  return Object.keys(patch).length > 0 ? updateClinicBooking(state, patch) : state;
 }
 
 export function toggleShowSensitive(state) {
@@ -2495,6 +2997,8 @@ export function computeSummary(tripData, state) {
   const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
   const totalBudgetJpy = Number(state?.settings?.totalBudgetJpy) >= 0 ? Number(state.settings.totalBudgetJpy) : 0;
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, clampTravelerCount(tripData?.meta?.travelerCount, 3));
+  const flightCostKrw = sanitizeFlightCostKrw(state?.settings?.flightCostKrw, 0);
+  const flightCostJpy = flightCostKrw > 0 ? Math.round(flightCostKrw / rate) : 0;
 
   let totalSpots = 0;
   let completedCount = 0;
@@ -2517,6 +3021,9 @@ export function computeSummary(tripData, state) {
       },
     ]),
   );
+  if (flightCostJpy > 0) {
+    categoryTotals.flight.actualJpy += flightCostJpy;
+  }
 
   const extraByDay = {};
   const payerMap = new Map();
@@ -2612,11 +3119,16 @@ export function computeSummary(tripData, state) {
     };
   });
 
-  const totalSpentJpy = spotSpentJpy + extraSpentJpy;
-  const totalSpentKrw = Math.round(totalSpentJpy * rate);
+  const localSpentJpy = spotSpentJpy + extraSpentJpy;
+  const totalSpentJpy = localSpentJpy + flightCostJpy;
+  const totalSpentKrw =
+    flightCostKrw > 0 ? Math.round(localSpentJpy * rate) + flightCostKrw : Math.round(totalSpentJpy * rate);
   const totalBudgetKrw = Math.round(totalBudgetJpy * rate);
   const remainingBudgetJpy = totalBudgetJpy - totalSpentJpy;
-  const remainingBudgetKrw = Math.round(remainingBudgetJpy * rate);
+  const remainingBudgetKrw =
+    flightCostKrw > 0
+      ? Math.round((totalBudgetJpy - localSpentJpy) * rate) - flightCostKrw
+      : Math.round(remainingBudgetJpy * rate);
   const projectedBalanceJpy = remainingBudgetJpy - remainingEstimatedJpy;
   const projectedBalanceKrw = Math.round(projectedBalanceJpy * rate);
   const isProjectedShortfall = projectedBalanceJpy < 0;
@@ -2640,23 +3152,36 @@ export function computeSummary(tripData, state) {
 
   const byCategory = CATEGORY_META.map((meta) => {
     const row = categoryTotals[meta.key];
+    const actualKrw =
+      row.key === 'flight' && flightCostKrw > 0
+        ? Math.round(Math.max(0, row.actualJpy - flightCostJpy) * rate) + flightCostKrw
+        : Math.round(row.actualJpy * rate);
     return {
       key: row.key,
       label: row.label,
       estimatedJpy: row.estimatedJpy,
       actualJpy: row.actualJpy,
-      actualKrw: Math.round(row.actualJpy * rate),
+      actualKrw,
       perPersonActualJpy: Math.round(row.actualJpy / travelerCount),
+      perPersonActualKrw: Math.round(actualKrw / travelerCount),
     };
   });
 
   const sharedSpentJpy = Math.max(0, totalSpentJpy - personalSpentJpy);
-  const sharedSpentKrw = Math.round(sharedSpentJpy * rate);
+  const sharedLocalJpy = Math.max(0, localSpentJpy - personalSpentJpy);
+  const sharedSpentKrw =
+    flightCostKrw > 0 ? Math.round(sharedLocalJpy * rate) + flightCostKrw : Math.round(sharedSpentJpy * rate);
   const personalSpentKrw = Math.round(personalSpentJpy * rate);
   const perPersonSpentJpy = Math.round(sharedSpentJpy / travelerCount);
+  const perPersonSpentKrw =
+    flightCostKrw > 0 ? Math.round(sharedSpentKrw / travelerCount) : Math.round(perPersonSpentJpy * rate);
+  const perPersonFlightKrw = Math.round(flightCostKrw / travelerCount);
+  const perPersonFlightJpy = Math.round(flightCostJpy / travelerCount);
   const perPersonBudgetJpy = Math.round(totalBudgetJpy / travelerCount);
   const perPersonEstimatedJpy = Math.round(estimatedTotalJpy / travelerCount);
   const perPersonRemainingJpy = Math.round(remainingBudgetJpy / travelerCount);
+  const perPersonRemainingKrw =
+    flightCostKrw > 0 ? Math.round(remainingBudgetKrw / travelerCount) : Math.round(perPersonRemainingJpy * rate);
 
   const companionNames = sanitizeCompanionNames(state?.settings?.companionNames);
   if (namedTotalJpy > 0 && companionNames.length > 0) {
@@ -2708,6 +3233,8 @@ export function computeSummary(tripData, state) {
     remainingEstimatedKrw: Math.round(remainingEstimatedJpy * rate),
     spotSpentJpy,
     extraSpentJpy,
+    flightCostKrw,
+    flightCostJpy,
     sharedSpentJpy,
     sharedSpentKrw,
     personalSpentJpy,
@@ -2738,10 +3265,12 @@ export function computeSummary(tripData, state) {
       projectedBalanceJpy: Math.round(projectedBalanceJpy / travelerCount),
       dailyRecommendedJpy: perPersonDailyRecommendedJpy,
       dailyRecommendedKrw: perPersonDailyRecommendedKrw,
+      flightKrw: perPersonFlightKrw,
+      flightJpy: perPersonFlightJpy,
       spentJpy: perPersonSpentJpy,
-      spentKrw: Math.round(perPersonSpentJpy * rate),
+      spentKrw: perPersonSpentKrw,
       remainingJpy: perPersonRemainingJpy,
-      remainingKrw: Math.round(perPersonRemainingJpy * rate),
+      remainingKrw: perPersonRemainingKrw,
     },
     byPayer,
     payerSummary,
@@ -2801,8 +3330,17 @@ export function formatKakaoSettlementNotice(tripData, state) {
   const lines = [
     `[오사카 2박 3일 더치페이 정산] (${summary.travelerCount}인 기준 · 100엔 ≈ ${ratePer100}원)`,
     `💰 총 실제 지출: ¥${summary.totalSpentJpy.toLocaleString('ko-KR')} (${summary.totalSpentKrw.toLocaleString('ko-KR')}원)`,
-    `🤝 공용 N빵 합계: ¥${summary.sharedSpentJpy.toLocaleString('ko-KR')} · 1인당 ¥${summary.perPerson.spentJpy.toLocaleString('ko-KR')} (${summary.perPerson.spentKrw.toLocaleString('ko-KR')}원)`,
   ];
+
+  if (summary.flightCostKrw > 0) {
+    lines.push(
+      `✈️ 항공권 포함: ${summary.flightCostKrw.toLocaleString('ko-KR')}원 (약 ¥${summary.flightCostJpy.toLocaleString('ko-KR')} · 1인 ${summary.perPerson.flightKrw.toLocaleString('ko-KR')}원)`,
+    );
+  }
+
+  lines.push(
+    `🤝 공용 N빵 합계: ¥${summary.sharedSpentJpy.toLocaleString('ko-KR')} · 1인당 ¥${summary.perPerson.spentJpy.toLocaleString('ko-KR')} (${summary.perPerson.spentKrw.toLocaleString('ko-KR')}원)`,
+  );
 
   if (summary.personalExpenseCount > 0) {
     lines.push(
@@ -2983,6 +3521,10 @@ function normalizeState(raw, tripData) {
   const settingsRate = Number(raw.settings?.exchangeRate);
   const settingsBudget = Number(raw.settings?.totalBudgetJpy);
   const settingsTravelers = clampTravelerCount(raw.settings?.travelerCount, base.settings.travelerCount);
+  const settingsFlightCostKrw =
+    raw.settings?.flightCostKrw !== undefined
+      ? sanitizeFlightCostKrw(raw.settings.flightCostKrw, base.settings.flightCostKrw)
+      : base.settings.flightCostKrw;
   const clinicEstimated = Number(raw.clinicBooking?.estimatedJpy);
   const coursePreset = DEFAULT_COURSE_PRESET;
   const onboardingDone = true;
@@ -3072,6 +3614,16 @@ function normalizeState(raw, tripData) {
     }
   }
 
+  const spotCompletedAt = {};
+  if (raw.spotCompletedAt && typeof raw.spotCompletedAt === 'object' && !Array.isArray(raw.spotCompletedAt)) {
+    for (const [k, v] of Object.entries(raw.spotCompletedAt)) {
+      const cleanMin = sanitizeCompletedAtMinutes(v);
+      if (typeof k === 'string' && k.trim() && cleanMin !== null) {
+        spotCompletedAt[k.trim()] = cleanMin;
+      }
+    }
+  }
+
   const manualNowSpotId =
     typeof raw.manualNowSpotId === 'string' && raw.manualNowSpotId.trim() ? raw.manualNowSpotId.trim() : null;
 
@@ -3087,6 +3639,7 @@ function normalizeState(raw, tripData) {
     dayTimeOffsets,
     customAddedSpots,
     completedSpotIds: toStringArray(raw.completedSpotIds),
+    spotCompletedAt,
     skippedSpotIds: toStringArray(raw.skippedSpotIds),
     planBSelections,
     customSpotOverrides,
@@ -3100,6 +3653,7 @@ function normalizeState(raw, tripData) {
       totalBudgetJpy: Number.isFinite(settingsBudget) && settingsBudget >= 0 ? Math.round(settingsBudget) : base.settings.totalBudgetJpy,
       travelerCount: settingsTravelers,
       companionNames: sanitizeCompanionNames(raw.settings?.companionNames),
+      flightCostKrw: settingsFlightCostKrw,
     },
     accommodation: {
       name: hasCustomAcc ? rawAccName : base.accommodation.name,
@@ -3145,6 +3699,10 @@ function normalizeState(raw, tripData) {
       ticketNo: typeof raw.bookingSecrets?.ticketNo === 'string' ? raw.bookingSecrets.ticketNo.trim() : '',
       airlineRef: typeof raw.bookingSecrets?.airlineRef === 'string' ? raw.bookingSecrets.airlineRef.trim() : '',
     },
+    bookingAttachments: {
+      flight: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.flight),
+      clinic: sanitizeBookingAttachmentMeta(raw.bookingAttachments?.clinic),
+    },
     showSensitive: false,
   };
 }
@@ -3189,6 +3747,7 @@ export function resetVisitsOnly(state) {
   return {
     ...state,
     completedSpotIds: [],
+    spotCompletedAt: {},
     skippedSpotIds: [],
     manualNowSpotId: null,
   };
@@ -4177,8 +4736,11 @@ export function triggerActionFeedback(
 export const OVERLAY_HISTORY_STATE_KEY = '__tripOverlayGuard';
 
 export function getOpenOverlayLayerCount({
+  imageViewerSlot = null,
+  pendingArrivalSpot = null,
   activePhraseId = null,
   pendingResetScope = null,
+  basicInfoSheetOpen = false,
   planBSheetSpotId = null,
   openSpotDetailsCount = 0,
 } = {}) {
@@ -4189,24 +4751,39 @@ export function getOpenOverlayLayerCount({
         ? openSpotDetailsCount.length
         : Math.max(0, Math.round(Number(openSpotDetailsCount || 0)));
   return (
+    (imageViewerSlot ? 1 : 0) +
+    (pendingArrivalSpot ? 1 : 0) +
     (activePhraseId ? 1 : 0) +
     (pendingResetScope ? 1 : 0) +
+    (basicInfoSheetOpen ? 1 : 0) +
     (planBSheetSpotId ? 1 : 0) +
     Math.max(0, Number.isFinite(detailsCount) ? detailsCount : 0)
   );
 }
 
 export function resolveNextOverlayToClose({
+  imageViewerSlot = null,
+  pendingArrivalSpot = null,
   activePhraseId = null,
   pendingResetScope = null,
+  basicInfoSheetOpen = false,
   planBSheetSpotId = null,
   openSpotDetails = [],
 } = {}) {
+  if (imageViewerSlot) {
+    return { layer: 'image-viewer', targetId: imageViewerSlot };
+  }
+  if (pendingArrivalSpot) {
+    return { layer: 'arrival-modal', targetId: pendingArrivalSpot.spotId || 'arrival' };
+  }
   if (activePhraseId) {
     return { layer: 'phrase', targetId: activePhraseId };
   }
   if (pendingResetScope) {
     return { layer: 'reset-modal', targetId: pendingResetScope };
+  }
+  if (basicInfoSheetOpen) {
+    return { layer: 'basic-info-sheet', targetId: 'basic-info' };
   }
   if (planBSheetSpotId) {
     return { layer: 'planb-sheet', targetId: planBSheetSpotId };
@@ -4359,6 +4936,38 @@ export async function copyTextWithFallback(text, { navLike, docLike } = {}) {
 }
 
 export const SYNC_ROOM_STORAGE_KEY = 'osaka-trip-mate-sync-room-v1';
+export const SYNC_ENDPOINT_STORAGE_KEY = 'osaka-trip-mate-sync-endpoint-v1';
+
+export function sanitizeSyncEndpointUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s<>"'`]/.test(trimmed)) return '';
+  if (trimmed === '/api/trip-sync') return '/api/trip-sync';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalHost)) {
+      return '';
+    }
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/api/trip-sync';
+    }
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function parseSyncEndpointQueryParam(search = '') {
+  if (!search || typeof search !== 'string') return '';
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search : `?${search}`);
+    return sanitizeSyncEndpointUrl(params.get('syncApi') || params.get('api') || '');
+  } catch {
+    return '';
+  }
+}
 
 export function sanitizeSyncRoomCode(raw) {
   if (typeof raw !== 'string') return '';
@@ -4406,15 +5015,31 @@ export function parseSyncRoomQueryParam(search = '') {
   }
 }
 
+// 출국·귀국 준비물 체크는 각자 폰에만 저장하고 동행 동기화에서 뺀다.
+function getPersonalChecklistIdSet(tripData) {
+  const groups = [tripData?.checklist?.preTrip, tripData?.checklist?.inTrip];
+  return new Set(groups.flatMap((items) => (Array.isArray(items) ? items : [])).map((item) => item?.id));
+}
+
+export function isPersonalChecklistItem(tripData, itemId) {
+  return Boolean(itemId) && getPersonalChecklistIdSet(tripData).has(itemId);
+}
+
 export function stripSensitiveForSync(state, tripData) {
   const normalized = importStateJson(exportStateJson(state), tripData);
+  const personalIds = getPersonalChecklistIdSet(tripData);
   return {
     ...normalized,
+    checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
     bookingSecrets: {
       passengerName: '',
       agencyRef: '',
       ticketNo: '',
       airlineRef: '',
+    },
+    bookingAttachments: {
+      flight: null,
+      clinic: null,
     },
     showSensitive: false,
   };
@@ -4436,9 +5061,20 @@ export function mergeRemoteSyncState(localState, remoteState, tripData) {
           ticketNo: '',
           airlineRef: '',
         };
+  const localAttachments = {
+    flight: sanitizeBookingAttachmentMeta(localState?.bookingAttachments?.flight),
+    clinic: sanitizeBookingAttachmentMeta(localState?.bookingAttachments?.clinic),
+  };
+  const personalIds = getPersonalChecklistIdSet(tripData);
+  const localChecked = Array.isArray(localState?.checkedItems) ? localState.checkedItems : [];
   return {
     ...normalizedRemote,
+    checkedItems: [
+      ...normalizedRemote.checkedItems.filter((id) => !personalIds.has(id)),
+      ...localChecked.filter((id) => personalIds.has(id)),
+    ],
     bookingSecrets: localSecrets,
+    bookingAttachments: localAttachments,
     showSensitive: Boolean(localState?.showSensitive),
     activeTab: localState?.activeTab || normalizedRemote.activeTab,
     activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,
@@ -4524,7 +5160,7 @@ export function createTripSyncClient({
       });
       const parsed = await parseJsonSafe(res);
       if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
-        setStatus('unsupported', 'Netlify 주소에서 자동 동기화가 활성화됩니다.');
+        setStatus('unsupported', 'Cloudflare Workers 주소(또는 동기화 API 연결)에서 자동 동기화가 활성화됩니다.');
         return { ok: false, reason: 'unsupported' };
       }
 
@@ -4601,7 +5237,7 @@ export function createTripSyncClient({
       });
       const parsed = await parseJsonSafe(res);
       if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
-        setStatus('unsupported', 'Netlify 주소에서 자동 동기화가 활성화됩니다.');
+        setStatus('unsupported', 'Cloudflare Workers 주소(또는 동기화 API 연결)에서 자동 동기화가 활성화됩니다.');
         return { ok: false, reason: 'unsupported' };
       }
 
@@ -4820,4 +5456,148 @@ export function convertBudgetInputOnScopeChange({
     krw: targetScope === 'perPerson' ? conversion.perPersonKrw : conversion.totalKrw,
     conversion,
   };
+}
+
+function safeJsonStringifyCircular(value) {
+  const seen = new WeakSet();
+  return JSON.stringify(
+    value,
+    (_key, val) => {
+      if (val && typeof val === 'object') {
+        if (seen.has(val)) return '[Circular]';
+        seen.add(val);
+      }
+      return val;
+    },
+    2,
+  );
+}
+
+export function formatFatalErrorDetail(err, { maxLength = 2000 } = {}) {
+  let detail = '';
+  try {
+    if (err instanceof Error) {
+      detail =
+        err.stack ||
+        (err.name ? `${err.name}: ${err.message || ''}` : err.message) ||
+        String(err);
+    } else if (typeof err === 'string') {
+      detail = err.trim();
+    } else if (err && typeof err === 'object') {
+      if (typeof err.stack === 'string' && err.stack.trim()) {
+        detail = err.stack.trim();
+      } else if (typeof err.message === 'string' && err.message.trim()) {
+        detail = err.name ? `${err.name}: ${err.message.trim()}` : err.message.trim();
+      } else {
+        try {
+          detail = safeJsonStringifyCircular(err) || '';
+        } catch {
+          detail = String(err);
+        }
+      }
+    } else if (err !== null && err !== undefined) {
+      detail = String(err).trim();
+    }
+  } catch {
+    detail = '';
+  }
+
+  if (!detail) {
+    return '알 수 없는 화면 오류가 발생했습니다.';
+  }
+  const limit = Number.isFinite(Number(maxLength)) && Number(maxLength) > 0 ? Math.round(Number(maxLength)) : 2000;
+  return detail.length > limit ? `${detail.slice(0, limit)}...` : detail;
+}
+
+export function isIgnorableBrowserError(errOrMessage) {
+  if (!errOrMessage) return false;
+  let text = '';
+  let hasStack = false;
+  try {
+    if (typeof errOrMessage === 'string') {
+      text = errOrMessage.trim();
+    } else if (errOrMessage instanceof Error) {
+      hasStack = Boolean(errOrMessage.stack);
+      text = `${errOrMessage.name || 'Error'}: ${errOrMessage.message || ''}`.trim();
+    } else if (typeof errOrMessage === 'object') {
+      hasStack = Boolean(errOrMessage.stack);
+      text = errOrMessage.name
+        ? `${errOrMessage.name}: ${errOrMessage.message || ''}`.trim()
+        : String(errOrMessage.message || errOrMessage).trim();
+    } else {
+      text = String(errOrMessage).trim();
+    }
+  } catch {
+    return false;
+  }
+
+  if (!text) return false;
+  if (/ResizeObserver loop/i.test(text)) return true;
+  if (/^AbortError\b|signal is aborted|The user aborted a request/i.test(text)) return true;
+  if (!hasStack && /^Script error\.?$/i.test(text)) return true;
+  if (/^(chrome|moz|safari)-extension:\/\//i.test(text)) return true;
+  return false;
+}
+
+export function extractSafeBackupJson({
+  state = null,
+  storageLike = null,
+  activeProfileId = DEFAULT_PROFILE_ID,
+  baseStorageKey = STORAGE_KEY,
+} = {}) {
+  const filename = 'osaka-3men-2n3d-emergency-backup.json';
+  const looksLikeTripState = Boolean(
+    state &&
+      typeof state === 'object' &&
+      state.settings &&
+      typeof state.settings === 'object' &&
+      Array.isArray(state.completedSpotIds),
+  );
+
+  if (looksLikeTripState) {
+    try {
+      const exported = exportStateJson(state);
+      if (typeof exported === 'string' && exported.trim()) {
+        return { json: exported, source: 'state', filename };
+      }
+    } catch {
+      // fall through to storage recovery
+    }
+  }
+
+  if (storageLike && typeof storageLike.getItem === 'function') {
+    const activeKey = getProfileStorageKey(activeProfileId, baseStorageKey);
+    try {
+      const rawActive = storageLike.getItem(activeKey);
+      if (typeof rawActive === 'string' && rawActive.trim()) {
+        return { json: rawActive, source: 'active-profile-storage', filename };
+      }
+    } catch {
+      // ignore storage read error
+    }
+
+    if (activeKey !== baseStorageKey) {
+      try {
+        const rawLegacy = storageLike.getItem(baseStorageKey);
+        if (typeof rawLegacy === 'string' && rawLegacy.trim()) {
+          return { json: rawLegacy, source: 'legacy-storage', filename };
+        }
+      } catch {
+        // ignore storage read error
+      }
+    }
+  }
+
+  if (state && typeof state === 'object') {
+    try {
+      const rawFallback = safeJsonStringifyCircular(state);
+      if (typeof rawFallback === 'string' && rawFallback.trim()) {
+        return { json: rawFallback, source: 'raw-state-fallback', filename };
+      }
+    } catch {
+      // ignore fallback stringify error
+    }
+  }
+
+  return { json: '{}', source: 'empty', filename };
 }
