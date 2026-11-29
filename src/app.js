@@ -66,6 +66,7 @@ import {
   getSpotCoords,
   getSpotTimingStatus,
   getUpcomingKeyDeadlines,
+  hasSharedSyncChanges,
   importStateJson,
   isIgnorableBrowserError,
   maskSensitiveValue,
@@ -507,6 +508,9 @@ function saveRoomCodeToBrowser(roomCode) {
 function applyRemoteSyncedState(remote) {
   if (!remote || !remote.state) return;
   const merged = mergeRemoteSyncState(state, remote.state, TRIP_DATA);
+  if (!hasSharedSyncChanges(state, merged, TRIP_DATA)) {
+    return;
+  }
   state = merged;
   lastUndoSnapshot = null;
   const saveResult = profileStore.saveActiveState(state);

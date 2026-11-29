@@ -5081,6 +5081,36 @@ export function mergeRemoteSyncState(localState, remoteState, tripData) {
   };
 }
 
+function stableSyncStringify(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSyncStringify(item)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value)
+      .filter((key) => value[key] !== undefined)
+      .sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableSyncStringify(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function buildSharedSyncComparable(state, tripData) {
+  const stripped = stripSensitiveForSync(state, tripData);
+  delete stripped.activeTab;
+  delete stripped.activeDayId;
+  if (Array.isArray(stripped.checkedItems)) {
+    stripped.checkedItems = [...new Set(stripped.checkedItems)].sort();
+  }
+  return stripped;
+}
+
+export function hasSharedSyncChanges(localState, mergedState, tripData) {
+  return (
+    stableSyncStringify(buildSharedSyncComparable(localState, tripData)) !==
+    stableSyncStringify(buildSharedSyncComparable(mergedState, tripData))
+  );
+}
+
 export function createTripSyncClient({
   roomCode = '',
   endpoint = '/api/trip-sync',
