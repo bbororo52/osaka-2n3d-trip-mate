@@ -3546,18 +3546,6 @@ body.is-drag-scroll-locked {
   cursor: zoom-out;
 }
 
-.pwa-install-banner {
-  margin-bottom: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid rgba(217, 78, 40, 0.28);
-  background: linear-gradient(135deg, #fff8f3 0%, #ffffff 100%);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
 
 .arrival-watch-bar {
   margin-top: 8px;

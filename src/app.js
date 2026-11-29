@@ -193,8 +193,6 @@ let gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
 let isOffline = typeof navigator !== 'undefined' ? navigator.onLine === false : false;
 let isSwReady = false;
 let swRegistration = null;
-let deferredInstallPrompt = null;
-let installBannerDismissed = false;
 let arrivalWatchEnabled = false;
 let arrivalWatchId = null;
 let arrivalWatchStatusText = '';
@@ -1240,50 +1238,6 @@ function formatMinutesForTimeInput(min) {
   return `${hh}:${mm}`;
 }
 
-function isStandalonePwaInstalled() {
-  if (typeof window === 'undefined') return false;
-  if (window.navigator?.standalone === true) return true;
-  try {
-    return Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-  } catch {
-    return false;
-  }
-}
-
-function isIosSafariEnvironment() {
-  if (typeof navigator === 'undefined') return false;
-  return /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
-}
-
-function renderPwaInstallBanner() {
-  if (installBannerDismissed || isStandalonePwaInstalled()) return '';
-  if (deferredInstallPrompt) {
-    return `
-      <section class="pwa-install-banner" aria-label="PWA 앱 설치 안내">
-        <div style="min-width:0;flex:1 1 200px;">
-          <strong class="small">📲 홈 화면에 앱으로 설치</strong>
-          <div class="small muted">오프라인 지도·일정 확인과 도착 알림을 앱처럼 빠르게 실행합니다.</div>
-        </div>
-        <div class="input-row">
-          <button type="button" class="btn btn-sm btn-primary" data-action="trigger-pwa-install">앱 설치</button>
-          <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-pwa-install">닫기</button>
-        </div>
-      </section>
-    `;
-  }
-  if (isIosSafariEnvironment()) {
-    return `
-      <section class="pwa-install-banner" aria-label="iOS 홈 화면 추가 안내">
-        <div style="min-width:0;flex:1 1 200px;">
-          <strong class="small">📲 iPhone 홈 화면에 추가 가능</strong>
-          <div class="small muted">Safari 하단 <strong>공유(↗) → 홈 화면에 추가</strong>를 누르면 오프라인 PWA 앱으로 설치됩니다.</div>
-        </div>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-pwa-install">닫기</button>
-      </section>
-    `;
-  }
-  return '';
-}
 
 function renderMapLinkAttributes({ name = '', address = '', mapQuery = '', area = '' } = {}) {
   return `data-map-link="true" data-map-name="${escapeHtml(name)}" data-map-address="${escapeHtml(address)}" data-map-query="${escapeHtml(mapQuery)}" data-map-area="${escapeHtml(area)}"`;
@@ -1970,7 +1924,7 @@ function renderScheduleTab(summary) {
         <div style="min-width:0;flex:1 1 190px;">
           <div class="small"><strong>🔔 도착 자동 알림 · 완료 연동</strong></div>
           <div class="small muted">${escapeHtml(
-            arrivalWatchStatusText || '웹 PWA는 앱이 열려 있는 동안 반경 120m 도착 시 푸시 알림과 완료 확인 창을 띄웁니다.',
+            arrivalWatchStatusText || '브라우저에서 이 페이지가 열려 있는 동안 반경 120m 도착 시 푸시 알림과 완료 확인 창을 띄웁니다.',
           )}</div>
         </div>
         <button type="button" class="btn btn-sm btn-soft arrival-watch-btn ${arrivalWatchEnabled ? 'is-active' : ''}" data-action="toggle-arrival-watch" aria-pressed="${String(arrivalWatchEnabled)}">
@@ -4521,7 +4475,6 @@ function render() {
     }
 
     const bannerHtml =
-      renderPwaInstallBanner() +
       renderOfflineStatusBanner() +
       renderInAppBrowserBanner() +
       renderStorageStatusBanner();
@@ -5183,34 +5136,6 @@ document.addEventListener('click', (event) => {
       return;
     }
     copyWithFeedback(copyText, `📋 ${sosName} 정보를 복사했습니다.`, `아래 ${sosName} 정보를 복사하세요.`);
-    return;
-  }
-
-  if (action === 'trigger-pwa-install') {
-    if (!deferredInstallPrompt) {
-      showToast('브라우저 메뉴에서 "홈 화면에 추가" 또는 "앱 설치"를 선택할 수 있습니다.');
-      return;
-    }
-    const promptEvent = deferredInstallPrompt;
-    deferredInstallPrompt = null;
-    Promise.resolve(promptEvent.prompt())
-      .then(() => promptEvent.userChoice)
-      .then((choice) => {
-        if (choice?.outcome === 'accepted') {
-          installBannerDismissed = true;
-          showToast('📲 오사카 여행 가이드 앱이 설치되었습니다!');
-        }
-        render();
-      })
-      .catch(() => {
-        render();
-      });
-    return;
-  }
-
-  if (action === 'dismiss-pwa-install') {
-    installBannerDismissed = true;
-    render();
     return;
   }
 
@@ -6662,21 +6587,9 @@ if (typeof window !== 'undefined') {
     });
   }
 
+  // 웹(브라우저) 전용: 앱 설치 안내를 띄우지 않는다.
   window.addEventListener('beforeinstallprompt', (event) => {
     event.preventDefault();
-    deferredInstallPrompt = event;
-    if (!hasFatalRenderError) {
-      render();
-    }
-  });
-
-  window.addEventListener('appinstalled', () => {
-    deferredInstallPrompt = null;
-    installBannerDismissed = true;
-    if (!hasFatalRenderError) {
-      render();
-    }
-    showToast('📲 홈 화면에 오사카 여행 앱이 설치되었습니다!');
   });
 
   if (
