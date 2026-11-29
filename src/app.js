@@ -3083,17 +3083,19 @@ function renderQuickOnboardingCard(summaryData) {
                 </div>
               </label>
               <label class="field-label">
-                출국일 · 도착 시각
+                출국일 · 출발 / 도착 시각
                 <div class="input-row">
                   <input type="date" name="outboundDate" class="input" value="${escapeHtml(fb.outboundDate || state.tripPeriod?.startDate || '')}" />
-                  <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || '')}" />
+                  <input type="time" name="outboundDepTime" class="input" aria-label="가는편 출발 시각" value="${escapeHtml(fb.outboundDepTime || '')}" />
+                  <input type="time" name="outboundArrTime" class="input" aria-label="가는편 도착 시각" value="${escapeHtml(fb.outboundArrTime || '')}" />
                 </div>
               </label>
               <label class="field-label">
-                귀국일 · 출발 시각
+                귀국일 · 출발 / 도착 시각
                 <div class="input-row">
                   <input type="date" name="inboundDate" class="input" value="${escapeHtml(fb.inboundDate || state.tripPeriod?.endDate || '')}" />
-                  <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || '')}" />
+                  <input type="time" name="inboundDepTime" class="input" aria-label="오는편 출발 시각" value="${escapeHtml(fb.inboundDepTime || '')}" />
+                  <input type="time" name="inboundArrTime" class="input" aria-label="오는편 도착 시각" value="${escapeHtml(fb.inboundArrTime || '')}" />
                 </div>
               </label>
             </div>
@@ -4824,17 +4826,19 @@ function renderTransitPassComparisonCard(tripData, currentState) {
               <input type="text" name="inboundFlightNo" class="input" placeholder="예: LJ 0330" value="${escapeHtml(fb.inboundFlightNo || '')}" />
             </label>
             <label class="field-label">
-              출국일 · 도착 시각
+              출국일 · 출발 / 도착 시각
               <div class="input-row">
                 <input type="date" name="outboundDate" class="input" value="${escapeHtml(fb.outboundDate || state.tripPeriod?.startDate || '')}" />
-                <input type="time" name="outboundArrTime" class="input" value="${escapeHtml(fb.outboundArrTime || '')}" />
+                <input type="time" name="outboundDepTime" class="input" aria-label="가는편 출발 시각" value="${escapeHtml(fb.outboundDepTime || '')}" />
+                <input type="time" name="outboundArrTime" class="input" aria-label="가는편 도착 시각" value="${escapeHtml(fb.outboundArrTime || '')}" />
               </div>
             </label>
             <label class="field-label">
-              귀국일 · 출발 시각
+              귀국일 · 출발 / 도착 시각
               <div class="input-row">
                 <input type="date" name="inboundDate" class="input" value="${escapeHtml(fb.inboundDate || state.tripPeriod?.endDate || '')}" />
-                <input type="time" name="inboundDepTime" class="input" value="${escapeHtml(fb.inboundDepTime || '')}" />
+                <input type="time" name="inboundDepTime" class="input" aria-label="오는편 출발 시각" value="${escapeHtml(fb.inboundDepTime || '')}" />
+                <input type="time" name="inboundArrTime" class="input" aria-label="오는편 도착 시각" value="${escapeHtml(fb.inboundArrTime || '')}" />
               </div>
             </label>
             <div style="display:flex;align-items:flex-end;">
@@ -9128,9 +9132,11 @@ document.addEventListener('submit', (event) => {
       outboundFlightNo: String(formData.get('outboundFlightNo') || ''),
       inboundFlightNo: String(formData.get('inboundFlightNo') || ''),
       outboundDate: String(formData.get('outboundDate') || ''),
+      outboundDepTime: String(formData.get('outboundDepTime') || ''),
       outboundArrTime: String(formData.get('outboundArrTime') || ''),
       inboundDate: String(formData.get('inboundDate') || ''),
       inboundDepTime: String(formData.get('inboundDepTime') || ''),
+      inboundArrTime: String(formData.get('inboundArrTime') || ''),
     });
 
     const existingTickets = Array.isArray(nextState.flightTickets) ? nextState.flightTickets : [];
@@ -9185,9 +9191,11 @@ document.addEventListener('submit', (event) => {
       outboundFlightNo: String(formData.get('outboundFlightNo') || ''),
       inboundFlightNo: String(formData.get('inboundFlightNo') || ''),
       outboundDate: String(formData.get('outboundDate') || ''),
+      outboundDepTime: String(formData.get('outboundDepTime') || ''),
       outboundArrTime: String(formData.get('outboundArrTime') || ''),
       inboundDate: String(formData.get('inboundDate') || ''),
       inboundDepTime: String(formData.get('inboundDepTime') || ''),
+      inboundArrTime: String(formData.get('inboundArrTime') || ''),
     });
     const dest = resolveTripDestination(nextState);
     commitState(nextState, `✈️ 항공편을 저장해 ${dest.cityLabel} 일정을 자동 갱신했습니다.`);

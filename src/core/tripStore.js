@@ -4556,40 +4556,192 @@ export function parseFlightBookingText(rawText) {
       flightNos.push(formatted);
     }
   }
-  const outboundFlightNo = flightNos[0] || '';
-  const inboundFlightNo = flightNos[1] || '';
+
+  const KR_POINT_RE = '(?:ICN|GMP|PUS|CJU|TAE|CJJ|인천|김포|김해|부산|제주|청주|대구|서울)';
+  const JP_POINT_RE = '(?:KIX|ITM|NRT|HND|FUK|CTS|OKA|NGO|오사카|간사이|이타미|도쿄|나리타|하네다|후쿠오카|삿포로|치토세|오키나와|나하|나고야)';
+  const KR_TO_JP_LINE_RE = new RegExp(`${KR_POINT_RE}[^\\n]{0,20}(?:->|→|-|~|to)[^\\n]{0,20}${JP_POINT_RE}`, 'i');
+  const JP_TO_KR_LINE_RE = new RegExp(`${JP_POINT_RE}[^\\n]{0,20}(?:->|→|-|~|to)[^\\n]{0,20}${KR_POINT_RE}`, 'i');
+
+  const hasKrToJpRoute = KR_TO_JP_LINE_RE.test(text);
+  const hasJpToKrRoute = JP_TO_KR_LINE_RE.test(text);
+  const hasOutKeyword = /(?:출국|가는\s*편|출발\s*편|여정\s*1|구간\s*1|outbound|departing)/i.test(text);
+  const hasInKeyword = /(?:귀국|오는\s*편|돌아오는\s*편|복편|여정\s*2|구간\s*2|inbound|return)/i.test(text);
+  const isInboundOnlyDoc =
+    (hasJpToKrRoute && !hasKrToJpRoute) || (hasInKeyword && !hasOutKeyword && !hasKrToJpRoute);
+
+  let outboundFlightNo = flightNos[0] || '';
+  let inboundFlightNo = flightNos[1] || '';
+  if (flightNos.length === 1 && isInboundOnlyDoc) {
+    inboundFlightNo = flightNos[0];
+    outboundFlightNo = '';
+  }
 
   let airline = '';
   const airlineHit = AIRLINE_NAME_RULES.find((r) => r.re.test(text));
   if (airlineHit) airline = airlineHit.name;
 
-  const extractTimesFromLine = (lineStr) => {
-    const out = [];
-    for (const m of String(lineStr || '').matchAll(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g)) {
-      out.push(`${String(Number(m[1])).padStart(2, '0')}:${m[2]}`);
+  const formatTo24h = (hourNum, minNum, meridiem = '') => {
+    let hh = Number(hourNum);
+    const mm = Number(minNum);
+    if (!Number.isInteger(hh) || !Number.isInteger(mm) || mm < 0 || mm > 59) return '';
+    const mer = String(meridiem || '').toUpperCase();
+    if (mer === '오전' || mer === 'AM') {
+      if (hh < 1 || hh > 12) return '';
+      if (hh === 12) hh = 0;
+    } else if (mer === '오후' || mer === 'PM') {
+      if (hh < 1 || hh > 12) return '';
+      if (hh < 12) hh += 12;
+    } else if (hh < 0 || hh > 23) {
+      return '';
     }
-    return out;
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
   };
+
+  const extractTimesFromLine = (lineStr) => {
+    const str = String(lineStr || '');
+    const found = [];
+    const occupied = [];
+    const overlaps = (start, end) => occupied.some(([s, e]) => start < e && end > s);
+    const addMatch = (start, end, hhmm) => {
+      if (!hhmm || overlaps(start, end)) return;
+      occupied.push([start, end]);
+      found.push({ index: start, time: hhmm });
+    };
+
+    // 1) 오전/오후 H:MM 또는 H시 M분
+    for (const m of str.matchAll(/(오전|오후)\s*(1[0-2]|0?[1-9])\s*(?:[:：;]|시(?!간))\s*([0-5]\d|\d)\s*분?/g)) {
+      addMatch(m.index, m.index + m[0].length, formatTo24h(m[2], m[3], m[1]));
+    }
+    // 2) 영문 H:MM AM/PM
+    for (const m of str.matchAll(/\b(1[0-2]|0?[1-9])\s*[:：;]\s*([0-5]\d)\s*(AM|PM)\b/gi)) {
+      addMatch(m.index, m.index + m[0].length, formatTo24h(m[1], m[2], m[3]));
+    }
+    // 3) 24시간 HH:MM / HH : MM / HH;MM (소요시간 직후 제외)
+    for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*[:：;]\s*([0-5]\d)(?!\d)/g)) {
+      const start = m.index;
+      const before = str.slice(Math.max(0, start - 16), start);
+      if (/(?:소요|비행\s*시간|경과|duration|flight\s*time)\s*[:：-]?\s*$/i.test(before)) continue;
+      addMatch(start, start + m[0].length, formatTo24h(m[1], m[2]));
+    }
+    // 4) 한국어 HH시 MM분 ('시간' 제외)
+    for (const m of str.matchAll(/(?<!\d)([01]?\d|2[0-3])\s*시(?!간)\s*([0-5]?\d)\s*분/g)) {
+      const start = m.index;
+      const before = str.slice(Math.max(0, start - 16), start);
+      if (/(?:소요|비행\s*시간|경과|duration)\s*[:：-]?\s*$/i.test(before)) continue;
+      addMatch(start, start + m[0].length, formatTo24h(m[1], m[2]));
+    }
+
+    found.sort((a, b) => a.index - b.index);
+    return found.map((x) => x.time);
+  };
+
+  const isLikelyStatusBarLine = (lineStr, lineIdx, lineTimes) => {
+    if (lineIdx > 1 || lineTimes.length !== 1) return false;
+    if (/(?:ICN|GMP|PUS|KIX|ITM|NRT|HND|FUK|CTS|OKA|NGO|출국|귀국|가는\s*편|오는\s*편|출발|도착|항공|편명|인천|김포|오사카|도쿄|후쿠오카|20\d{2})/i.test(lineStr)) {
+      return false;
+    }
+    if (/(?:LTE|5G|4G|Wi-?Fi|VoLTE|\d{1,3}%|SKT|KT|LG\s*U)/i.test(lineStr)) {
+      return true;
+    }
+    return lineStr.trim().length <= 12;
+  };
+
   let outboundDepTime = '';
   let outboundArrTime = '';
   let inboundDepTime = '';
   let inboundArrTime = '';
-  for (const line of lines) {
-    if (/(?:출국|가는\s*편|outbound|departure)/i.test(line)) {
-      const ts = extractTimesFromLine(line);
+  const allFlightTimes = [];
+  let currentLeg = isInboundOnlyDoc ? 'inbound' : '';
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const outFnoRe = outboundFlightNo ? new RegExp(`\\b${escapeRe(outboundFlightNo).replace(/\\ /g, '\\s*-?\\s*')}\\b`, 'i') : null;
+  const inFnoRe = inboundFlightNo ? new RegExp(`\\b${escapeRe(inboundFlightNo).replace(/\\ /g, '\\s*-?\\s*')}\\b`, 'i') : null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const ts = extractTimesFromLine(line);
+    if (isLikelyStatusBarLine(line, i, ts)) continue;
+
+    if (/(?:출국|가는\s*편|출발\s*편|여정\s*1|구간\s*1|outbound|departing)/i.test(line) || KR_TO_JP_LINE_RE.test(line)) {
+      currentLeg = 'outbound';
+    } else if (/(?:귀국|오는\s*편|돌아오는\s*편|복편|여정\s*2|구간\s*2|inbound|return)/i.test(line) || JP_TO_KR_LINE_RE.test(line)) {
+      currentLeg = 'inbound';
+    } else if (inFnoRe && inFnoRe.test(line) && !(outFnoRe && outFnoRe.test(line))) {
+      currentLeg = 'inbound';
+    } else if (outFnoRe && outFnoRe.test(line) && currentLeg !== 'inbound') {
+      currentLeg = 'outbound';
+    }
+
+    if (ts.length === 0) continue;
+    for (const t of ts) allFlightTimes.push(t);
+
+    if (currentLeg === 'outbound') {
       if (ts.length >= 2) {
         if (!outboundDepTime) outboundDepTime = ts[0];
         if (!outboundArrTime) outboundArrTime = ts[1];
-      } else if (ts.length === 1 && !outboundDepTime) {
-        outboundDepTime = ts[0];
+      } else {
+        const prevLineNoTimes = i > 0 && extractTimesFromLine(lines[i - 1]).length === 0 ? lines[i - 1] : '';
+        const ctx = `${prevLineNoTimes} ${line}`;
+        const hasArrHint = /(?:도착|arr(?:iv(?:al|e)?)?)/i.test(ctx) && !/(?:출발|dep(?:art(?:ure)?)?)/i.test(ctx);
+        const hasDepHint = /(?:출발|dep(?:art(?:ure)?)?)/i.test(ctx) && !/(?:도착|arr(?:iv(?:al|e)?)?)/i.test(ctx);
+        if (hasArrHint) {
+          if (!outboundArrTime) outboundArrTime = ts[0];
+        } else if (hasDepHint) {
+          if (!outboundDepTime) outboundDepTime = ts[0];
+        } else if (!outboundDepTime) {
+          outboundDepTime = ts[0];
+        } else if (!outboundArrTime) {
+          outboundArrTime = ts[0];
+        }
       }
-    } else if (/(?:귀국|오는\s*편|inbound|return)/i.test(line)) {
-      const ts = extractTimesFromLine(line);
+    } else if (currentLeg === 'inbound') {
       if (ts.length >= 2) {
         if (!inboundDepTime) inboundDepTime = ts[0];
         if (!inboundArrTime) inboundArrTime = ts[1];
-      } else if (ts.length === 1 && !inboundDepTime) {
-        inboundDepTime = ts[0];
+      } else {
+        const prevLineNoTimes = i > 0 && extractTimesFromLine(lines[i - 1]).length === 0 ? lines[i - 1] : '';
+        const ctx = `${prevLineNoTimes} ${line}`;
+        const hasArrHint = /(?:도착|arr(?:iv(?:al|e)?)?)/i.test(ctx) && !/(?:출발|dep(?:art(?:ure)?)?)/i.test(ctx);
+        const hasDepHint = /(?:출발|dep(?:art(?:ure)?)?)/i.test(ctx) && !/(?:도착|arr(?:iv(?:al|e)?)?)/i.test(ctx);
+        if (hasArrHint) {
+          if (!inboundArrTime) inboundArrTime = ts[0];
+        } else if (hasDepHint) {
+          if (!inboundDepTime) inboundDepTime = ts[0];
+        } else if (!inboundDepTime) {
+          inboundDepTime = ts[0];
+        } else if (!inboundArrTime) {
+          inboundArrTime = ts[0];
+        }
+      }
+    }
+  }
+
+  if (isInboundOnlyDoc) {
+    if (!inboundDepTime && allFlightTimes.length >= 1) inboundDepTime = allFlightTimes[0];
+    if (!inboundArrTime && allFlightTimes.length >= 2) inboundArrTime = allFlightTimes[1];
+  } else if (!outboundDepTime && !outboundArrTime && !inboundDepTime && !inboundArrTime) {
+    if (allFlightTimes.length >= 4) {
+      [outboundDepTime, outboundArrTime, inboundDepTime, inboundArrTime] = allFlightTimes;
+    } else if (allFlightTimes.length === 3) {
+      [outboundDepTime, outboundArrTime, inboundDepTime] = allFlightTimes;
+    } else if (allFlightTimes.length === 2) {
+      [outboundDepTime, outboundArrTime] = allFlightTimes;
+    } else if (allFlightTimes.length === 1) {
+      [outboundDepTime] = allFlightTimes;
+    }
+  } else {
+    if (outboundDepTime && !outboundArrTime && allFlightTimes.length >= 2) {
+      const depPos = allFlightTimes.indexOf(outboundDepTime);
+      if (depPos >= 0 && depPos + 1 < allFlightTimes.length) {
+        const cand = allFlightTimes[depPos + 1];
+        if (!inboundDepTime || cand !== inboundDepTime || allFlightTimes.filter((x) => x === cand).length > 1) {
+          outboundArrTime = cand;
+        }
+      }
+    }
+    if (inboundDepTime && !inboundArrTime && allFlightTimes.length >= 2) {
+      const inPos = allFlightTimes.lastIndexOf(inboundDepTime);
+      if (inPos >= 0 && inPos + 1 < allFlightTimes.length) {
+        inboundArrTime = allFlightTimes[inPos + 1];
       }
     }
   }
@@ -4689,8 +4841,44 @@ export function mergeParsedFlightBookings(parsedList = []) {
   ];
 
   const paxMap = new Map();
+  const collectedDates = [];
   for (const item of valid) {
+    if (typeof item.startDate === 'string' && isIsoDateString(item.startDate)) {
+      collectedDates.push(item.startDate.trim());
+    }
+    if (typeof item.endDate === 'string' && isIsoDateString(item.endDate)) {
+      collectedDates.push(item.endDate.trim());
+    }
+
+    const itemOutFno = typeof item.outboundFlightNo === 'string' ? item.outboundFlightNo.trim() : '';
+    const itemInFno = typeof item.inboundFlightNo === 'string' ? item.inboundFlightNo.trim() : '';
+    const itemOutDep = typeof item.outboundDepTime === 'string' ? item.outboundDepTime.trim() : '';
+    const itemOutArr = typeof item.outboundArrTime === 'string' ? item.outboundArrTime.trim() : '';
+    const itemInDep = typeof item.inboundDepTime === 'string' ? item.inboundDepTime.trim() : '';
+    const itemInArr = typeof item.inboundArrTime === 'string' ? item.inboundArrTime.trim() : '';
+
+    // 두 장 이상의 별도 항공권 이미지(가는편/오는편 분할)일 때 두 번째 이미지의 편명·시각을 오는편으로 승격
+    if (merged.outboundFlightNo && itemOutFno && itemOutFno !== merged.outboundFlightNo && !merged.inboundFlightNo) {
+      merged.inboundFlightNo = itemOutFno;
+    }
+    const itemStart = typeof item.startDate === 'string' && isIsoDateString(item.startDate) ? item.startDate.trim() : '';
+    const shouldPromoteToInboundTimes =
+      Boolean(merged.outboundDepTime || merged.outboundArrTime) &&
+      Boolean(itemOutDep || itemOutArr) &&
+      !itemInDep &&
+      !merged.inboundDepTime &&
+      ((itemOutFno && merged.outboundFlightNo && itemOutFno !== merged.outboundFlightNo) ||
+        (itemStart && merged.startDate && itemStart > merged.startDate) ||
+        itemOutDep !== merged.outboundDepTime ||
+        itemOutArr !== merged.outboundArrTime);
+
+    if (shouldPromoteToInboundTimes) {
+      if (itemOutDep) merged.inboundDepTime = itemOutDep;
+      if (itemOutArr) merged.inboundArrTime = itemOutArr;
+    }
+
     for (const k of strKeys) {
+      if (k === 'startDate' || k === 'endDate') continue;
       if (!merged[k] && typeof item[k] === 'string' && item[k].trim()) {
         merged[k] = item[k].trim();
       }
@@ -4725,6 +4913,17 @@ export function mergeParsedFlightBookings(parsedList = []) {
         });
       }
     }
+  }
+  const uniqueDates = [...new Set(collectedDates)].sort();
+  if (uniqueDates.length >= 1) {
+    merged.startDate = uniqueDates[0];
+  }
+  if (uniqueDates.length >= 2) {
+    const later = uniqueDates.find((d) => d > merged.startDate);
+    if (later) merged.endDate = later;
+  }
+  if (merged.startDate && (!merged.endDate || merged.endDate < merged.startDate)) {
+    merged.endDate = addDaysToIsoDate(merged.startDate, 2);
   }
   merged.passengers = [...paxMap.values()];
   for (const k of strKeys) {
