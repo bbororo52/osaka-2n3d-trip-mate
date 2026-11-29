@@ -6028,6 +6028,9 @@ function renderChecklistTab() {
       <p class="small muted" style="margin:4px 0 0;">🔒 출국·귀국 준비물 체크는 내 폰 전용 보관(동행 비공유)이며, 예약·일정·지출·병원 체크는 동행과 함께 공유됩니다.</p>
     </section>
 
+    ${renderChecklistGroup('preTrip', '출발 전 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
+    ${renderChecklistGroup('inTrip', '현지 · 냉장 · 귀국 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
+
     ${(() => {
       const phraseOpen =
         translatorUiState.isListening ||
@@ -6092,9 +6095,6 @@ function renderChecklistTab() {
     })()}
 
     ${renderLockerMemosSection()}
-
-    ${renderChecklistGroup('preTrip', '출발 전 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
-    ${renderChecklistGroup('inTrip', '현지 · 냉장 · 귀국 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
 
     <details class="card card-accordion sos-card" data-details-key="cl-sos" aria-label="현지 긴급 SOS 및 일본어 주소 카드">
       <summary class="card-accordion-summary">
