@@ -232,6 +232,16 @@ const openSpotDetails = new Set();
 const collapsedSpotDetails = new Set();
 const tabScrollPositions = {};
 let showSecretEditForm = false;
+const editingInfoSections = new Set();
+
+function hasAnyBookingFormDraft(formKeys = []) {
+  const profileId = getActiveDraftProfileId();
+  return formKeys.some((key) => bookingDraftStore.hasDraft(profileId, key));
+}
+
+function isInfoSectionEditing(editKey, formKeys = []) {
+  return editingInfoSections.has(editKey) || hasAnyBookingFormDraft(formKeys);
+}
 let toastTimer = null;
 let recentTimeShifts = {};
 let recentTimeShiftDayId = null;
@@ -909,8 +919,13 @@ function hydrateBookingFormDraftsInDom(rootEl) {
       syncFlightCostFormInputs(formEl);
     }
     if (restoredAny) {
-      const parentDetails = formEl.closest('details');
-      if (parentDetails) parentDetails.open = true;
+      let parentDetails = formEl.closest('details');
+      while (parentDetails) {
+        parentDetails.open = true;
+        parentDetails = parentDetails.parentElement?.closest('details') || null;
+      }
+      const editPanel = formEl.closest('.info-edit-panel.hidden');
+      if (editPanel) editPanel.classList.remove('hidden');
       updateFormDraftNoticeEl(formEl, draftKey, { saved: true, restored: true });
     }
   }
@@ -1767,6 +1782,7 @@ function resetTransientUiForProfileSwitch() {
   pendingFocusSelector = null;
   overlayOpenerMap.clear();
   showSecretEditForm = false;
+  editingInfoSections.clear();
   openSpotDrawers.clear();
   openSpotDetails.clear();
   collapsedSpotDetails.clear();
@@ -1965,32 +1981,21 @@ function hasUserTripPlan(currentState = state) {
   );
 }
 
-function renderHeaderChips(summary) {
+function buildTripHeaderSummaryData(summary) {
   const activeData = getActiveTripData();
   const dest = activeData?.destination || resolveTripDestination(state);
   const tripEntered = hasUserTripPlan(state);
   const flightEntered = hasConfiguredFlightBooking(state);
   const effectiveAirline = state?.flightBooking?.airline?.trim() || activeData?.flights?.outbound?.airline || '';
-  if (headerEyebrowEl) {
-    if (!tripEntered) {
-      headerEyebrowEl.textContent = '항공권 입력 전 · 여행지 미설정';
-    } else {
-      const periodText = formatHeaderPeriodLabel(state.tripPeriod);
-      headerEyebrowEl.textContent =
-        flightEntered && effectiveAirline
-          ? `${periodText} · ${effectiveAirline} 왕복 · ${summary.travelerCount}명`
-          : `${periodText} · ${summary.travelerCount}명`;
-    }
-  }
-  const headerTitleEl = typeof document !== 'undefined' ? document.querySelector('.header-title') : null;
+  const eyebrowText = !tripEntered
+    ? '항공권 입력 전 · 여행지 미설정'
+    : flightEntered && effectiveAirline
+      ? `${formatHeaderPeriodLabel(state.tripPeriod)} · ${effectiveAirline} 왕복 · ${summary.travelerCount}명`
+      : `${formatHeaderPeriodLabel(state.tripPeriod)} · ${summary.travelerCount}명`;
+
   const hasDestInput = hasConfiguredFlightBooking(state) || hasConfiguredAccommodation(state);
-  const nextTitle = !tripEntered || !hasDestInput ? '일본 여행 가이드' : `일본 여행 가이드 · ${dest.cityLabel}`;
-  if (headerTitleEl) {
-    headerTitleEl.textContent = nextTitle;
-  }
-  if (typeof document !== 'undefined') {
-    document.title = nextTitle;
-  }
+  const titleText = !tripEntered || !hasDestInput ? '일본 여행 가이드' : `일본 여행 가이드 · ${dest.cityLabel}`;
+
   const isBudgetUnconfigured = summary.totalBudgetJpy <= 0 && !summary.hasExplicitBudgetKrw;
   const remainClass = !isBudgetUnconfigured && summary.isOverBudget ? 'stat-chip warn' : 'stat-chip';
   const remainLabel = isBudgetUnconfigured
@@ -2008,7 +2013,7 @@ function renderHeaderChips(summary) {
       ? '<span class="stat-chip">📶 오프라인 준비됨</span>'
       : '';
 
-  headerChipsEl.innerHTML = tripEntered
+  const chipsHtml = tripEntered
     ? `
       <span class="stat-chip">진행 ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)</span>
       <span class="${remainClass}">${escapeHtml(remainLabel)}</span>
@@ -2018,6 +2023,35 @@ function renderHeaderChips(summary) {
       <span class="stat-chip">✈️ 항공권 미입력</span>
       ${networkChip}
     `;
+
+  return { eyebrowText, titleText, chipsHtml };
+}
+
+function renderScheduleTopSummaryHtml(summary) {
+  const { eyebrowText, titleText, chipsHtml } = buildTripHeaderSummaryData(summary);
+  return `
+    <section class="schedule-top-summary" data-section-key="schedule-top-summary" aria-label="여행 요약 및 현황">
+      <p class="header-eyebrow">${escapeHtml(eyebrowText)}</p>
+      <h2 class="header-title">${escapeHtml(titleText)}</h2>
+      <div class="header-chips" aria-live="polite">${chipsHtml}</div>
+    </section>
+  `;
+}
+
+function renderHeaderChips(summary) {
+  const { eyebrowText, titleText, chipsHtml } = buildTripHeaderSummaryData(summary);
+  if (headerEyebrowEl) {
+    headerEyebrowEl.textContent = eyebrowText;
+  }
+  if (typeof document !== 'undefined') {
+    for (const el of document.querySelectorAll('.header-title')) {
+      el.textContent = titleText;
+    }
+    document.title = titleText;
+  }
+  if (headerChipsEl) {
+    headerChipsEl.innerHTML = chipsHtml;
+  }
 }
 
 function renderOfflineStatusBanner() {
@@ -3337,7 +3371,7 @@ function renderQuickOnboardingCard(summaryData) {
 
   const showBlankFlightStartOnly = !hasUserTripPlan(state) && !state.quickGuideDismissed;
   if (showBlankFlightStartOnly) {
-    return renderWizardFlightStartHtml();
+    return renderScheduleTopSummaryHtml(summary) + renderWizardFlightStartHtml();
   }
 
   const firstRunCtaBarHtml = needsFlightStartWizard
@@ -3368,6 +3402,7 @@ function renderQuickOnboardingCard(summaryData) {
       : '';
 
   return `
+    ${renderScheduleTopSummaryHtml(summary)}
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
@@ -3559,53 +3594,62 @@ function renderShoppingSection(rate) {
       `;
 
   return `
-    <section class="card shopping-card" id="shopping-taxfree-section" data-section-key="shopping-taxfree" aria-label="돈키호테·드럭스토어 쇼핑 목록 및 면세 합산">
-      <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🛒 돈키호테·드럭스토어 쇼핑 & 면세 합산</h2>
-          <p class="small muted" style="margin:2px 0 0;">동행자와 실시간 공유 · 매장별 면세 기준(세후 약 ¥5,500) 자동 체크</p>
+    <details class="card card-accordion info-card-accordion shopping-card" id="shopping-taxfree-section" data-section-key="shopping-taxfree" data-details-key="budget-shopping" aria-label="돈키호테·드럭스토어 쇼핑 목록 및 면세 합산">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🛒 돈키호테·드럭스토어 쇼핑 & 면세 합산</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            items.length > 0
+              ? `${items.length}종 · 총 ${formatJpy(summary.grandTotalJpy)}${summary.eligibleStoresCount > 0 ? ` · 세금 ${formatJpy(summary.totalSavedTaxJpy)} 절약` : ''}`
+              : '동행자 공유 쇼핑 목록 · 매장별 면세 기준(세후 약 ¥5,500) 자동 체크',
+          )}</div>
         </div>
-        <span class="badge badge-matcha">총 ${formatJpy(summary.grandTotalJpy)}${summary.eligibleStoresCount > 0 ? ` · 세금 ${formatJpy(summary.totalSavedTaxJpy)} 절약` : ''}</span>
+        <div class="info-card-summary-right">
+          <span class="badge ${items.length > 0 ? 'badge-matcha' : ''}">${items.length > 0 ? `총 ${formatJpy(summary.grandTotalJpy)}` : '0건'}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="shopping-preset-bar" aria-label="인기 쇼핑 프리셋 빠른 추가">${presetChipsHtml}</div>
+        <form class="form-grid" data-form="shopping-item" style="margin-bottom:12px;">
+          <label class="field-label">
+            매장
+            <select name="store" class="input">
+              <option value="돈키호테">돈키호테</option>
+              <option value="드럭스토어">드럭스토어</option>
+              <option value="편의점·기타">편의점·기타</option>
+            </select>
+          </label>
+          <label class="field-label">
+            품목명
+            <input type="text" name="name" class="input" placeholder="예: 카베진 / 동전파스" required />
+          </label>
+          <label class="field-label">
+            단가 (JPY)
+            <input type="number" name="unitJpy" class="input" min="1" step="1" placeholder="예: 1980" required />
+          </label>
+          <label class="field-label">
+            수량
+            <input type="number" name="qty" class="input" min="1" max="99" step="1" value="1" required />
+          </label>
+          <label class="field-label">
+            세율
+            <select name="taxRate" class="input">
+              <option value="10">10% 일반 (약품·화장품)</option>
+              <option value="8">8% 식품·음료</option>
+            </select>
+          </label>
+          <label class="field-label">
+            담은 사람 (선택)
+            <input type="text" name="owner" class="input" placeholder="예: 민수" />
+          </label>
+          <div style="display:flex;align-items:flex-end;">
+            <button type="submit" class="btn btn-primary" style="width:100%;">+ 쇼핑 추가</button>
+          </div>
+        </form>
+        <div class="list-stack">${storeBlocksHtml}</div>
       </div>
-      <div class="shopping-preset-bar" aria-label="인기 쇼핑 프리셋 빠른 추가">${presetChipsHtml}</div>
-      <form class="form-grid" data-form="shopping-item" style="margin-bottom:12px;">
-        <label class="field-label">
-          매장
-          <select name="store" class="input">
-            <option value="돈키호테">돈키호테</option>
-            <option value="드럭스토어">드럭스토어</option>
-            <option value="편의점·기타">편의점·기타</option>
-          </select>
-        </label>
-        <label class="field-label">
-          품목명
-          <input type="text" name="name" class="input" placeholder="예: 카베진 / 동전파스" required />
-        </label>
-        <label class="field-label">
-          단가 (JPY)
-          <input type="number" name="unitJpy" class="input" min="1" step="1" placeholder="예: 1980" required />
-        </label>
-        <label class="field-label">
-          수량
-          <input type="number" name="qty" class="input" min="1" max="99" step="1" value="1" required />
-        </label>
-        <label class="field-label">
-          세율
-          <select name="taxRate" class="input">
-            <option value="10">10% 일반 (약품·화장품)</option>
-            <option value="8">8% 식품·음료</option>
-          </select>
-        </label>
-        <label class="field-label">
-          담은 사람 (선택)
-          <input type="text" name="owner" class="input" placeholder="예: 민수" />
-        </label>
-        <div style="display:flex;align-items:flex-end;">
-          <button type="submit" class="btn btn-primary" style="width:100%;">+ 쇼핑 추가</button>
-        </div>
-      </form>
-      <div class="list-stack">${storeBlocksHtml}</div>
-    </section>
+    </details>
   `;
 }
 
@@ -3676,25 +3720,30 @@ function renderYenWalletSection() {
   }
 
   return `
-    <section class="card yen-wallet-card" id="yen-wallet-section" data-section-key="yen-wallet" aria-label="엔화 지폐·동전 최소 거스름돈 계산기">
-      <div class="input-row" style="justify-content:space-between;align-items:center;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🪙 엔화 잔돈 털기 & 최소 거스름돈 계산기</h2>
-          <p class="small muted" style="margin:2px 0 0;">🔒 내 폰 전용 지갑 · 보유 권종을 넣으면 동전이 가장 적게 남는 조합을 추천합니다.</p>
+    <details class="card card-accordion info-card-accordion yen-wallet-card" id="yen-wallet-section" data-section-key="yen-wallet" data-details-key="budget-yen-wallet" aria-label="엔화 지폐·동전 최소 거스름돈 계산기">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🪙 엔화 잔돈 털기 & 최소 거스름돈 계산기</div>
+          <div class="info-card-summary-sub">🔒 내 폰 전용 지갑 · 보유 권종 기준 동전 최소화 지불 조합 계산</div>
         </div>
-        <span class="badge badge-accent" id="yen-wallet-total-badge">보유 ${formatJpy(totalHeldJpy)} (동전 ${totalCoinCount}개)</span>
+        <div class="info-card-summary-right">
+          <span class="badge badge-accent" id="yen-wallet-total-badge">보유 ${formatJpy(totalHeldJpy)} (동전 ${totalCoinCount}개)</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="yen-wallet-grid">${denomCellsHtml}</div>
+        <form class="input-row" data-form="yen-payment-calc" style="align-items:flex-end;">
+          <label class="field-label" style="flex:1;min-width:150px;">
+            결제할 금액 (JPY)
+            <input type="number" name="targetJpy" class="input" min="1" step="1" placeholder="예: 680" value="${escapeHtml(yenPayTargetInput)}" required />
+          </label>
+          <button type="submit" class="btn btn-primary">🧮 최적 지불 계산</button>
+          <button type="button" class="btn btn-ghost" data-action="reset-yen-wallet">지갑 초기화</button>
+        </form>
+        ${resultHtml}
       </div>
-      <div class="yen-wallet-grid">${denomCellsHtml}</div>
-      <form class="input-row" data-form="yen-payment-calc" style="align-items:flex-end;">
-        <label class="field-label" style="flex:1;min-width:150px;">
-          결제할 금액 (JPY)
-          <input type="number" name="targetJpy" class="input" min="1" step="1" placeholder="예: 680" value="${escapeHtml(yenPayTargetInput)}" required />
-        </label>
-        <button type="submit" class="btn btn-primary">🧮 최적 지불 계산</button>
-        <button type="button" class="btn btn-ghost" data-action="reset-yen-wallet">지갑 초기화</button>
-      </form>
-      ${resultHtml}
-    </section>
+    </details>
   `;
 }
 
@@ -4013,96 +4062,120 @@ function renderBudgetTab(summary) {
     `;
 
   return `
-    <section class="card budget-diagnosis-card" aria-label="남은 예산 진단 및 일차별 권장 한도">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <h2 class="section-title" style="margin:0;">📊 남은 일정 예상비 vs 잔액 진단</h2>
-        <span class="badge ${isBudgetUnconfigured ? 'badge-amber' : summary.isProjectedShortfall ? 'badge-danger' : 'badge-matcha'}">
-          ${isBudgetUnconfigured ? '예산 미입력' : summary.isProjectedShortfall ? '예산 부족 예상' : '예산 여유'}
-        </span>
-      </div>
-      <div class="summary-grid">
-        <div class="metric-box">
-          <div class="metric-label">남은 미완료 스팟 예상</div>
-          <div class="metric-value">${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingEstimatedKrw) : formatJpy(summary.remainingEstimatedJpy)}</div>
-          <div class="metric-sub">${
-            summary.hasExplicitBudgetKrw
-              ? `1인 ${formatKrw(summary.perPerson.remainingEstimatedKrw)} · ${formatJpy(summary.remainingEstimatedJpy)}`
-              : `1인 ${formatJpy(summary.perPerson.remainingEstimatedJpy)} · ${formatKrw(summary.remainingEstimatedKrw)}`
-          }</div>
+    <details class="card card-accordion info-card-accordion budget-diagnosis-card" data-details-key="budget-diagnosis" aria-label="남은 예산 진단 및 일차별 권장 한도">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">📊 남은 일정 예상비 vs 잔액 진단</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            `남은 예상 ${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingEstimatedKrw) : formatJpy(summary.remainingEstimatedJpy)} · 잔액 ${
+              isBudgetUnconfigured
+                ? '미입력'
+                : summary.hasExplicitBudgetKrw
+                  ? formatKrw(summary.remainingBudgetKrw)
+                  : formatJpy(summary.remainingBudgetJpy)
+            }`,
+          )}</div>
         </div>
-        <div class="metric-box">
-          <div class="metric-label">현재 남은 예산</div>
-          <div class="metric-value">${
-            isBudgetUnconfigured
-              ? '미입력'
-              : summary.hasExplicitBudgetKrw
-                ? formatKrw(summary.remainingBudgetKrw)
-                : formatJpy(summary.remainingBudgetJpy)
-          }</div>
-          <div class="metric-sub">${
-            isBudgetUnconfigured
-              ? '예산 입력 시 잔액 자동 계산'
-              : summary.hasExplicitBudgetKrw
-                ? `1인 ${formatKrw(summary.perPerson.remainingKrw)} · 환전 잔액 ${summary.remainingBudgetJpy < 0 ? '-' : ''}${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
-                : `1인 ${formatJpy(summary.perPerson.remainingJpy)} · ${formatKrw(summary.remainingBudgetKrw)}`
-          }</div>
+        <div class="info-card-summary-right">
+          <span class="badge ${isBudgetUnconfigured ? 'badge-amber' : summary.isProjectedShortfall ? 'badge-danger' : 'badge-matcha'}">
+            ${isBudgetUnconfigured ? '예산 미입력' : summary.isProjectedShortfall ? '예산 부족 예상' : '예산 여유'}
+          </span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="summary-grid">
+          <div class="metric-box">
+            <div class="metric-label">남은 미완료 스팟 예상</div>
+            <div class="metric-value">${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingEstimatedKrw) : formatJpy(summary.remainingEstimatedJpy)}</div>
+            <div class="metric-sub">${
+              summary.hasExplicitBudgetKrw
+                ? `1인 ${formatKrw(summary.perPerson.remainingEstimatedKrw)} · ${formatJpy(summary.remainingEstimatedJpy)}`
+                : `1인 ${formatJpy(summary.perPerson.remainingEstimatedJpy)} · ${formatKrw(summary.remainingEstimatedKrw)}`
+            }</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">현재 남은 예산</div>
+            <div class="metric-value">${
+              isBudgetUnconfigured
+                ? '미입력'
+                : summary.hasExplicitBudgetKrw
+                  ? formatKrw(summary.remainingBudgetKrw)
+                  : formatJpy(summary.remainingBudgetJpy)
+            }</div>
+            <div class="metric-sub">${
+              isBudgetUnconfigured
+                ? '예산 입력 시 잔액 자동 계산'
+                : summary.hasExplicitBudgetKrw
+                  ? `1인 ${formatKrw(summary.perPerson.remainingKrw)} · 환전 잔액 ${summary.remainingBudgetJpy < 0 ? '-' : ''}${formatJpy(Math.abs(summary.remainingBudgetJpy))}`
+                  : `1인 ${formatJpy(summary.perPerson.remainingJpy)} · ${formatKrw(summary.remainingBudgetKrw)}`
+            }</div>
+          </div>
+        </div>
+        ${diagnosisBannerHtml}
+        <div class="diagnosis-daily-summary">
+          <div class="input-row" style="justify-content:space-between;">
+            <strong class="small">🗓️ 일차별 하루 권장 지출 한도 (${summary.remainingDaysCount > 0 ? `남은 ${summary.remainingDaysCount}일 기준` : '모든 일정 완료'})</strong>
+            ${
+              summary.remainingDaysCount > 0
+                ? `<span class="badge badge-accent">${
+                    summary.hasExplicitBudgetKrw
+                      ? `${count}인 ${formatKrw(summary.dailyRecommendedKrw)} / 1인 ${formatKrw(summary.perPersonDailyRecommendedKrw)}`
+                      : `${count}인 ${formatJpy(summary.dailyRecommendedJpy)} / 1인 ${formatJpy(summary.perPersonDailyRecommendedJpy)}`
+                  }</span>`
+                : ''
+            }
+          </div>
+          <div class="daily-limit-grid">${dailyLimitRowsHtml}</div>
         </div>
       </div>
-      ${diagnosisBannerHtml}
-      <div class="diagnosis-daily-summary">
-        <div class="input-row" style="justify-content:space-between;">
-          <strong class="small">🗓️ 일차별 하루 권장 지출 한도 (${summary.remainingDaysCount > 0 ? `남은 ${summary.remainingDaysCount}일 기준` : '모든 일정 완료'})</strong>
-          ${
-            summary.remainingDaysCount > 0
-              ? `<span class="badge badge-accent">${
-                  summary.hasExplicitBudgetKrw
-                    ? `${count}인 ${formatKrw(summary.dailyRecommendedKrw)} / 1인 ${formatKrw(summary.perPersonDailyRecommendedKrw)}`
-                    : `${count}인 ${formatJpy(summary.dailyRecommendedJpy)} / 1인 ${formatJpy(summary.perPersonDailyRecommendedJpy)}`
-                }</span>`
-              : ''
-          }
-        </div>
-        <div class="daily-limit-grid">${dailyLimitRowsHtml}</div>
-      </div>
-    </section>
+    </details>
 
-    <section class="card taxfree-card" aria-label="돈키호테·드럭스토어 미니 면세 계산기">
-      <div class="input-row" style="justify-content:space-between;">
-        <h2 class="section-title" style="margin:0;">🧾 미니 면세 계산기 (돈키호테·쇼핑)</h2>
-        <span class="badge badge-accent">100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원</span>
+    <details class="card card-accordion info-card-accordion taxfree-card" data-details-key="budget-taxfree" aria-label="돈키호테·드럭스토어 미니 면세 계산기">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🧾 미니 면세 계산기 (돈키호테·쇼핑)</div>
+          <div class="info-card-summary-sub">소비세율(${taxFreeRate}%) 기준 세전·환급액 및 원화 환산 즉시 계산</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge badge-accent">100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0;">세금 포함 가격(표시 합계)을 입력하면 면세 가능 금액(세전 ¥5,000 · 세후 ¥5,500/¥5,400)과 원화 환산액을 즉시 계산합니다.</p>
+        <div class="taxfree-rate-bar" role="group" aria-label="일본 소비세율 선택">
+          <button type="button" class="taxfree-rate-chip ${taxFreeRate === 10 ? 'is-active' : ''}" data-action="set-taxfree-rate" data-rate="10" aria-pressed="${taxFreeRate === 10}">
+            10% 일반 물품 (기준 ¥5,500)
+          </button>
+          <button type="button" class="taxfree-rate-chip ${taxFreeRate === 8 ? 'is-active' : ''}" data-action="set-taxfree-rate" data-rate="8" aria-pressed="${taxFreeRate === 8}">
+            8% 식품·음료 (기준 ¥5,400)
+          </button>
+        </div>
+        <div class="input-row">
+          <input
+            id="taxfree-amount-input"
+            type="number"
+            inputmode="numeric"
+            min="0"
+            step="100"
+            class="input input-inline"
+            aria-label="세금 포함 결제 금액 엔화"
+            placeholder="세금 포함 결제액 (예: 5500)"
+            value="${escapeHtml(taxFreeAmountInput)}"
+          />
+        </div>
+        <div class="quick-chips" aria-label="빠른 금액 입력">
+          <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="5500">¥5,500</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="10000">¥10,000</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="15000">¥15,000</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="30000">¥30,000</button>
+          <button type="button" class="btn btn-sm btn-soft" data-action="set-taxfree-amount" data-amount="1000" data-mode="add">+¥1,000</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="">초기화</button>
+        </div>
+        <div id="taxfree-result" aria-live="polite">${renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate)}</div>
       </div>
-      <p class="small muted" style="margin:0;">세금 포함 가격(표시 합계)을 입력하면 면세 가능 금액(세전 ¥5,000 · 세후 ¥5,500/¥5,400)과 원화 환산액을 즉시 계산합니다.</p>
-      <div class="taxfree-rate-bar" role="group" aria-label="일본 소비세율 선택">
-        <button type="button" class="taxfree-rate-chip ${taxFreeRate === 10 ? 'is-active' : ''}" data-action="set-taxfree-rate" data-rate="10" aria-pressed="${taxFreeRate === 10}">
-          10% 일반 물품 (기준 ¥5,500)
-        </button>
-        <button type="button" class="taxfree-rate-chip ${taxFreeRate === 8 ? 'is-active' : ''}" data-action="set-taxfree-rate" data-rate="8" aria-pressed="${taxFreeRate === 8}">
-          8% 식품·음료 (기준 ¥5,400)
-        </button>
-      </div>
-      <div class="input-row">
-        <input
-          id="taxfree-amount-input"
-          type="number"
-          inputmode="numeric"
-          min="0"
-          step="100"
-          class="input input-inline"
-          aria-label="세금 포함 결제 금액 엔화"
-          placeholder="세금 포함 결제액 (예: 5500)"
-          value="${escapeHtml(taxFreeAmountInput)}"
-        />
-      </div>
-      <div class="quick-chips" aria-label="빠른 금액 입력">
-        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="5500">¥5,500</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="10000">¥10,000</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="15000">¥15,000</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="30000">¥30,000</button>
-        <button type="button" class="btn btn-sm btn-soft" data-action="set-taxfree-amount" data-amount="1000" data-mode="add">+¥1,000</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="set-taxfree-amount" data-amount="">초기화</button>
-      </div>
-      <div id="taxfree-result" aria-live="polite">${renderTaxFreeResultHtml(taxFreeAmountInput, taxFreeRate, state.settings.exchangeRate)}</div>
-    </section>
+    </details>
 
     ${renderShoppingSection(state.settings.exchangeRate)}
     ${renderYenWalletSection()}
@@ -4206,147 +4279,240 @@ function renderBudgetTab(summary) {
       </div>
     </section>
 
-    <section class="card">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
-        <div>
-          <h2 class="section-title" style="margin-bottom:2px;">사용자별 지출 입력 & 합산</h2>
-          <p class="small muted" style="margin:0;">이름별 합계 ${formatJpy(summary.payerSummary.totalNamedJpy)} · ${count}명 평균 ${formatJpy(summary.payerSummary.avgShareJpy)} (${formatKrw(summary.payerSummary.avgShareKrw)})${
-            summary.personalExpenseCount > 0
-              ? ` · 개인(정산 제외) ${summary.personalExpenseCount}건 ${formatJpy(summary.personalSpentJpy)}`
-              : ''
-          }</p>
+    <details class="card card-accordion info-card-accordion" data-details-key="budget-payer-expense" aria-label="사용자별 지출 입력 및 정산">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🤝 사용자별 지출 입력 & 더치페이 정산</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            `이름별 합계 ${formatJpy(summary.payerSummary.totalNamedJpy)} · ${count}명 평균 ${formatJpy(summary.payerSummary.avgShareJpy)} (${formatKrw(summary.payerSummary.avgShareKrw)})${
+              summary.personalExpenseCount > 0 ? ` · 개인 제외 ${summary.personalExpenseCount}건` : ''
+            }`,
+          )}</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge ${summary.payerSummary.totalNamedJpy > 0 ? 'badge-matcha' : ''}">${summary.payerSummary.totalNamedJpy > 0 ? formatJpy(summary.payerSummary.totalNamedJpy) : '미입력'}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <datalist id="payer-name-list">${payerListOptions}</datalist>
+        <form class="form-grid" data-form="payer-expense">
+          <label class="field-label">
+            사용자 이름
+            <input type="text" name="payer" list="payer-name-list" class="input" placeholder="예: 병민, 민수, 준호" required />
+          </label>
+          ${payerQuickChipsHtml ? `<div style="grid-column:1 / -1;">${payerQuickChipsHtml}</div>` : ''}
+          <label class="field-label">
+            사용 금액 (JPY)
+            <input type="number" name="amountJpy" class="input" min="1" step="10" placeholder="예: 4500" required />
+          </label>
+          <label class="field-label">
+            간단 메모 (선택)
+            <input type="text" name="label" class="input" placeholder="예: 라멘·하이볼, 택시" />
+          </label>
+          <label class="checkbox-inline" style="grid-column:1 / -1;">
+            <input type="checkbox" name="isPersonal" value="1" />
+            1인 개인 지출 (더치페이 정산 제외)
+          </label>
+          <div style="display:flex;align-items:flex-end;">
+            <button type="submit" class="btn btn-matcha" style="width:100%;">+ 합산 추가</button>
+          </div>
+        </form>
+        <div class="list-stack" style="margin-top:12px;">${byPayerHtml}</div>
+        <div class="settlement-transfer-box">
+          <div class="input-row" style="justify-content:space-between;align-items:center;">
+            <strong class="small">💸 최소 송금 더치페이 정산</strong>
+            <button type="button" class="btn btn-sm btn-soft" data-action="copy-kakao-settlement">💬 카톡 정산 복사</button>
+          </div>
+          <div class="list-stack">${transferRowsHtml}</div>
         </div>
       </div>
-      <datalist id="payer-name-list">${payerListOptions}</datalist>
-      <form class="form-grid" data-form="payer-expense">
-        <label class="field-label">
-          사용자 이름
-          <input type="text" name="payer" list="payer-name-list" class="input" placeholder="예: 병민, 민수, 준호" required />
-        </label>
-        ${payerQuickChipsHtml ? `<div style="grid-column:1 / -1;">${payerQuickChipsHtml}</div>` : ''}
-        <label class="field-label">
-          사용 금액 (JPY)
-          <input type="number" name="amountJpy" class="input" min="1" step="10" placeholder="예: 4500" required />
-        </label>
-        <label class="field-label">
-          간단 메모 (선택)
-          <input type="text" name="label" class="input" placeholder="예: 라멘·하이볼, 택시" />
-        </label>
-        <label class="checkbox-inline" style="grid-column:1 / -1;">
-          <input type="checkbox" name="isPersonal" value="1" />
-          1인 개인 지출 (더치페이 정산 제외)
-        </label>
-        <div style="display:flex;align-items:flex-end;">
-          <button type="submit" class="btn btn-matcha" style="width:100%;">+ 합산 추가</button>
+    </details>
+
+    <details class="card card-accordion info-card-accordion" data-details-key="budget-categories" aria-label="카테고리별 비용">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🗂️ 카테고리별 비용 (항공권 · 식비 · 숙소 · 병원 · 교통)</div>
+          <div class="info-card-summary-sub">${escapeHtml(`${summary.byCategory.length}개 항목 · 실지출 합계 ${formatJpy(summary.totalSpentJpy)}`)}</div>
         </div>
-      </form>
-      <div class="list-stack" style="margin-top:12px;">${byPayerHtml}</div>
-      <div class="settlement-transfer-box">
-        <div class="input-row" style="justify-content:space-between;align-items:center;">
-          <strong class="small">💸 최소 송금 더치페이 정산</strong>
-          <button type="button" class="btn btn-sm btn-soft" data-action="copy-kakao-settlement">💬 카톡 정산 복사</button>
+        <div class="info-card-summary-right">
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
-        <div class="list-stack">${transferRowsHtml}</div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="list-stack">${categoryRows}</div>
       </div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2 class="section-title">카테고리별 비용 (항공권 · 식비 · 숙소 · 병원 · 교통)</h2>
-      <div class="list-stack">${categoryRows}</div>
-    </section>
-
-    <section class="card">
-      <h2 class="section-title">일자별 지출 요약</h2>
-      <div class="list-stack">${dayRows}</div>
-    </section>
-
-    <section class="card balance-report-card" aria-label="일차별 동선 및 예산 밸런스 요약">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">⚖️ 일차별 동선 · 예산 밸런스</h2>
-          <p class="small muted" style="margin:2px 0 0;">총 코스 예상 ${formatJpy(balanceReport.totalEstimatedJpy)} · 일평균 ${formatJpy(balanceReport.avgDailyEstimatedJpy)}</p>
+    <details class="card card-accordion info-card-accordion" data-details-key="budget-daily-summary" aria-label="일자별 지출 요약">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">📅 일자별 지출 요약</div>
+          <div class="info-card-summary-sub">${escapeHtml(`${summary.days.length}일 일정별 실제 지출 및 예상 비교`)}</div>
         </div>
-        <span class="badge ${balanceReport.isConflictFree ? 'badge-matcha' : 'badge-danger'}">
-          ${balanceReport.isConflictFree ? '✓ 시간 충돌 0건' : `⚠️ 충돌 ${balanceReport.totalConflicts}건`}
-        </span>
+        <div class="info-card-summary-right">
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="list-stack">${dayRows}</div>
       </div>
-      <div class="list-stack">${balanceDaysHtml}</div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2 class="section-title">숙소·병원·자유 지출 추가</h2>
-      <form class="form-grid" data-form="extra-expense">
-        <label class="field-label">
-          날짜
-          <select name="dayId" class="select">
-            ${activeData.days
-              .map((d) => `<option value="${escapeHtml(d.id)}" ${d.id === state.activeDayId ? 'selected' : ''}>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)})</option>`)
-              .join('')}
-          </select>
-        </label>
-        <label class="field-label">
-          카테고리
-          <select name="category" class="select">
-            <option value="숙소(2박)">숙소(2박)</option>
-            <option value="병원·마운자로">병원·마운자로</option>
-            <option value="식비·편의점·간식" selected>식비·편의점·간식</option>
-            <option value="교통·ICOCA">교통·ICOCA</option>
-            <option value="쇼핑·기념품">쇼핑·기념품</option>
-            <option value="기타">기타</option>
-          </select>
-        </label>
-        <label class="field-label">
-          결제자 이름 (선택)
-          <input type="text" name="payer" list="payer-name-list" class="input" placeholder="비우면 공용 지출" />
-        </label>
-        ${payerQuickChipsHtml ? `<div style="grid-column:1 / -1;">${payerQuickChipsHtml}</div>` : ''}
-        <label class="field-label">
-          내역
-          <input type="text" name="label" class="input" placeholder="예: 3인 숙소 2박 결제, 보냉백" required />
-        </label>
-        <label class="field-label">
-          금액 (JPY)
-          <input type="number" name="amountJpy" class="input" min="1" step="10" placeholder="예: 62000" required />
-        </label>
-        <label class="checkbox-inline" style="grid-column:1 / -1;">
-          <input type="checkbox" name="isPersonal" value="1" />
-          1인 개인 지출 (더치페이 정산 제외)
-        </label>
-        <div style="display:flex;align-items:flex-end;">
-          <button type="submit" class="btn btn-primary" style="width:100%;">+ 지출 추가</button>
+    <details class="card card-accordion info-card-accordion balance-report-card" data-details-key="budget-balance-report" aria-label="일차별 동선 및 예산 밸런스 요약">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">⚖️ 일차별 동선 · 예산 밸런스</div>
+          <div class="info-card-summary-sub">${escapeHtml(`총 코스 예상 ${formatJpy(balanceReport.totalEstimatedJpy)} · 일평균 ${formatJpy(balanceReport.avgDailyEstimatedJpy)}`)}</div>
         </div>
-      </form>
-      <div class="list-stack" style="margin-top:12px;">${extraList}</div>
-    </section>
+        <div class="info-card-summary-right">
+          <span class="badge ${balanceReport.isConflictFree ? 'badge-matcha' : 'badge-danger'}">
+            ${balanceReport.isConflictFree ? '✓ 시간 충돌 0건' : `⚠️ 충돌 ${balanceReport.totalConflicts}건`}
+          </span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="list-stack">${balanceDaysHtml}</div>
+      </div>
+    </details>
 
-    <section class="card">
-      <h2 class="section-title">인원 · 환율 · 총 환전금액 · 총 원화 금액 · 항공권 설정</h2>
-      <form class="form-grid" data-form="budget-settings">
-        ${renderFormDraftNoticeHtml('budget-settings')}
-        <label class="field-label">
-          여행 인원 (명)
-          <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${count}" required />
-        </label>
-        <label class="field-label">
-          100엔당 원화 (KRW)
-          <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
-        </label>
-        ${renderBudgetEditorSection('budget-settings', {
-          travelerCount: count,
-          krwPer100: ratePer100,
-          totalBudgetJpy: state.settings.totalBudgetJpy,
-          totalBudgetKrw: state.settings.totalBudgetKrw,
-        })}
-        ${renderFlightCostEditorSection('budget-settings', {
-          travelerCount: count,
-          krwPer100: ratePer100,
-          flightCostKrw: state.settings.flightCostKrw,
-        })}
-        <div style="display:flex;align-items:flex-end;grid-column:1 / -1;">
-          <button type="submit" class="btn btn-soft" style="width:100%;">설정 저장</button>
+    <details class="card card-accordion info-card-accordion" data-details-key="budget-extra-expense" aria-label="숙소·병원·자유 지출 추가">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">➕ 숙소·병원·자유 지출 추가</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            (state.extraExpenses || []).length > 0
+              ? `등록된 자유 지출 ${(state.extraExpenses || []).length}건`
+              : '숙소·병원·기타 지출 직접 입력',
+          )}</div>
         </div>
-      </form>
-    </section>
+        <div class="info-card-summary-right">
+          <span class="badge ${(state.extraExpenses || []).length > 0 ? 'badge-accent' : ''}">${(state.extraExpenses || []).length}건</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <form class="form-grid" data-form="extra-expense">
+          <label class="field-label">
+            날짜
+            <select name="dayId" class="select">
+              ${activeData.days
+                .map((d) => `<option value="${escapeHtml(d.id)}" ${d.id === state.activeDayId ? 'selected' : ''}>${escapeHtml(d.shortLabel)} (${escapeHtml(d.dateLabel)})</option>`)
+                .join('')}
+            </select>
+          </label>
+          <label class="field-label">
+            카테고리
+            <select name="category" class="select">
+              <option value="숙소(2박)">숙소(2박)</option>
+              <option value="병원·마운자로">병원·마운자로</option>
+              <option value="식비·편의점·간식" selected>식비·편의점·간식</option>
+              <option value="교통·ICOCA">교통·ICOCA</option>
+              <option value="쇼핑·기념품">쇼핑·기념품</option>
+              <option value="기타">기타</option>
+            </select>
+          </label>
+          <label class="field-label">
+            결제자 이름 (선택)
+            <input type="text" name="payer" list="payer-name-list" class="input" placeholder="비우면 공용 지출" />
+          </label>
+          ${payerQuickChipsHtml ? `<div style="grid-column:1 / -1;">${payerQuickChipsHtml}</div>` : ''}
+          <label class="field-label">
+            내역
+            <input type="text" name="label" class="input" placeholder="예: 3인 숙소 2박 결제, 보냉백" required />
+          </label>
+          <label class="field-label">
+            금액 (JPY)
+            <input type="number" name="amountJpy" class="input" min="1" step="10" placeholder="예: 62000" required />
+          </label>
+          <label class="checkbox-inline" style="grid-column:1 / -1;">
+            <input type="checkbox" name="isPersonal" value="1" />
+            1인 개인 지출 (더치페이 정산 제외)
+          </label>
+          <div style="display:flex;align-items:flex-end;">
+            <button type="submit" class="btn btn-primary" style="width:100%;">+ 지출 추가</button>
+          </div>
+        </form>
+        <div class="list-stack" style="margin-top:12px;">${extraList}</div>
+      </div>
+    </details>
+
+    ${(() => {
+      const budgetSettingsConfigured =
+        summary.totalBudgetJpy > 0 ||
+        summary.hasExplicitBudgetKrw ||
+        Number(state.settings.flightCostKrw || 0) > 0;
+      const isBudgetSettingsEditing = isInfoSectionEditing('budget-settings', ['budget-settings']);
+      const budgetSettingsOpen = isBudgetSettingsEditing;
+      const budgetSummaryText =
+        summary.totalBudgetJpy > 0 || summary.hasExplicitBudgetKrw
+          ? summary.hasExplicitBudgetKrw
+            ? `총 ${formatKrw(summary.totalBudgetKrw)}`
+            : `총 ${formatJpy(summary.totalBudgetJpy)}`
+          : '예산 미입력';
+      const flightCostSummaryText =
+        Number(state.settings.flightCostKrw || 0) > 0 ? `항공 ${formatKrw(state.settings.flightCostKrw)}` : '항공 미입력';
+      return `
+        <details class="card card-accordion info-card-accordion" data-details-key="budget-section-settings" ${budgetSettingsOpen ? 'open' : ''}>
+          <summary class="card-accordion-summary info-card-summary">
+            <div class="info-card-summary-main">
+              <div class="info-card-summary-title">⚙️ 인원 · 환율 · 예산 · 항공권 설정</div>
+              <div class="info-card-summary-sub">${escapeHtml(`${count}명 · 100엔=${ratePer100}원 · ${budgetSummaryText} · ${flightCostSummaryText}`)}</div>
+            </div>
+            <div class="info-card-summary-right">
+              <span class="badge ${budgetSettingsConfigured ? 'badge-matcha' : 'badge-amber'}">${budgetSettingsConfigured ? '입력됨' : '미입력'}</span>
+              <span class="info-card-chevron" aria-hidden="true">▾</span>
+            </div>
+          </summary>
+          <div class="card-accordion-body">
+            ${
+              budgetSettingsConfigured
+                ? `
+                  <div class="info-summary-kv">
+                    <div><span class="small muted">인원·환율</span><strong>${count}명 · 100엔 = ${ratePer100}원</strong></div>
+                    <div><span class="small muted">총 예산</span><strong>${escapeHtml(budgetSummaryText)}</strong></div>
+                    <div><span class="small muted">항공권 금액</span><strong>${escapeHtml(flightCostSummaryText)}</strong></div>
+                  </div>
+                  <div class="input-row" style="justify-content:flex-end;margin-bottom:8px;">
+                    <button type="button" class="btn btn-sm ${isBudgetSettingsEditing ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-info-edit" data-edit-key="budget-settings" data-details-key="budget-section-settings">
+                      ${isBudgetSettingsEditing ? '편집 닫기' : '✏️ 수정'}
+                    </button>
+                  </div>
+                `
+                : ''
+            }
+            <div class="info-edit-panel ${!budgetSettingsConfigured || isBudgetSettingsEditing ? '' : 'hidden'}">
+              <form class="form-grid" data-form="budget-settings">
+                ${renderFormDraftNoticeHtml('budget-settings')}
+                <label class="field-label">
+                  여행 인원 (명)
+                  <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${count}" required />
+                </label>
+                <label class="field-label">
+                  100엔당 원화 (KRW)
+                  <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
+                </label>
+                ${renderBudgetEditorSection('budget-settings', {
+                  travelerCount: count,
+                  krwPer100: ratePer100,
+                  totalBudgetJpy: state.settings.totalBudgetJpy,
+                  totalBudgetKrw: state.settings.totalBudgetKrw,
+                })}
+                ${renderFlightCostEditorSection('budget-settings', {
+                  travelerCount: count,
+                  krwPer100: ratePer100,
+                  flightCostKrw: state.settings.flightCostKrw,
+                })}
+                <div style="display:flex;align-items:flex-end;grid-column:1 / -1;">
+                  <button type="submit" class="btn btn-soft" style="width:100%;">설정 저장</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </details>
+      `;
+    })()}
   `;
 }
 
@@ -4838,86 +5004,94 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     .join('');
 
   return `
-    <section class="card transit-pass-card" aria-label="공항 및 시내 교통 패스 비교 계산기">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:10px;">
-        <div>
-          <h2 class="section-title" style="margin-bottom:2px;">🚆 공항·시내 교통 패스 비교 계산 (${travelerCount}인 기준)</h2>
-          <p class="small muted" style="margin:0;">현재 일정(건너뛴 스팟·교통수단 선택)에 맞춰 라피트/급행과 ICOCA/메트로 1일권을 실시간 비교합니다.</p>
+    <details class="card card-accordion info-card-accordion transit-pass-card" data-details-key="flight-section-transit" aria-label="공항 및 시내 교통 패스 비교 계산기">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🚆 공항·시내 교통 패스 비교 계산 (${travelerCount}인 기준)</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            `최적안 1인 ${formatJpy(combined.bestValuePerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.bestValueTotalJpy)} (${formatKrw(combined.bestValueTotalKrw)})`,
+          )}</div>
         </div>
-        <span class="badge ${city.recommendationType === 'hybrid-pass' ? 'badge-matcha' : 'badge-accent'}">${escapeHtml(city.recommendationLabel)}</span>
+        <div class="info-card-summary-right">
+          <span class="badge ${city.recommendationType === 'hybrid-pass' ? 'badge-matcha' : 'badge-accent'}">${escapeHtml(city.recommendationLabel)}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <p class="small muted" style="margin:0 0 10px;">현재 일정(건너뛴 스팟·교통수단 선택)에 맞춰 라피트/급행과 ICOCA/메트로 1일권을 실시간 비교합니다.</p>
+
+        <div class="transit-compare-grid">
+          <div class="transit-compare-box">
+            <div class="input-row" style="justify-content:space-between;">
+              <strong>✈️ 공항 철도 (간사이 T1 ↔ 난바 · ${airport.legCount}구간)</strong>
+              <span class="badge badge-accent">${escapeHtml(airportBestTag)}</span>
+            </div>
+            <div class="transit-compare-row">
+              <span>난카이 라피트</span>
+              <strong>1인 ${formatJpy(airport.rapitPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.rapitTotalJpy)} (${formatKrw(airport.rapitTotalKrw)})</strong>
+            </div>
+            <div class="transit-compare-row">
+              <span>난카이 공항급행</span>
+              <strong>1인 ${formatJpy(airport.expressPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.expressTotalJpy)} (${formatKrw(airport.expressTotalKrw)})</strong>
+            </div>
+            <div class="transit-compare-row">
+              <span class="muted">현재 일정 선택 합계</span>
+              <strong>1인 ${formatJpy(airport.currentSelectedPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.currentSelectedTotalJpy)} (${formatKrw(airport.currentSelectedTotalKrw)})</strong>
+            </div>
+          </div>
+
+          <div class="transit-compare-box ${city.savingsTotalJpy > 0 ? 'is-recommended' : ''}">
+            <div class="input-row" style="justify-content:space-between;">
+              <strong>🚇 오사카 시내 지하철 (ICOCA vs 메트로 1일권)</strong>
+              ${
+                city.savingsTotalJpy > 0
+                  ? `<span class="badge badge-matcha">${travelerCount}인 ${formatJpy(city.savingsTotalJpy)} (${formatKrw(city.savingsTotalKrw)}) 절약</span>`
+                  : '<span class="badge">추가 절약 없음</span>'
+              }
+            </div>
+            <div class="transit-compare-row">
+              <span>전 일차 ICOCA 개별 결제</span>
+              <strong>1인 ${formatJpy(city.icocaPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.icocaTotalJpy)} (${formatKrw(city.icocaTotalKrw)})</strong>
+            </div>
+            <div class="transit-compare-row">
+              <span>일차별 최적 패스 조합</span>
+              <strong>1인 ${formatJpy(city.optimalPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.optimalTotalJpy)} (${formatKrw(city.optimalTotalKrw)})</strong>
+            </div>
+            <div class="transit-compare-row">
+              <span class="muted">전 일차 1일권 구매 시</span>
+              <span class="muted">1인 ${formatJpy(city.allDaysPassPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.allDaysPassTotalJpy)}</span>
+            </div>
+          </div>
+        </div>
+
+        <details class="inline-details" data-details-key="flight-transit-days">
+          <summary class="inline-details-summary">📅 일차별 지하철 상세 비교 보기</summary>
+          <div class="inline-details-body">
+            <div class="transit-day-list">${dayRowsHtml}</div>
+          </div>
+        </details>
+
+        ${renderTrainTimetableDetailsHtml(
+          (Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : []).map((t) =>
+            getNextTrainDepartures(t, getCurrentLocalMinutes(), 3),
+          ),
+          'flight-train-timetables',
+          '🕒 공항철도·지하철 전체 시간표 보기',
+        )}
+
+        <div class="transit-total-banner">
+          <div class="transit-compare-row">
+            <span>라피트 + ICOCA 기준 총액</span>
+            <strong>1인 ${formatJpy(combined.rapitPlusIcocaPerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.rapitPlusIcocaTotalJpy)} (${formatKrw(combined.rapitPlusIcocaTotalKrw)})</strong>
+          </div>
+          <div class="transit-compare-row">
+            <span>최적 절약안 (공항급행 + 최적패스)</span>
+            <strong>1인 ${formatJpy(combined.bestValuePerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.bestValueTotalJpy)} (${formatKrw(combined.bestValueTotalKrw)})</strong>
+          </div>
+          <div class="small muted">최대 ${travelerCount}인 ${formatJpy(combined.maxSavingsTotalJpy)} (${formatKrw(combined.maxSavingsTotalKrw)}) 절감 가능 · 현재 공항 선택 기준 시내 최적 합계 ${formatJpy(combined.currentPlusOptimalTotalJpy)} (${formatKrw(combined.currentPlusOptimalTotalKrw)})</div>
+        </div>
       </div>
-
-      <div class="transit-compare-grid">
-        <div class="transit-compare-box">
-          <div class="input-row" style="justify-content:space-between;">
-            <strong>✈️ 공항 철도 (간사이 T1 ↔ 난바 · ${airport.legCount}구간)</strong>
-            <span class="badge badge-accent">${escapeHtml(airportBestTag)}</span>
-          </div>
-          <div class="transit-compare-row">
-            <span>난카이 라피트</span>
-            <strong>1인 ${formatJpy(airport.rapitPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.rapitTotalJpy)} (${formatKrw(airport.rapitTotalKrw)})</strong>
-          </div>
-          <div class="transit-compare-row">
-            <span>난카이 공항급행</span>
-            <strong>1인 ${formatJpy(airport.expressPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.expressTotalJpy)} (${formatKrw(airport.expressTotalKrw)})</strong>
-          </div>
-          <div class="transit-compare-row">
-            <span class="muted">현재 일정 선택 합계</span>
-            <strong>1인 ${formatJpy(airport.currentSelectedPerPersonJpy)} · ${travelerCount}인 ${formatJpy(airport.currentSelectedTotalJpy)} (${formatKrw(airport.currentSelectedTotalKrw)})</strong>
-          </div>
-        </div>
-
-        <div class="transit-compare-box ${city.savingsTotalJpy > 0 ? 'is-recommended' : ''}">
-          <div class="input-row" style="justify-content:space-between;">
-            <strong>🚇 오사카 시내 지하철 (ICOCA vs 메트로 1일권)</strong>
-            ${
-              city.savingsTotalJpy > 0
-                ? `<span class="badge badge-matcha">${travelerCount}인 ${formatJpy(city.savingsTotalJpy)} (${formatKrw(city.savingsTotalKrw)}) 절약</span>`
-                : '<span class="badge">추가 절약 없음</span>'
-            }
-          </div>
-          <div class="transit-compare-row">
-            <span>전 일차 ICOCA 개별 결제</span>
-            <strong>1인 ${formatJpy(city.icocaPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.icocaTotalJpy)} (${formatKrw(city.icocaTotalKrw)})</strong>
-          </div>
-          <div class="transit-compare-row">
-            <span>일차별 최적 패스 조합</span>
-            <strong>1인 ${formatJpy(city.optimalPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.optimalTotalJpy)} (${formatKrw(city.optimalTotalKrw)})</strong>
-          </div>
-          <div class="transit-compare-row">
-            <span class="muted">전 일차 1일권 구매 시</span>
-            <span class="muted">1인 ${formatJpy(city.allDaysPassPerPersonJpy)} · ${travelerCount}인 ${formatJpy(city.allDaysPassTotalJpy)}</span>
-          </div>
-        </div>
-      </div>
-
-      <details class="inline-details" data-details-key="flight-transit-days">
-        <summary class="inline-details-summary">📅 일차별 지하철 상세 비교 보기</summary>
-        <div class="inline-details-body">
-          <div class="transit-day-list">${dayRowsHtml}</div>
-        </div>
-      </details>
-
-      ${renderTrainTimetableDetailsHtml(
-        (Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : []).map((t) =>
-          getNextTrainDepartures(t, getCurrentLocalMinutes(), 3),
-        ),
-        'flight-train-timetables',
-        '🕒 공항철도·지하철 전체 시간표 보기',
-      )}
-
-      <div class="transit-total-banner">
-        <div class="transit-compare-row">
-          <span>라피트 + ICOCA 기준 총액</span>
-          <strong>1인 ${formatJpy(combined.rapitPlusIcocaPerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.rapitPlusIcocaTotalJpy)} (${formatKrw(combined.rapitPlusIcocaTotalKrw)})</strong>
-        </div>
-        <div class="transit-compare-row">
-          <span>최적 절약안 (공항급행 + 최적패스)</span>
-          <strong>1인 ${formatJpy(combined.bestValuePerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.bestValueTotalJpy)} (${formatKrw(combined.bestValueTotalKrw)})</strong>
-        </div>
-        <div class="small muted">최대 ${travelerCount}인 ${formatJpy(combined.maxSavingsTotalJpy)} (${formatKrw(combined.maxSavingsTotalKrw)}) 절감 가능 · 현재 공항 선택 기준 시내 최적 합계 ${formatJpy(combined.currentPlusOptimalTotalJpy)} (${formatKrw(combined.currentPlusOptimalTotalKrw)})</div>
-      </div>
-    </section>
+    </details>
   `;
 }
 
@@ -4959,44 +5133,134 @@ function renderTransitPassComparisonCard(tripData, currentState) {
   const flightConfigured = hasConfiguredFlightBooking(state);
   const accConfiguredForDest = hasConfiguredAccommodation(state);
   const hasDestinationInput = flightConfigured || accConfiguredForDest;
+  const travelerCount = Math.max(1, Number(state.settings?.travelerCount || 3));
+  const flightCostKrw = Number(state.settings?.flightCostKrw || 0);
+  const flightCostConfigured = flightCostKrw > 0;
+  const flightAttachCount = getFlightAttachments(state).length;
+  const hasSecretInfo = Boolean(
+    secrets.passengerName ||
+      secrets.agencyRef ||
+      secrets.ticketNo ||
+      secrets.airlineRef ||
+      tickets.length > 0 ||
+      flightAttachCount > 0,
+  );
+  const isFlightEditing = isInfoSectionEditing('flight-booking', ['flight-booking-edit']);
+  const flightOverviewOpen = isFlightEditing;
+  const isFlightCostEditing = isInfoSectionEditing('flight-cost', ['flight-cost']);
+  const flightCostOpen = isFlightCostEditing;
+  const flightOcrActive = ocrUiState.flight?.status === 'running' || Boolean(ocrUiState.flight?.parsed);
+  const secretsOpen =
+    showSecretEditForm ||
+    flightOcrActive ||
+    hasAnyBookingFormDraft(['booking-secrets', 'add-flight-ticket', 'paste-booking-parse:flight']);
+  const isAccEditing = isInfoSectionEditing('accommodation', ['accommodation']);
+  const accOcrActive = ocrUiState.accommodation?.status === 'running' || Boolean(ocrUiState.accommodation?.parsed);
+  const accOpen =
+    isAccEditing || accOcrActive || hasAnyBookingFormDraft(['paste-booking-parse:accommodation']);
+  const isClinicEditing = isInfoSectionEditing('clinic-booking', ['clinic-booking']);
+  const clinicOcrActive = ocrUiState.clinic?.status === 'running' || Boolean(ocrUiState.clinic?.parsed);
+  const clinicOpen =
+    isClinicEditing || clinicOcrActive || hasAnyBookingFormDraft(['paste-booking-parse:clinic']);
 
   const hasAnyFlightInfo =
     flightConfigured ||
     tickets.length > 0 ||
     Boolean(secrets.passengerName || secrets.agencyRef || secrets.ticketNo || secrets.airlineRef) ||
-    getFlightAttachments(state).length > 0 ||
-    Number(state.settings?.flightCostKrw || 0) > 0;
+    flightAttachCount > 0 ||
+    flightCostConfigured;
+
+  const flightSummaryTitle = flightConfigured
+    ? `✈️ ${fb.airline || dest.cityLabel} (${flights.outbound.depCode}↔${flights.outbound.arrCode})`
+    : '✈️ 항공편 정보 (미입력)';
+  const flightSummarySub = flightConfigured
+    ? `출국 ${flights.outbound.date} ${flights.outbound.depTime}→${flights.outbound.arrTime} · 귀국 ${flights.inbound.date} ${flights.inbound.depTime}→${flights.inbound.arrTime}`
+    : '항공편·출도착 공항·시각을 입력하면 3일 동선이 자동 구성됩니다.';
+  const secretSummaryParts = [];
+  if (secrets.passengerName || secrets.agencyRef || secrets.ticketNo || secrets.airlineRef) {
+    secretSummaryParts.push(`대표 ${displaySecret(secrets.passengerName, hints.passengerName)}`);
+  }
+  if (tickets.length > 0) secretSummaryParts.push(`동행인 ${tickets.length}명`);
+  if (flightAttachCount > 0) secretSummaryParts.push(`첨부 ${flightAttachCount}장`);
+  const secretSummarySub =
+    secretSummaryParts.length > 0
+      ? secretSummaryParts.join(' · ')
+      : '예약번호·동행인 항공권·e-티켓 이미지를 입력해 함께 공유하세요.';
+  const accSummarySub = accConfigured
+    ? [acc.area, acc.checkIn && acc.checkOut ? `${acc.checkIn} ~ ${acc.checkOut}` : acc.checkIn || acc.checkOut]
+        .filter(Boolean)
+        .join(' · ') || '일정·동선에 자동 반영되었습니다.'
+    : '숙소 정보 또는 예약 이미지를 입력하면 Day 1 체크인·동선이 자동 구성됩니다.';
+  const clinicSummarySub = clinicConfigured
+    ? [
+        clinic.visitTime,
+        clinic.area,
+        Number(clinic.estimatedJpy || 0) > 0 ? formatJpy(clinic.estimatedJpy) : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || 'Day 2 고정 일정에 자동 반영되었습니다.'
+    : '병원 정보 또는 확인서 첨부 시 Day 2 고정 일정·동선이 자동 활성화됩니다.';
 
   return `
-    <section class="card destination-banner" aria-label="인식된 목적지 및 일정 연동 상태">
-      <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-        <div>
-          <strong class="small">${
-            hasDestinationInput
-              ? `🧭 자동 인식된 여행지: ${escapeHtml(dest.cityLabel)} (${escapeHtml(dest.airportCode)} · ${escapeHtml(dest.zoneLabel)})`
-              : '🧭 여행지 미설정 (항공권·숙소 입력 전)'
-          }</strong>
-          <div class="small muted">${
-            hasDestinationInput
-              ? `${escapeHtml(destSourceLabel)} · 항공 출도착 시각과 숙소 위치에 맞춰 3일 동선이 자동 구성됩니다.`
-              : '항공권 이미지를 여러 장 불러와 동시 인식하거나 아래에서 항공편·숙소를 입력하면 목적지와 3일 동선이 자동으로 생성됩니다.'
-          }</div>
+    <details class="card card-accordion info-card-accordion destination-banner" data-details-key="flight-section-overview" aria-label="항공편 정보 및 목적지 연동 상태" ${flightOverviewOpen ? 'open' : ''}>
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">${escapeHtml(flightSummaryTitle)}</div>
+          <div class="info-card-summary-sub">${escapeHtml(flightSummarySub)}</div>
         </div>
-        <div class="input-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
-          <span class="badge ${hasDestinationInput ? (dest.isOsaka ? 'badge-matcha' : 'badge-accent') : ''}">${
-            hasDestinationInput ? `${escapeHtml(dest.cityLabel)} 코스 적용 중` : '미입력'
+        <div class="info-card-summary-right">
+          <span class="badge ${flightConfigured ? (dest.isOsaka ? 'badge-matcha' : 'badge-accent') : 'badge-amber'}">${
+            flightConfigured ? '입력됨' : '미입력'
           }</span>
-          ${
-            hasAnyFlightInfo
-              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="flight">🗑️ 항공권 지우기</button>'
-              : ''
-          }
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
-      </div>
-      <details class="inline-details" data-details-key="flight-booking-edit" style="margin-top:8px;">
-        <summary class="inline-details-summary">✈️ 항공기 편명 · 출도착 공항 · 시각 직접 수정</summary>
-        <div class="inline-details-body">
-          <form class="form-grid" data-form="flight-booking-edit" style="margin-top:8px;">
+      </summary>
+      <div class="card-accordion-body">
+        <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+          <div>
+            <strong class="small">${
+              hasDestinationInput
+                ? `🧭 자동 인식된 여행지: ${escapeHtml(dest.cityLabel)} (${escapeHtml(dest.airportCode)} · ${escapeHtml(dest.zoneLabel)})`
+                : '🧭 여행지 미설정 (항공권·숙소 입력 전)'
+            }</strong>
+            <div class="small muted">${
+              hasDestinationInput
+                ? `${escapeHtml(destSourceLabel)} · 항공 출도착 시각과 숙소 위치에 맞춰 3일 동선이 자동 구성됩니다.`
+                : '항공권 이미지를 여러 장 불러와 동시 인식하거나 아래에서 항공편·숙소를 입력하면 목적지와 3일 동선이 자동으로 생성됩니다.'
+            }</div>
+          </div>
+          <div class="input-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+            ${
+              flightConfigured
+                ? `<button type="button" class="btn btn-sm ${isFlightEditing ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-info-edit" data-edit-key="flight-booking" data-details-key="flight-section-overview">${isFlightEditing ? '편집 닫기' : '✏️ 수정'}</button>`
+                : ''
+            }
+            ${
+              hasAnyFlightInfo
+                ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="flight">🗑️ 항공권 지우기</button>'
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          flightConfigured
+            ? `
+              <div class="list-stack" style="margin-bottom:10px;">
+                ${renderFlightCard(flights.outbound)}
+                ${renderFlightCard(flights.inbound)}
+              </div>
+            `
+            : `
+              <div class="empty-state-box" style="margin-bottom:10px;">
+                <strong>✈️ 아직 입력된 항공편이 없습니다</strong>
+                <p class="small muted" style="margin:4px 0 0;">아래에서 항공편을 직접 입력하거나 아래 예약 정보 카드에서 항공권 이미지를 여러 장 불러와 자동 인식해 주세요.</p>
+              </div>
+            `
+        }
+
+        <div class="info-edit-panel ${!flightConfigured || isFlightEditing ? '' : 'hidden'}">
+          <form class="form-grid" data-form="flight-booking-edit">
             ${renderFormDraftNoticeHtml('flight-booking-edit')}
             <label class="field-label">
               출발 공항 (한국)
@@ -5045,196 +5309,225 @@ function renderTransitPassComparisonCard(tripData, currentState) {
             </div>
           </form>
         </div>
-      </details>
-    </section>
+      </div>
+    </details>
 
-    ${
-      flightConfigured
-        ? `
-          <section class="list-stack">
-            ${renderFlightCard(flights.outbound)}
-            ${renderFlightCard(flights.inbound)}
-          </section>
-        `
-        : `
-          <section class="card">
-            <div class="empty-state-box">
-              <strong>✈️ 아직 입력된 항공편이 없습니다</strong>
-              <p class="small muted" style="margin:4px 0 0;">아래에서 항공권 이미지를 여러 장 불러와 동시 인식하거나 위에서 항공편을 직접 입력해 주세요.</p>
+    <details class="card card-accordion info-card-accordion flight-cost-card" data-details-key="flight-section-cost" aria-label="항공권 결제 금액 입력" ${flightCostOpen ? 'open' : ''}>
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">💳 항공권 결제 금액</div>
+          <div class="info-card-summary-sub">${
+            flightCostConfigured
+              ? escapeHtml(`총 ${formatKrw(flightCostKrw)} (1인 ${formatKrw(Math.round(flightCostKrw / travelerCount))}) · 정산 자동 반영`)
+              : '총액 또는 1인당 원화로 입력하면 총 지출·더치페이 정산에 자동 반영됩니다.'
+          }</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge ${flightCostConfigured ? 'badge-matcha' : 'badge-amber'}">${flightCostConfigured ? '입력됨' : '미입력'}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        ${
+          flightCostConfigured
+            ? `
+              <div class="info-summary-kv">
+                <div><span class="small muted">${travelerCount}인 총 결제금액</span><strong>${formatKrw(flightCostKrw)}</strong></div>
+                <div><span class="small muted">1인당 항공권</span><strong>${formatKrw(Math.round(flightCostKrw / travelerCount))}</strong></div>
+              </div>
+              <div class="input-row" style="justify-content:flex-end;margin-bottom:8px;">
+                <button type="button" class="btn btn-sm btn-ghost" data-action="clear-flight-cost">0원으로 비우기</button>
+                <button type="button" class="btn btn-sm ${isFlightCostEditing ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-info-edit" data-edit-key="flight-cost" data-details-key="flight-section-cost">
+                  ${isFlightCostEditing ? '편집 닫기' : '✏️ 수정'}
+                </button>
+              </div>
+            `
+            : ''
+        }
+        <div class="info-edit-panel ${!flightCostConfigured || isFlightCostEditing ? '' : 'hidden'}">
+          <form class="form-grid" data-form="flight-cost">
+            ${renderFormDraftNoticeHtml('flight-cost')}
+            ${renderFlightCostEditorSection('flight-cost', {
+              travelerCount,
+              krwPer100: Math.round(Number(state.settings.exchangeRate || 9.2) * 100),
+              flightCostKrw,
+            })}
+            <div class="input-row" style="grid-column:1 / -1;justify-content:flex-end;">
+              ${
+                flightCostConfigured
+                  ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-flight-cost">0원으로 비우기</button>'
+                  : ''
+              }
+              <button type="submit" class="btn btn-primary">💾 항공권 금액 저장</button>
             </div>
-          </section>
-        `
-    }
-
-    <section class="card flight-cost-card" aria-label="항공권 결제 금액 입력">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">💳 항공권 결제 금액</h2>
-          <p class="small muted" style="margin:2px 0 0;">총액 또는 1인당 원화로 입력하면 총 지출·더치페이 정산에 자동 반영됩니다.</p>
-        </div>
-        <span class="badge ${Number(state.settings.flightCostKrw || 0) > 0 ? 'badge-matcha' : ''}">
-          ${Number(state.settings.flightCostKrw || 0) > 0 ? `${formatKrw(state.settings.flightCostKrw)} 반영됨` : '미입력'}
-        </span>
-      </div>
-      <form class="form-grid" data-form="flight-cost">
-        ${renderFormDraftNoticeHtml('flight-cost')}
-        ${renderFlightCostEditorSection('flight-cost', {
-          travelerCount: Number(state.settings.travelerCount || 3),
-          krwPer100: Math.round(Number(state.settings.exchangeRate || 9.2) * 100),
-          flightCostKrw: Number(state.settings.flightCostKrw || 0),
-        })}
-        <div class="input-row" style="grid-column:1 / -1;justify-content:flex-end;">
-          ${
-            Number(state.settings.flightCostKrw || 0) > 0
-              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-flight-cost">0원으로 비우기</button>'
-              : ''
-          }
-          <button type="submit" class="btn btn-primary">💾 항공권 금액 저장</button>
-        </div>
-      </form>
-    </section>
-
-    <section class="card">
-      <div class="input-row" style="justify-content:space-between;">
-        <div>
-          <h2 class="section-title" style="margin-bottom:2px;">예약 정보 (동행자 공유 · 기본 마스킹)</h2>
-          <p class="small muted" style="margin:0;">${
-            flightConfigured
-              ? `${escapeHtml(flights.agency)} · ${escapeHtml(flights.baggage)} · 누구나 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).`
-              : '누구나 항공권 정보를 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).'
-          }</p>
-        </div>
-        <div class="input-row">
-          <button type="button" class="btn btn-sm btn-soft" data-action="toggle-sensitive">
-            ${state.showSensitive ? '🙈 숨기기' : '👁️ 보기'}
-          </button>
-          <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-secret-edit">
-            ${showSecretEditForm ? '편집 닫기' : '내 정보 입력'}
-          </button>
+          </form>
         </div>
       </div>
+    </details>
 
-      <div class="secret-grid">
-        <div class="secret-box">
-          <div class="small muted">대표 탑승객 영문명</div>
-          <div class="secret-value">${escapeHtml(displaySecret(secrets.passengerName, hints.passengerName))}</div>
+    <details class="card card-accordion info-card-accordion" data-details-key="flight-section-secrets" aria-label="예약번호 및 동행인 항공권" ${secretsOpen ? 'open' : ''}>
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🎫 예약번호 · 동행인 항공권 · 첨부</div>
+          <div class="info-card-summary-sub">${escapeHtml(secretSummarySub)}</div>
         </div>
-        <div class="secret-box">
-          <div class="small muted">마이리얼트립 예약번호</div>
-          <div class="secret-value">${escapeHtml(displaySecret(secrets.agencyRef, hints.agencyRef))}</div>
+        <div class="info-card-summary-right">
+          <span class="badge ${hasSecretInfo ? 'badge-matcha' : 'badge-amber'}">${hasSecretInfo ? '입력됨' : '미입력'}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
-        <div class="secret-box">
-          <div class="small muted">항공권 번호</div>
-          <div class="secret-value">${escapeHtml(displaySecret(secrets.ticketNo, hints.ticketNo))}</div>
-        </div>
-        <div class="secret-box">
-          <div class="small muted">${escapeHtml(fb.airline ? `${fb.airline} 예약번호` : '항공사 예약번호')}</div>
-          <div class="secret-value">${escapeHtml(displaySecret(secrets.airlineRef, hints.airlineRef))}</div>
-        </div>
-      </div>
-
-      <div style="margin-top:12px;">
-        <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
-          <strong class="small">👥 동행인 전원 항공권 (${tickets.length}명)</strong>
-          <span class="small muted">모두에게 함께 공유 표시</span>
-        </div>
-        ${flightTicketsHtml}
-        <details class="inline-details" data-details-key="flight-ticket-add" style="margin-top:8px;">
-          <summary class="inline-details-summary">➕ 동행인 항공권 개별 추가</summary>
-          <div class="inline-details-body">
-            <form class="form-grid" data-form="add-flight-ticket" style="margin-top:8px;">
-              ${renderFormDraftNoticeHtml('add-flight-ticket')}
-              <label class="field-label">
-                탑승객 영문명 (필수)
-                <input type="text" name="passengerName" class="input" placeholder="예: KIM/MINSU" required />
-              </label>
-              <label class="field-label">
-                대행사 예약번호
-                <input type="text" name="agencyRef" class="input" placeholder="예: MRT20261208" />
-              </label>
-              <label class="field-label">
-                항공권 번호 (13자리)
-                <input type="text" name="ticketNo" class="input" placeholder="예: 7183000000381" />
-              </label>
-              <label class="field-label">
-                항공사 예약번호 (PNR)
-                <input type="text" name="airlineRef" class="input" placeholder="예: Q2X9VF" />
-              </label>
-              <label class="field-label">
-                좌석 / 메모 (선택)
-                <input type="text" name="seatNo" class="input" placeholder="예: 18A" />
-              </label>
-              <div style="display:flex;align-items:flex-end;">
-                <button type="submit" class="btn btn-matcha" style="width:100%;">+ 동행인 항공권 추가</button>
-              </div>
-            </form>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+          <div>
+            <strong class="small">예약 정보 (동행자 공유 · 기본 마스킹)</strong>
+            <p class="small muted" style="margin:2px 0 0;">${
+              flightConfigured
+                ? `${escapeHtml(flights.agency)} · ${escapeHtml(flights.baggage)} · 누구나 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).`
+                : '누구나 항공권 정보를 입력하면 동행 방과 공유됩니다(보기 토글만 내 폰 전용).'
+            }</p>
           </div>
-        </details>
-      </div>
+          <div class="input-row">
+            <button type="button" class="btn btn-sm btn-soft" data-action="toggle-sensitive">
+              ${state.showSensitive ? '🙈 숨기기' : '👁️ 보기'}
+            </button>
+            <button type="button" class="btn btn-sm ${showSecretEditForm ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-secret-edit">
+              ${showSecretEditForm ? '편집 닫기' : '✏️ 수정'}
+            </button>
+          </div>
+        </div>
 
-      ${
-        showSecretEditForm
-          ? `
-            <form class="form-grid" data-form="booking-secrets" style="margin-top:12px;">
-              ${renderFormDraftNoticeHtml('booking-secrets')}
-              <label class="field-label">
-                대표 탑승객 영문명
-                <input type="text" name="passengerName" class="input" placeholder="여권 영문명" value="${escapeHtml(secrets.passengerName)}" />
-              </label>
-              <label class="field-label">
-                마이리얼트립 예약번호
-                <input type="text" name="agencyRef" class="input" placeholder="예약번호 입력" value="${escapeHtml(secrets.agencyRef)}" />
-              </label>
-              <label class="field-label">
-                항공권 번호
-                <input type="text" name="ticketNo" class="input" placeholder="13자리 티켓번호" value="${escapeHtml(secrets.ticketNo)}" />
-              </label>
-              <label class="field-label">
-                ${escapeHtml(fb.airline ? `${fb.airline} 예약번호` : '항공사 예약번호')}
-                <input type="text" name="airlineRef" class="input" placeholder="6자리 코드" value="${escapeHtml(secrets.airlineRef)}" />
-              </label>
-              <div style="display:flex;align-items:flex-end;">
-                <button type="submit" class="btn btn-primary" style="width:100%;">동행자와 저장·공유</button>
-              </div>
-            </form>
-          `
-          : ''
-      }
-      ${renderBookingAttachmentPanel('flight')}
-    </section>
+        <div class="secret-grid">
+          <div class="secret-box">
+            <div class="small muted">대표 탑승객 영문명</div>
+            <div class="secret-value">${escapeHtml(displaySecret(secrets.passengerName, hints.passengerName))}</div>
+          </div>
+          <div class="secret-box">
+            <div class="small muted">마이리얼트립 예약번호</div>
+            <div class="secret-value">${escapeHtml(displaySecret(secrets.agencyRef, hints.agencyRef))}</div>
+          </div>
+          <div class="secret-box">
+            <div class="small muted">항공권 번호</div>
+            <div class="secret-value">${escapeHtml(displaySecret(secrets.ticketNo, hints.ticketNo))}</div>
+          </div>
+          <div class="secret-box">
+            <div class="small muted">${escapeHtml(fb.airline ? `${fb.airline} 예약번호` : '항공사 예약번호')}</div>
+            <div class="secret-value">${escapeHtml(displaySecret(secrets.airlineRef, hints.airlineRef))}</div>
+          </div>
+        </div>
+
+        <div style="margin-top:12px;">
+          <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <strong class="small">👥 동행인 전원 항공권 (${tickets.length}명)</strong>
+            <span class="small muted">모두에게 함께 공유 표시</span>
+          </div>
+          ${flightTicketsHtml}
+          <details class="inline-details" data-details-key="flight-ticket-add" style="margin-top:8px;">
+            <summary class="inline-details-summary">➕ 동행인 항공권 개별 추가</summary>
+            <div class="inline-details-body">
+              <form class="form-grid" data-form="add-flight-ticket" style="margin-top:8px;">
+                ${renderFormDraftNoticeHtml('add-flight-ticket')}
+                <label class="field-label">
+                  탑승객 영문명 (필수)
+                  <input type="text" name="passengerName" class="input" placeholder="예: KIM/MINSU" required />
+                </label>
+                <label class="field-label">
+                  대행사 예약번호
+                  <input type="text" name="agencyRef" class="input" placeholder="예: MRT20261208" />
+                </label>
+                <label class="field-label">
+                  항공권 번호 (13자리)
+                  <input type="text" name="ticketNo" class="input" placeholder="예: 7183000000381" />
+                </label>
+                <label class="field-label">
+                  항공사 예약번호 (PNR)
+                  <input type="text" name="airlineRef" class="input" placeholder="예: Q2X9VF" />
+                </label>
+                <label class="field-label">
+                  좌석 / 메모 (선택)
+                  <input type="text" name="seatNo" class="input" placeholder="예: 18A" />
+                </label>
+                <div style="display:flex;align-items:flex-end;">
+                  <button type="submit" class="btn btn-matcha" style="width:100%;">+ 동행인 항공권 추가</button>
+                </div>
+              </form>
+            </div>
+          </details>
+        </div>
+
+        ${
+          showSecretEditForm
+            ? `
+              <form class="form-grid" data-form="booking-secrets" style="margin-top:12px;">
+                ${renderFormDraftNoticeHtml('booking-secrets')}
+                <label class="field-label">
+                  대표 탑승객 영문명
+                  <input type="text" name="passengerName" class="input" placeholder="여권 영문명" value="${escapeHtml(secrets.passengerName)}" />
+                </label>
+                <label class="field-label">
+                  마이리얼트립 예약번호
+                  <input type="text" name="agencyRef" class="input" placeholder="예약번호 입력" value="${escapeHtml(secrets.agencyRef)}" />
+                </label>
+                <label class="field-label">
+                  항공권 번호
+                  <input type="text" name="ticketNo" class="input" placeholder="13자리 티켓번호" value="${escapeHtml(secrets.ticketNo)}" />
+                </label>
+                <label class="field-label">
+                  ${escapeHtml(fb.airline ? `${fb.airline} 예약번호` : '항공사 예약번호')}
+                  <input type="text" name="airlineRef" class="input" placeholder="6자리 코드" value="${escapeHtml(secrets.airlineRef)}" />
+                </label>
+                <div style="display:flex;align-items:flex-end;">
+                  <button type="submit" class="btn btn-primary" style="width:100%;">동행자와 저장·공유</button>
+                </div>
+              </form>
+            `
+            : ''
+        }
+        ${renderBookingAttachmentPanel('flight')}
+      </div>
+    </details>
 
     ${dest.isOsaka && hasDestinationInput ? renderTransitPassComparisonCard(activeData, state) : ''}
 
-    <section class="card" data-section-key="accommodation-booking">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin-bottom:2px;">🏨 ${escapeHtml(accConfigured ? acc.name || '숙소 예약' : '숙소 예약 (미입력)')}</h2>
-          <p class="small muted" style="margin:0;">${
-            accConfigured
-              ? escapeHtml([acc.area, acc.checkIn && acc.checkOut ? `${acc.checkIn} ~ ${acc.checkOut}` : acc.checkIn || acc.checkOut].filter(Boolean).join(' · ') || '일정·동선에 자동 반영되었습니다.')
-              : '아직 등록된 숙소가 없습니다. 숙소 정보를 입력하거나 예약 이미지를 첨부하면 Day 1 체크인·Day 3 체크아웃과 이동 동선이 자동으로 잡힙니다.'
-          }</p>
+    <details class="card card-accordion info-card-accordion" data-section-key="accommodation-booking" data-details-key="flight-section-accommodation" aria-label="숙소 예약 정보" ${accOpen ? 'open' : ''}>
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🏨 ${escapeHtml(accConfigured ? acc.name || '숙소 예약' : '숙소 예약 (미입력)')}</div>
+          <div class="info-card-summary-sub">${escapeHtml(accSummarySub)}</div>
         </div>
-        <div class="input-row">
-          <button type="button" class="btn btn-sm btn-soft" data-action="open-locker-memos">🔐 코인라커 메모</button>
-          ${
-            accMapUrl
-              ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" ${renderMapLinkAttributes({ name: acc.name || '숙소', address: acc.address || '', mapQuery: accMapQuery, area: acc.area || '' })} target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
-              : '<span class="badge badge-amber">숙소 입력 시 일정 연동</span>'
-          }
-          ${
-            accConfigured || Boolean(state?.bookingAttachments?.accommodation)
-              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="accommodation">🗑️ 숙소 지우기</button>'
-              : ''
-          }
+        <div class="info-card-summary-right">
+          <span class="badge ${accConfigured ? 'badge-matcha' : 'badge-amber'}">${accConfigured ? '입력됨' : '미입력'}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
-      </div>
-      ${acc.memo ? `<p class="small muted memo-multiline" style="margin:4px 0 8px;">💡 ${escapeHtml(acc.memo)}</p>` : ''}
-      ${renderBookingAttachmentPanel('accommodation')}
+      </summary>
+      <div class="card-accordion-body">
+        <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+          <div>
+            <strong class="small">${escapeHtml(accConfigured ? acc.address || acc.area || acc.name || '숙소 정보' : '숙소 미입력')}</strong>
+            <p class="small muted" style="margin:2px 0 0;">${escapeHtml(accSummarySub)}</p>
+          </div>
+          <div class="input-row">
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-locker-memos">🔐 코인라커 메모</button>
+            ${
+              accMapUrl
+                ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(accMapUrl)}" ${renderMapLinkAttributes({ name: acc.name || '숙소', address: acc.address || '', mapQuery: accMapQuery, area: acc.area || '' })} target="_blank" rel="noopener noreferrer">📍 숙소 구글맵</a>`
+                : '<span class="badge badge-amber">숙소 입력 시 일정 연동</span>'
+            }
+            ${
+              accConfigured
+                ? `<button type="button" class="btn btn-sm ${isAccEditing ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-info-edit" data-edit-key="accommodation" data-details-key="flight-section-accommodation">${isAccEditing ? '편집 닫기' : '✏️ 수정'}</button>`
+                : ''
+            }
+            ${
+              accConfigured || Boolean(state?.bookingAttachments?.accommodation)
+                ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="accommodation">🗑️ 숙소 지우기</button>'
+                : ''
+            }
+          </div>
+        </div>
+        ${acc.memo ? `<p class="small muted memo-multiline" style="margin:4px 0 8px;">💡 ${escapeHtml(acc.memo)}</p>` : ''}
+        ${renderBookingAttachmentPanel('accommodation')}
 
-      <details class="inline-details" data-details-key="flight-acc-edit" ${accConfigured ? '' : 'open'}>
-        <summary class="inline-details-summary">✏️ 숙소 직접 입력 · 추천 숙소 선택</summary>
-        <div class="inline-details-body">
+        <div class="info-edit-panel ${!accConfigured || isAccEditing ? '' : 'hidden'}">
           <div class="rec-grid">${recAccCards}</div>
           <form class="form-grid" data-form="accommodation">
             ${renderFormDraftNoticeHtml('accommodation')}
@@ -5267,39 +5560,50 @@ function renderTransitPassComparisonCard(tripData, currentState) {
             </div>
           </form>
         </div>
-      </details>
-    </section>
-
-    <section class="card" data-section-key="clinic-booking">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin-bottom:2px;">🏥 ${escapeHtml(clinicConfigured ? clinic.name || '병원 예약' : '병원·클리닉 예약 (미입력)')}</h2>
-          <p class="small muted" style="margin:0;">${
-            clinicConfigured
-              ? escapeHtml([clinic.visitTime, clinic.area].filter(Boolean).join(' · ') || 'Day 2 고정 일정에 자동 반영되었습니다.')
-              : '예약한 병원 정보가 없습니다. 병원 정보 입력 또는 확인서 첨부 시 Day 2 고정 일정·동선이 자동 활성화됩니다.'
-          }</p>
-        </div>
-        <div class="input-row">
-          ${
-            clinicMapUrl
-              ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" ${renderMapLinkAttributes({ name: clinic.name || '클리닉', address: clinic.address || '', mapQuery: clinicMapQuery, area: clinic.area || '' })} target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
-              : '<span class="badge badge-clinic">병원 입력 시 일정 연동</span>'
-          }
-          ${
-            clinicConfigured || Boolean(state?.bookingAttachments?.clinic)
-              ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="clinic">🗑️ 병원 지우기</button>'
-              : ''
-          }
-        </div>
       </div>
+    </details>
 
-      ${clinicChecklistHtml}
-      ${renderBookingAttachmentPanel('clinic')}
+    <details class="card card-accordion info-card-accordion" data-section-key="clinic-booking" data-details-key="flight-section-clinic" aria-label="병원 예약 정보" ${clinicOpen ? 'open' : ''}>
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🏥 ${escapeHtml(clinicConfigured ? clinic.name || '병원 예약' : '병원·클리닉 예약 (미입력)')}</div>
+          <div class="info-card-summary-sub">${escapeHtml(clinicSummarySub)}</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge ${clinicConfigured ? 'badge-clinic' : 'badge-amber'}">${clinicConfigured ? '입력됨' : '미입력'}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
+          <div>
+            <strong class="small">${escapeHtml(clinicConfigured ? clinic.address || clinic.area || clinic.name || '병원 정보' : '병원 미입력')}</strong>
+            <p class="small muted" style="margin:2px 0 0;">${escapeHtml(clinicSummarySub)}</p>
+          </div>
+          <div class="input-row">
+            ${
+              clinicMapUrl
+                ? `<a class="btn btn-sm btn-clinic" href="${escapeHtml(clinicMapUrl)}" ${renderMapLinkAttributes({ name: clinic.name || '클리닉', address: clinic.address || '', mapQuery: clinicMapQuery, area: clinic.area || '' })} target="_blank" rel="noopener noreferrer">📍 병원 구글맵</a>`
+                : '<span class="badge badge-clinic">병원 입력 시 일정 연동</span>'
+            }
+            ${
+              clinicConfigured
+                ? `<button type="button" class="btn btn-sm ${isClinicEditing ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-info-edit" data-edit-key="clinic-booking" data-details-key="flight-section-clinic">${isClinicEditing ? '편집 닫기' : '✏️ 수정'}</button>`
+                : ''
+            }
+            ${
+              clinicConfigured || Boolean(state?.bookingAttachments?.clinic)
+                ? '<button type="button" class="btn btn-sm btn-ghost" data-action="open-reset-modal" data-reset-scope="clinic">🗑️ 병원 지우기</button>'
+                : ''
+            }
+          </div>
+        </div>
+        ${clinic.memo ? `<p class="small muted memo-multiline" style="margin:4px 0 8px;">💡 ${escapeHtml(clinic.memo)}</p>` : ''}
 
-      <details class="inline-details" data-details-key="flight-clinic-edit" ${clinicConfigured ? '' : 'open'}>
-        <summary class="inline-details-summary">✏️ 병원 예약 입력 · 후보 지점 선택</summary>
-        <div class="inline-details-body">
+        ${clinicChecklistHtml}
+        ${renderBookingAttachmentPanel('clinic')}
+
+        <div class="info-edit-panel ${!clinicConfigured || isClinicEditing ? '' : 'hidden'}">
           <div class="notice-banner" style="margin:10px 0 12px;">
             <strong>⚠️ 병원 방문 · 냉장 보관 · 국내 반입 필수 확인</strong>
             <ul>${noticeList}</ul>
@@ -5338,8 +5642,8 @@ function renderTransitPassComparisonCard(tripData, currentState) {
             </div>
           </form>
         </div>
-      </details>
-    </section>
+      </div>
+    </details>
   `;
 }
 
@@ -5383,19 +5687,29 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
       : '';
 
   return `
-    <section class="card" data-section-key="checklist-${escapeHtml(groupId)}">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <h2 class="section-title" style="margin:0;">${escapeHtml(title)}</h2>
-        <span class="badge badge-matcha">${doneCount}/${totalCount} (${percent}%)</span>
+    <details class="card card-accordion info-card-accordion" data-section-key="checklist-${escapeHtml(groupId)}" data-details-key="cl-group-${escapeHtml(groupId)}">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">${escapeHtml(title)}</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            part.activeCount > 0 ? `미완료 ${part.activeCount}건 남음 · 펼쳐서 체크` : '모든 준비물 완료됨',
+          )}</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge badge-matcha">${doneCount}/${totalCount} (${percent}%)</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="progress-track" style="margin-bottom:10px;">
+          <div class="progress-fill matcha" style="${renderProgressFillStyle(percent)}"></div>
+        </div>
+        <div class="list-stack">
+          ${activeItemsHtml}
+        </div>
+        ${completedSectionHtml}
       </div>
-      <div class="progress-track" style="margin-bottom:10px;">
-        <div class="progress-fill matcha" style="${renderProgressFillStyle(percent)}"></div>
-      </div>
-      <div class="list-stack">
-        ${activeItemsHtml}
-      </div>
-      ${completedSectionHtml}
-    </section>
+    </details>
   `;
 }
 
@@ -5508,45 +5822,54 @@ function renderLockerMemosSection() {
       `;
 
   return `
-    <section class="card locker-card" id="locker-memos-section" data-section-key="locker-memos" aria-label="동행자 공유 코인라커 메모">
-      <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🔐 코인라커 위치 · 번호 · 비밀번호 (동행 공유)</h2>
-          <p class="small muted" style="margin:2px 0 0;">저장 시 동행자 방에 실시간 공유 · 화면에서는 PIN 기본 가림</p>
+    <details class="card card-accordion info-card-accordion locker-card" id="locker-memos-section" data-section-key="locker-memos" data-details-key="cl-locker" aria-label="동행자 공유 코인라커 메모">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🔐 코인라커 위치 · 번호 · 비밀번호 (동행 공유)</div>
+          <div class="info-card-summary-sub">${escapeHtml(
+            memos.length > 0
+              ? `${memos.length}건 저장됨 · 펼쳐서 위치·PIN 확인 또는 추가`
+              : '저장 시 동행자 방 실시간 공유 · PIN 기본 가림',
+          )}</div>
         </div>
-        <span class="badge badge-accent">${memos.length}건</span>
+        <div class="info-card-summary-right">
+          <span class="badge badge-accent">${memos.length}건</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <form class="form-grid" data-form="locker-memo" style="margin-bottom:12px;">
+          <label class="field-label">
+            라커 위치 (역·출구·층)
+            <input type="text" name="location" class="input" placeholder="예: 난바역 중앙출구 B1 개찰구 앞" required />
+          </label>
+          <label class="field-label">
+            라커 번호
+            <input type="text" name="number" class="input" placeholder="예: A-14" />
+          </label>
+          <label class="field-label">
+            비밀번호 / PIN (선택)
+            <input type="text" name="pin" class="input" placeholder="예: 4829" />
+          </label>
+          <label class="field-label">
+            크기 · 요금 (선택)
+            <input type="text" name="sizeLabel" class="input" placeholder="예: 특대" />
+          </label>
+          <label class="field-label">
+            이용 요금 (JPY)
+            <input type="number" name="feeJpy" class="input" min="0" step="100" placeholder="예: 700" />
+          </label>
+          <label class="field-label" style="grid-column:1 / -1;">
+            추가 메모 (Enter 줄넘김 · Ctrl+Enter 저장)
+            <textarea name="memo" class="input note-textarea" rows="2" placeholder="예: 22시 이후 개찰구 닫힘 주의"></textarea>
+          </label>
+          <div style="display:flex;align-items:flex-end;grid-column:1 / -1;">
+            <button type="submit" class="btn btn-primary" style="width:100%;">+ 코인라커 메모 저장·공유</button>
+          </div>
+        </form>
+        <div class="list-stack">${itemsHtml}</div>
       </div>
-      <form class="form-grid" data-form="locker-memo" style="margin-bottom:12px;">
-        <label class="field-label">
-          라커 위치 (역·출구·층)
-          <input type="text" name="location" class="input" placeholder="예: 난바역 중앙출구 B1 개찰구 앞" required />
-        </label>
-        <label class="field-label">
-          라커 번호
-          <input type="text" name="number" class="input" placeholder="예: A-14" />
-        </label>
-        <label class="field-label">
-          비밀번호 / PIN (선택)
-          <input type="text" name="pin" class="input" placeholder="예: 4829" />
-        </label>
-        <label class="field-label">
-          크기 · 요금 (선택)
-          <input type="text" name="sizeLabel" class="input" placeholder="예: 특대" />
-        </label>
-        <label class="field-label">
-          이용 요금 (JPY)
-          <input type="number" name="feeJpy" class="input" min="0" step="100" placeholder="예: 700" />
-        </label>
-        <label class="field-label" style="grid-column:1 / -1;">
-          추가 메모 (Enter 줄넘김 · Ctrl+Enter 저장)
-          <textarea name="memo" class="input note-textarea" rows="2" placeholder="예: 22시 이후 개찰구 닫힘 주의"></textarea>
-        </label>
-        <div style="display:flex;align-items:flex-end;grid-column:1 / -1;">
-          <button type="submit" class="btn btn-primary" style="width:100%;">+ 코인라커 메모 저장·공유</button>
-        </div>
-      </form>
-      <div class="list-stack">${itemsHtml}</div>
-    </section>
+    </details>
   `;
 }
 
@@ -5705,54 +6028,68 @@ function renderChecklistTab() {
       <p class="small muted" style="margin:4px 0 0;">🔒 출국·귀국 준비물 체크는 내 폰 전용 보관(동행 비공유)이며, 예약·일정·지출·병원 체크는 동행과 함께 공유됩니다.</p>
     </section>
 
-    <section class="card phrase-card-section" id="phrase-translator-section" data-section-key="phrase-translator" aria-label="자주 쓰는 일본어 회화 및 실시간 번역">
-      <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🗣️ 일본어 회화 (${allFormattedPhrases.length}종 · 눌러서 읽기) & 실시간 번역</h2>
-          <p class="small muted" style="margin:2px 0 0;">🔊 읽기로 바로 발음하거나 카드를 눌러 직원에게 큰 글씨를 보여주세요.</p>
-        </div>
-        <span class="badge badge-accent">${travelerCount}명 기준</span>
-      </div>
-      <div class="phrase-filter-bar" role="group" aria-label="회화 상황 필터">${phraseFilterHtml}</div>
-      <div class="phrase-grid">${phraseCardsHtml}</div>
+    ${(() => {
+      const phraseOpen =
+        translatorUiState.isListening ||
+        translatorUiState.status === 'loading' ||
+        translatorUiState.status === 'done' ||
+        translatorUiState.status === 'error';
+      return `
+        <details class="card card-accordion info-card-accordion phrase-card-section" id="phrase-translator-section" data-section-key="phrase-translator" data-details-key="cl-phrase" aria-label="자주 쓰는 일본어 회화 및 실시간 번역" ${phraseOpen ? 'open' : ''}>
+          <summary class="card-accordion-summary info-card-summary">
+            <div class="info-card-summary-main">
+              <div class="info-card-summary-title">🗣️ 일본어 회화 (${allFormattedPhrases.length}종) & 실시간 한↔일 번역</div>
+              <div class="info-card-summary-sub">🔊 음성 읽기·큰 글씨 카드·문장/음성 실시간 번역</div>
+            </div>
+            <div class="info-card-summary-right">
+              <span class="badge badge-accent">${travelerCount}명 기준</span>
+              <span class="info-card-chevron" aria-hidden="true">▾</span>
+            </div>
+          </summary>
+          <div class="card-accordion-body">
+            <div class="phrase-filter-bar" role="group" aria-label="회화 상황 필터">${phraseFilterHtml}</div>
+            <div class="phrase-grid">${phraseCardsHtml}</div>
 
-      <div class="translator-box" aria-label="실시간 한↔일 번역기">
-        <div class="translator-head">
-          <div>
-            <h3 class="section-title" style="margin:0;font-size:1rem;">🌐 실시간 한↔일 번역기</h3>
-            <p class="small muted" style="margin:2px 0 0;">문장 입력·음성 인식으로 바로 번역해 읽어주고 큰 글씨로 띄울 수 있습니다.</p>
+            <div class="translator-box" aria-label="실시간 한↔일 번역기">
+              <div class="translator-head">
+                <div>
+                  <h3 class="section-title" style="margin:0;font-size:1rem;">🌐 실시간 한↔일 번역기</h3>
+                  <p class="small muted" style="margin:2px 0 0;">문장 입력·음성 인식으로 바로 번역해 읽어주고 큰 글씨로 띄울 수 있습니다.</p>
+                </div>
+                <button type="button" class="btn btn-sm btn-soft" data-action="swap-translate-dir">
+                  ${isJaToKo ? '일본어 → 한국어 ⇄' : '한국어 → 일본어 ⇄'}
+                </button>
+              </div>
+              <textarea
+                id="translate-source-input"
+                name="translateSourceText"
+                class="input translator-textarea"
+                rows="2"
+                maxlength="500"
+                placeholder="${isJaToKo ? '예: 領収書と保冷剤をいただけますか？ (Enter 줄넘김 · Ctrl+Enter 번역)' : '예: 뜨거운 물 조금만 더 주실 수 있나요? (Enter 줄넘김 · Ctrl+Enter 번역)'}"
+              >${escapeHtml(translatorUiState.sourceText)}</textarea>
+              <div class="input-row" style="justify-content:space-between;align-items:center;">
+                <div class="translator-actions">
+                  <button type="button" class="btn btn-sm btn-primary" data-action="run-translate" ${translatorUiState.status === 'loading' ? 'disabled' : ''}>
+                    ${translatorUiState.status === 'loading' ? '⏳ 번역 중...' : '🌐 번역하기'}
+                  </button>
+                  <button type="button" class="btn btn-sm ${translatorUiState.isListening ? 'btn-danger' : 'btn-soft'}" data-action="toggle-voice-input">
+                    ${translatorUiState.isListening ? '⏹ 듣기 중지' : '🎤 음성 입력'}
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="clear-translate">지우기</button>
+                </div>
+                <span class="small muted" id="translate-char-count">${translatorUiState.sourceText.length}/500</span>
+              </div>
+              ${translateResultHtml}
+              <div class="translate-external-row" aria-label="외부 실시간 통역 앱 바로가기">
+                <a id="external-papago-link" class="btn btn-sm btn-soft" href="${escapeHtml(extLinks.papagoUrl)}" target="_blank" rel="noopener noreferrer">🦜 파파고에서 열기</a>
+                <a id="external-google-link" class="btn btn-sm btn-soft" href="${escapeHtml(extLinks.googleUrl)}" target="_blank" rel="noopener noreferrer">🔤 구글 번역 열기</a>
+              </div>
+            </div>
           </div>
-          <button type="button" class="btn btn-sm btn-soft" data-action="swap-translate-dir">
-            ${isJaToKo ? '일본어 → 한국어 ⇄' : '한국어 → 일본어 ⇄'}
-          </button>
-        </div>
-        <textarea
-          id="translate-source-input"
-          name="translateSourceText"
-          class="input translator-textarea"
-          rows="2"
-          maxlength="500"
-          placeholder="${isJaToKo ? '예: 領収書と保冷剤をいただけますか？ (Enter 줄넘김 · Ctrl+Enter 번역)' : '예: 뜨거운 물 조금만 더 주실 수 있나요? (Enter 줄넘김 · Ctrl+Enter 번역)'}"
-        >${escapeHtml(translatorUiState.sourceText)}</textarea>
-        <div class="input-row" style="justify-content:space-between;align-items:center;">
-          <div class="translator-actions">
-            <button type="button" class="btn btn-sm btn-primary" data-action="run-translate" ${translatorUiState.status === 'loading' ? 'disabled' : ''}>
-              ${translatorUiState.status === 'loading' ? '⏳ 번역 중...' : '🌐 번역하기'}
-            </button>
-            <button type="button" class="btn btn-sm ${translatorUiState.isListening ? 'btn-danger' : 'btn-soft'}" data-action="toggle-voice-input">
-              ${translatorUiState.isListening ? '⏹ 듣기 중지' : '🎤 음성 입력'}
-            </button>
-            <button type="button" class="btn btn-sm btn-ghost" data-action="clear-translate">지우기</button>
-          </div>
-          <span class="small muted" id="translate-char-count">${translatorUiState.sourceText.length}/500</span>
-        </div>
-        ${translateResultHtml}
-        <div class="translate-external-row" aria-label="외부 실시간 통역 앱 바로가기">
-          <a id="external-papago-link" class="btn btn-sm btn-soft" href="${escapeHtml(extLinks.papagoUrl)}" target="_blank" rel="noopener noreferrer">🦜 파파고에서 열기</a>
-          <a id="external-google-link" class="btn btn-sm btn-soft" href="${escapeHtml(extLinks.googleUrl)}" target="_blank" rel="noopener noreferrer">🔤 구글 번역 열기</a>
-        </div>
-      </div>
-    </section>
+        </details>
+      `;
+    })()}
 
     ${renderLockerMemosSection()}
 
@@ -5832,61 +6169,99 @@ function renderChecklistTab() {
       </div>
     </details>
 
-    <details class="card card-accordion trip-settings-card" data-details-key="cl-settings" aria-label="여행 기본 설정 및 동행자 이름">
-      <summary class="card-accordion-summary">
-        <span>⚙️ 여행 설정 · 동행자 프리셋 (${travelerCount}명 · 100엔=${ratePer100}원${Number(state.settings.flightCostKrw || 0) > 0 ? ` · 항공 ${formatKrw(state.settings.flightCostKrw)}` : ''})</span>
-        ${renderStorageBadge()}
-      </summary>
-      <div class="card-accordion-body">
-        <p class="small muted" style="margin:0 0 10px;">동행자 이름을 저장하면 예산·정산 1탭 선택과 최소 송금 계산에 바로 반영됩니다.</p>
-        <form class="form-grid" data-form="integrated-settings">
-          ${renderFormDraftNoticeHtml('integrated-settings')}
-          <label class="field-label">
-            출발일 (Day 1)
-            <input type="date" name="startDate" class="input" value="${escapeHtml(state.tripPeriod?.startDate || '')}" />
-          </label>
-          <label class="field-label">
-            귀국일 (Day 3)
-            <input type="date" name="endDate" class="input" value="${escapeHtml(state.tripPeriod?.endDate || '')}" />
-          </label>
-          <label class="field-label">
-            여행 인원 (명)
-            <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${travelerCount}" required />
-          </label>
-          <label class="field-label">
-            100엔당 원화 (KRW)
-            <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
-          </label>
-          ${renderBudgetEditorSection('integrated-settings', {
-            travelerCount,
-            krwPer100: ratePer100,
-            totalBudgetJpy: state.settings.totalBudgetJpy,
-            totalBudgetKrw: state.settings.totalBudgetKrw,
-          })}
-          ${renderFlightCostEditorSection('integrated-settings', {
-            travelerCount,
-            krwPer100: ratePer100,
-            flightCostKrw: state.settings.flightCostKrw,
-          })}
-          <label class="field-label">
-            동행자 1
-            <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
-          </label>
-          <label class="field-label">
-            동행자 2
-            <input type="text" name="companion2" class="input" placeholder="예: 민수" value="${escapeHtml(companions[1] || '')}" />
-          </label>
-          <label class="field-label">
-            동행자 3
-            <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
-          </label>
-          <div class="input-row" style="grid-column:1 / -1;justify-content:space-between;">
-            <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 시작 설정 다시 보기</button>
-            <button type="submit" class="btn btn-primary">설정 저장</button>
+    ${(() => {
+      const clSettingsConfigured =
+        hasConfiguredTripPeriod(state) ||
+        Number(state.settings.totalBudgetJpy || 0) > 0 ||
+        Number(state.settings.totalBudgetKrw || 0) > 0 ||
+        Number(state.settings.flightCostKrw || 0) > 0 ||
+        companions.length > 0;
+      const isIntegratedEditing = isInfoSectionEditing('integrated-settings', ['integrated-settings']);
+      const periodText = hasConfiguredTripPeriod(state) ? formatHeaderPeriodLabel(state.tripPeriod) : '미입력';
+      const budgetText =
+        Number(state.settings.totalBudgetKrw || 0) > 0
+          ? formatKrw(state.settings.totalBudgetKrw)
+          : Number(state.settings.totalBudgetJpy || 0) > 0
+            ? formatJpy(state.settings.totalBudgetJpy)
+            : '미입력';
+      const flightText = Number(state.settings.flightCostKrw || 0) > 0 ? formatKrw(state.settings.flightCostKrw) : '미입력';
+      return `
+        <details class="card card-accordion trip-settings-card" data-details-key="cl-settings" aria-label="여행 기본 설정 및 동행자 이름">
+          <summary class="card-accordion-summary">
+            <span>⚙️ 여행 설정 · 동행자 프리셋 (${travelerCount}명 · 100엔=${ratePer100}원${Number(state.settings.flightCostKrw || 0) > 0 ? ` · 항공 ${formatKrw(state.settings.flightCostKrw)}` : ''})</span>
+            ${renderStorageBadge()}
+          </summary>
+          <div class="card-accordion-body">
+            ${
+              clSettingsConfigured
+                ? `
+                  <div class="info-summary-kv">
+                    <div><span class="small muted">여행 기간</span><strong>${escapeHtml(periodText)}</strong></div>
+                    <div><span class="small muted">인원·환율</span><strong>${travelerCount}명 · 100엔 = ${ratePer100}원</strong></div>
+                    <div><span class="small muted">예산 · 항공</span><strong>${escapeHtml(budgetText)} · ${escapeHtml(flightText)}</strong></div>
+                    <div><span class="small muted">동행자</span><strong>${escapeHtml(companions.length > 0 ? companions.join(', ') : '미입력')}</strong></div>
+                  </div>
+                  <div class="input-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 시작 설정 다시 보기</button>
+                    <button type="button" class="btn btn-sm ${isIntegratedEditing ? 'btn-ghost' : 'btn-soft'}" data-action="toggle-info-edit" data-edit-key="integrated-settings" data-details-key="cl-settings">
+                      ${isIntegratedEditing ? '편집 닫기' : '✏️ 설정 수정'}
+                    </button>
+                  </div>
+                `
+                : '<p class="small muted" style="margin:0 0 10px;">동행자 이름을 저장하면 예산·정산 1탭 선택과 최소 송금 계산에 바로 반영됩니다.</p>'
+            }
+            <div class="info-edit-panel ${!clSettingsConfigured || isIntegratedEditing ? '' : 'hidden'}">
+              <form class="form-grid" data-form="integrated-settings">
+                ${renderFormDraftNoticeHtml('integrated-settings')}
+                <label class="field-label">
+                  출발일 (Day 1)
+                  <input type="date" name="startDate" class="input" value="${escapeHtml(state.tripPeriod?.startDate || '')}" />
+                </label>
+                <label class="field-label">
+                  귀국일 (Day 3)
+                  <input type="date" name="endDate" class="input" value="${escapeHtml(state.tripPeriod?.endDate || '')}" />
+                </label>
+                <label class="field-label">
+                  여행 인원 (명)
+                  <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${travelerCount}" required />
+                </label>
+                <label class="field-label">
+                  100엔당 원화 (KRW)
+                  <input type="number" name="krwPer100" class="input" min="100" step="1" value="${ratePer100}" required />
+                </label>
+                ${renderBudgetEditorSection('integrated-settings', {
+                  travelerCount,
+                  krwPer100: ratePer100,
+                  totalBudgetJpy: state.settings.totalBudgetJpy,
+                  totalBudgetKrw: state.settings.totalBudgetKrw,
+                })}
+                ${renderFlightCostEditorSection('integrated-settings', {
+                  travelerCount,
+                  krwPer100: ratePer100,
+                  flightCostKrw: state.settings.flightCostKrw,
+                })}
+                <label class="field-label">
+                  동행자 1
+                  <input type="text" name="companion1" class="input" placeholder="예: 병민" value="${escapeHtml(companions[0] || '')}" />
+                </label>
+                <label class="field-label">
+                  동행자 2
+                  <input type="text" name="companion2" class="input" placeholder="예: 민수" value="${escapeHtml(companions[1] || '')}" />
+                </label>
+                <label class="field-label">
+                  동행자 3
+                  <input type="text" name="companion3" class="input" placeholder="예: 준호" value="${escapeHtml(companions[2] || '')}" />
+                </label>
+                <div class="input-row" style="grid-column:1 / -1;justify-content:space-between;">
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="reopen-quick-guide">👋 빠른 시작 설정 다시 보기</button>
+                  <button type="submit" class="btn btn-primary">설정 저장</button>
+                </div>
+              </form>
+            </div>
           </div>
-        </form>
-      </div>
-    </details>
+        </details>
+      `;
+    })()}
 
     <details class="card card-accordion" data-details-key="cl-backup">
       <summary class="card-accordion-summary">
@@ -7480,14 +7855,18 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-locker-memos') {
+    pendingOpenDetailsKeys.add('cl-locker');
     if (state.activeTab !== 'checklist') {
       state = setActiveTab(state, 'checklist');
       profileStore.saveActiveState(state);
       render();
     }
     const section = document.getElementById('locker-memos-section');
-    if (section && typeof section.scrollIntoView === 'function') {
-      section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    if (section) {
+      if ('open' in section) section.open = true;
+      if (typeof section.scrollIntoView === 'function') {
+        section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+      }
     }
     return;
   }
@@ -7951,6 +8330,11 @@ document.addEventListener('click', (event) => {
     const targetSelector = actionEl.dataset.target || '';
     const targetEl = targetSelector ? document.querySelector(targetSelector) : null;
     if (targetEl) {
+      let parentDetails = targetEl.closest('details');
+      while (parentDetails) {
+        parentDetails.open = true;
+        parentDetails = parentDetails.parentElement?.closest('details') || null;
+      }
       if (typeof targetEl.scrollIntoView === 'function') {
         targetEl.scrollIntoView({
           behavior: prefersReducedMotion() ? 'auto' : 'smooth',
@@ -7973,7 +8357,11 @@ document.addEventListener('click', (event) => {
     if (!ATTACHMENT_SLOTS.includes(slot)) return;
     const pasteDetails = mainEl?.querySelector(`details[data-details-key="paste-parse-${slot}"]`);
     if (pasteDetails) {
-      pasteDetails.open = true;
+      let currentDetails = pasteDetails;
+      while (currentDetails) {
+        currentDetails.open = true;
+        currentDetails = currentDetails.parentElement?.closest('details') || null;
+      }
       const ta = pasteDetails.querySelector('textarea[name="rawText"]');
       if (ta) {
         if (typeof ta.scrollIntoView === 'function') {
@@ -8469,14 +8857,18 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-phrase-translator') {
+    pendingOpenDetailsKeys.add('cl-phrase');
     if (state.activeTab !== 'checklist') {
       state = setActiveTab(state, 'checklist');
       profileStore.saveActiveState(state);
       render();
     }
     const section = document.getElementById('phrase-translator-section');
-    if (section && typeof section.scrollIntoView === 'function') {
-      section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    if (section) {
+      if ('open' in section) section.open = true;
+      if (typeof section.scrollIntoView === 'function') {
+        section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+      }
     }
     return;
   }
@@ -8727,6 +9119,24 @@ document.addEventListener('click', (event) => {
 
   if (action === 'toggle-secret-edit') {
     showSecretEditForm = !showSecretEditForm;
+    pendingOpenDetailsKeys.add('flight-section-secrets');
+    render();
+    return;
+  }
+
+  if (action === 'toggle-info-edit') {
+    const editKey = actionEl.dataset.editKey || '';
+    const detailsKey = actionEl.dataset.detailsKey || '';
+    if (editKey) {
+      if (editingInfoSections.has(editKey)) {
+        editingInfoSections.delete(editKey);
+      } else {
+        editingInfoSections.add(editKey);
+      }
+    }
+    if (detailsKey) {
+      pendingOpenDetailsKeys.add(detailsKey);
+    }
     render();
     return;
   }
@@ -8905,6 +9315,8 @@ document.addEventListener('click', (event) => {
       );
       wizardPassengerExtraRows = 0;
       showSecretEditForm = false;
+      editingInfoSections.delete('flight-booking');
+      editingInfoSections.delete('flight-cost');
       syncOverlayHistoryGuard();
       let nextState = clearFlightBookingInfo(state);
       if (!hasUserTripPlan(nextState)) {
@@ -8925,6 +9337,7 @@ document.addEventListener('click', (event) => {
         imageViewerZoomed = false;
         renderImageViewerModal();
       }
+      editingInfoSections.delete('accommodation');
       syncOverlayHistoryGuard();
       let nextState = clearAccommodationInfo(state);
       if (!hasUserTripPlan(nextState)) {
@@ -8945,6 +9358,7 @@ document.addEventListener('click', (event) => {
         imageViewerZoomed = false;
         renderImageViewerModal();
       }
+      editingInfoSections.delete('clinic-booking');
       syncOverlayHistoryGuard();
       let nextState = clearClinicBookingInfo(state);
       if (!hasUserTripPlan(nextState)) {
@@ -8959,6 +9373,8 @@ document.addEventListener('click', (event) => {
         ['basic-info-sheet', 'quick-onboarding', 'integrated-settings', 'budget-settings'],
         activeProfileId,
       );
+      editingInfoSections.delete('budget-settings');
+      editingInfoSections.delete('integrated-settings');
       syncOverlayHistoryGuard();
       commitState(clearTripBasicInfo(state), '여행 기간·예산·항공권 금액·동행자 이름을 비웠습니다.');
       if (basicInfoSheetOpen) {
@@ -8985,6 +9401,8 @@ document.addEventListener('click', (event) => {
       }
       wizardPassengerExtraRows = 0;
       showSecretEditForm = false;
+      editingInfoSections.delete('flight-booking');
+      editingInfoSections.delete('flight-cost');
       syncOverlayHistoryGuard();
       let nextState = resetBookingsOnly(state);
       if (!hasUserTripPlan(nextState)) {
@@ -9031,6 +9449,7 @@ document.addEventListener('click', (event) => {
       .then(() => attachmentStore.pruneOrphans(validProfileIds))
       .catch(() => {});
     showSecretEditForm = false;
+    editingInfoSections.clear();
     pendingScrollAnchorSelector = null;
     dirtyDraftFormKeys.clear();
     bookingDraftStore.clearAllDrafts(activeProfileId);
@@ -9274,6 +9693,7 @@ document.addEventListener('submit', (event) => {
   if (formType === 'flight-cost') {
     const flightConv = syncFlightCostFormInputs(form);
     const flightCostKrw = flightConv ? flightConv.totalKrw : Number(formData.get('flightCostKrw'));
+    editingInfoSections.delete('flight-cost');
     clearBookingFormDrafts(['flight-cost']);
     commitState(
       updateSettings(state, { flightCostKrw }),
@@ -9293,6 +9713,7 @@ document.addEventListener('submit', (event) => {
     const flightConv = syncFlightCostFormInputs(form);
     const flightCostKrw = flightConv ? flightConv.totalKrw : undefined;
     const exchangeRate = Number.isFinite(krwPer100) && krwPer100 > 0 ? krwPer100 / 100 : state.settings.exchangeRate;
+    editingInfoSections.delete('budget-settings');
     clearBookingFormDrafts(['budget-settings', 'basic-info-sheet']);
     commitState(
       updateSettings(state, { exchangeRate, totalBudgetJpy, totalBudgetKrw, travelerCount, flightCostKrw }),
@@ -9346,6 +9767,7 @@ document.addEventListener('submit', (event) => {
       syncOverlayHistoryGuard();
       restoreOverlayFocus('basic-info');
     } else {
+      editingInfoSections.delete('integrated-settings');
       commitState(nextState, '여행 설정 및 동행자 이름을 저장했습니다.');
     }
     return;
@@ -9481,6 +9903,7 @@ document.addEventListener('submit', (event) => {
       inboundDepTime: String(formData.get('inboundDepTime') || ''),
       inboundArrTime: String(formData.get('inboundArrTime') || ''),
     });
+    editingInfoSections.delete('flight-booking');
     clearBookingFormDrafts(['flight-booking-edit', 'wizard-flight-setup']);
     const dest = resolveTripDestination(nextState);
     commitState(nextState, `✈️ 항공편을 저장해 ${dest.cityLabel} 일정을 자동 갱신했습니다.`);
@@ -9537,6 +9960,7 @@ document.addEventListener('submit', (event) => {
         });
       }
     }
+    editingInfoSections.delete('accommodation');
     clearBookingFormDrafts(['accommodation']);
     commitState(nextState, '숙소 정보를 저장해 일정·동선에 반영했습니다.');
     return;
@@ -9558,6 +9982,7 @@ document.addEventListener('submit', (event) => {
         nextState = applyParsedClinicBooking(nextState, { visitDate: hint.visitDate });
       }
     }
+    editingInfoSections.delete('clinic-booking');
     clearBookingFormDrafts(['clinic-booking']);
     commitState(nextState, '병원 예약 정보를 저장해 일정·동선에 반영했습니다.');
     return;

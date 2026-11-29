@@ -138,6 +138,17 @@ a {
   flex-wrap: wrap;
 }
 
+.schedule-top-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 4px;
+}
+
+.schedule-top-summary .header-chips {
+  margin-top: 8px;
+}
+
 .stat-chip {
   display: inline-flex;
   align-items: center;
@@ -3501,6 +3512,19 @@ body.is-drag-scroll-locked {
   overflow: hidden;
 }
 
+details.card-accordion {
+  display: block;
+}
+
+.budget-diagnosis-card > .card-accordion-body,
+.taxfree-card > .card-accordion-body,
+.yen-wallet-card > .card-accordion-body,
+.phrase-card-section > .card-accordion-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .card-accordion-summary {
   padding: 14px 16px;
   min-height: 48px;
@@ -3520,6 +3544,91 @@ body.is-drag-scroll-locked {
 
 .card-accordion-body {
   padding: 0 16px 16px;
+}
+
+.info-card-summary {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.info-card-summary-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.info-card-summary-title {
+  font-size: 0.98rem;
+  font-weight: 800;
+  line-height: 1.3;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.info-card-summary-sub {
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  line-height: 1.35;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.info-card-summary-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.info-card-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+}
+
+details[open] > .info-card-summary .info-card-chevron {
+  transform: rotate(180deg);
+}
+
+.info-summary-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  margin-bottom: 10px;
+}
+
+.info-summary-kv > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.info-summary-kv strong {
+  font-size: 0.88rem;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.info-edit-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.info-edit-panel.hidden {
+  display: none;
 }
 
 .inline-details {
