@@ -9253,6 +9253,10 @@ export const BOOKING_DRAFT_FORM_TYPES = Object.freeze([
   'accommodation',
   'clinic-booking',
   'flight-cost',
+  'basic-info-sheet',
+  'quick-onboarding',
+  'integrated-settings',
+  'budget-settings',
 ]);
 
 export function resolveBookingFormDraftKey(formType, slot = '') {

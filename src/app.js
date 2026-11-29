@@ -385,6 +385,8 @@ syncUiState = {
   hasPending: false,
 };
 
+const appShellEl = document.querySelector('.app-shell');
+const appHeaderEl = document.getElementById('app-header') || document.querySelector('.app-header');
 const mainEl = document.getElementById('app-main');
 const headerEyebrowEl = document.getElementById('header-eyebrow');
 const headerChipsEl = document.getElementById('header-chips');
@@ -863,9 +865,21 @@ function clearBookingFormDrafts(formKeys = [], profileId = getActiveDraftProfile
   bookingDraftStore.clearDrafts(profileId, list);
 }
 
+function isUserActivelyEditingForm() {
+  if (basicInfoSheetOpen || dirtyDraftFormKeys.size > 0) return true;
+  if (typeof document !== 'undefined') {
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function flushVisibleBookingFormDrafts() {
-  if (!mainEl || dirtyDraftFormKeys.size === 0) return;
-  for (const formEl of mainEl.querySelectorAll('form[data-form]')) {
+  const scopeEl = typeof document !== 'undefined' ? document : mainEl;
+  if (!scopeEl || dirtyDraftFormKeys.size === 0) return;
+  for (const formEl of scopeEl.querySelectorAll('form[data-form]')) {
     const draftKey = getFormDraftKeyForElement(formEl);
     if (!draftKey || !dirtyDraftFormKeys.has(draftKey)) continue;
     saveBookingFormDraftFromElement(formEl);
@@ -888,7 +902,10 @@ function hydrateBookingFormDraftsInDom(rootEl) {
       targetEl.value = String(val ?? '');
       restoredAny = true;
     }
-    if (draftKey === 'flight-cost') {
+    if (formEl.querySelector('[data-budget-editor]')) {
+      syncBudgetEditorFormInputs(formEl);
+    }
+    if (draftKey === 'flight-cost' || formEl.querySelector('[data-flight-cost-editor]')) {
       syncFlightCostFormInputs(formEl);
     }
     if (restoredAny) {
@@ -3052,6 +3069,7 @@ function renderQuickOnboardingCard(summaryData) {
         <span class="badge badge-clinic">${escapeHtml(clinicBadgeLabel)}</span>
       </div>
       <form class="form-grid" data-form="quick-onboarding" style="margin-top:10px;">
+        ${renderFormDraftNoticeHtml('quick-onboarding')}
         <label class="field-label">
           출발일 (Day 1)
           <input type="date" name="startDate" class="input" value="${escapeHtml(periodVal.startDate || '')}" />
@@ -4304,6 +4322,7 @@ function renderBudgetTab(summary) {
     <section class="card">
       <h2 class="section-title">인원 · 환율 · 총 환전금액 · 총 원화 금액 · 항공권 설정</h2>
       <form class="form-grid" data-form="budget-settings">
+        ${renderFormDraftNoticeHtml('budget-settings')}
         <label class="field-label">
           여행 인원 (명)
           <input type="number" name="travelerCount" class="input" min="1" max="12" step="1" value="${count}" required />
@@ -5821,6 +5840,7 @@ function renderChecklistTab() {
       <div class="card-accordion-body">
         <p class="small muted" style="margin:0 0 10px;">동행자 이름을 저장하면 예산·정산 1탭 선택과 최소 송금 계산에 바로 반영됩니다.</p>
         <form class="form-grid" data-form="integrated-settings">
+          ${renderFormDraftNoticeHtml('integrated-settings')}
           <label class="field-label">
             출발일 (Day 1)
             <input type="date" name="startDate" class="input" value="${escapeHtml(state.tripPeriod?.startDate || '')}" />
@@ -6187,7 +6207,7 @@ function renderResetConfirmModal() {
   }
 }
 
-function renderBasicInfoSheet() {
+function renderBasicInfoSheet({ force = false } = {}) {
   if (!basicInfoSheetEl || !basicInfoSheetBodyEl) return;
   if (!basicInfoSheetOpen) {
     basicInfoSheetEl.classList.add('hidden');
@@ -6195,6 +6215,7 @@ function renderBasicInfoSheet() {
     return;
   }
   const wasHidden = basicInfoSheetEl.classList.contains('hidden');
+  if (!wasHidden && !force) return;
 
   const count = Number(state.settings.travelerCount || 3);
   const ratePer100 = Math.round(Number(state.settings.exchangeRate || 9.2) * 100);
@@ -6204,6 +6225,7 @@ function renderBasicInfoSheet() {
   basicInfoSheetBodyEl.innerHTML = `
     <p class="small muted" style="margin:0;">여행 기간·인원·환율·예산·항공권 금액·동행자 이름을 변경하면 모든 탭에 즉시 반영됩니다.</p>
     <form class="form-grid" data-form="basic-info-sheet">
+      ${renderFormDraftNoticeHtml('basic-info-sheet')}
       <label class="field-label">
         출발일 (Day 1)
         <input type="date" name="startDate" class="input" value="${escapeHtml(periodVal.startDate || '')}" />
@@ -6260,6 +6282,7 @@ function renderBasicInfoSheet() {
   `;
   basicInfoSheetEl.classList.remove('hidden');
   basicInfoSheetEl.setAttribute('aria-hidden', 'false');
+  hydrateBookingFormDraftsInDom(basicInfoSheetBodyEl);
   if (wasHidden) {
     focusDialogPanel(basicInfoSheetEl);
   }
@@ -7022,6 +7045,14 @@ function render() {
     renderHeaderChips(summary);
     renderProfileBar();
     renderNav();
+    const showBottomAppHeader = !['schedule', 'budget', 'flight'].includes(state.activeTab);
+    if (appShellEl) {
+      appShellEl.dataset.activeTab = showBottomAppHeader ? 'checklist' : state.activeTab;
+    }
+    if (appHeaderEl) {
+      appHeaderEl.classList.toggle('hidden', !showBottomAppHeader);
+      appHeaderEl.setAttribute('aria-hidden', showBottomAppHeader ? 'false' : 'true');
+    }
 
     const hasSkeleton = Boolean(mainEl.querySelector('.boot-skeleton'));
     const isSameTab = !hasSkeleton && lastRenderedTab === state.activeTab;
@@ -7048,6 +7079,7 @@ function render() {
       renderOfflineStatusBanner() +
       renderInAppBrowserBanner() +
       renderStorageStatusBanner();
+    flushVisibleBookingFormDrafts();
     if (state.activeTab === 'schedule') {
       mainEl.innerHTML = bannerHtml + renderScheduleTab(summary);
     } else if (state.activeTab === 'budget') {
@@ -7792,7 +7824,11 @@ document.addEventListener('click', (event) => {
       if (draftKey === 'wizard-flight-setup') {
         wizardPassengerExtraRows = 0;
       }
-      render();
+      if (draftKey === 'basic-info-sheet') {
+        renderBasicInfoSheet({ force: true });
+      } else {
+        render();
+      }
       showToast('임시저장 입력 내용을 비우고 저장된 값으로 되돌렸습니다.');
     }
     return;
@@ -8919,8 +8955,15 @@ document.addEventListener('click', (event) => {
       return;
     }
     if (scope === 'basic-info') {
+      clearBookingFormDrafts(
+        ['basic-info-sheet', 'quick-onboarding', 'integrated-settings', 'budget-settings'],
+        activeProfileId,
+      );
       syncOverlayHistoryGuard();
       commitState(clearTripBasicInfo(state), '여행 기간·예산·항공권 금액·동행자 이름을 비웠습니다.');
+      if (basicInfoSheetOpen) {
+        renderBasicInfoSheet({ force: true });
+      }
       restoreOverlayFocus('reset');
       return;
     }
@@ -9250,6 +9293,7 @@ document.addEventListener('submit', (event) => {
     const flightConv = syncFlightCostFormInputs(form);
     const flightCostKrw = flightConv ? flightConv.totalKrw : undefined;
     const exchangeRate = Number.isFinite(krwPer100) && krwPer100 > 0 ? krwPer100 / 100 : state.settings.exchangeRate;
+    clearBookingFormDrafts(['budget-settings', 'basic-info-sheet']);
     commitState(
       updateSettings(state, { exchangeRate, totalBudgetJpy, totalBudgetKrw, travelerCount, flightCostKrw }),
       '인원·환율·환전 금액·전체 예산·항공권 설정을 저장했습니다.',
@@ -9287,6 +9331,12 @@ document.addEventListener('submit', (event) => {
         endDate: String(formData.get('endDate') || ''),
       });
     }
+    clearBookingFormDrafts([
+      'basic-info-sheet',
+      'quick-onboarding',
+      'integrated-settings',
+      'budget-settings',
+    ]);
     if (formType === 'quick-onboarding') {
       nextState = dismissQuickGuide(nextState, true);
       commitState(nextState, '여행 기본 설정을 저장하고 시작합니다!');
@@ -10329,6 +10379,11 @@ if (typeof window !== 'undefined') {
     if (typeof navigator.serviceWorker.addEventListener === 'function') {
       navigator.serviceWorker.addEventListener('controllerchange', () => {
         if (!hadExistingController || swReloadedOnce) return;
+        flushVisibleBookingFormDrafts();
+        if (isUserActivelyEditingForm()) {
+          showToast('✨ 새 버전이 준비되었습니다. 입력을 저장한 뒤 새로고침하면 적용됩니다.');
+          return;
+        }
         swReloadedOnce = true;
         window.location.reload();
       });

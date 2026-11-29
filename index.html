@@ -97,25 +97,6 @@
   </head>
   <body>
     <div class="app-shell">
-      <header class="app-header">
-        <div class="header-top">
-          <div>
-            <p class="header-eyebrow" id="header-eyebrow">항공권 입력 전 · 여행지 미설정</p>
-            <h1 class="header-title">일본 여행 가이드</h1>
-          </div>
-          <div class="header-right">
-            <div class="header-actions">
-              <button type="button" class="btn btn-sm btn-soft header-vjw-btn" data-action="open-vjw-modal">🪪 VJW QR</button>
-              <button type="button" class="btn btn-sm btn-soft header-phrase-btn" data-action="open-phrase-translator">🗣️ 회화·번역</button>
-              <button type="button" class="btn btn-sm btn-soft header-settings-btn" data-action="open-basic-info-sheet">⚙️ 기본정보</button>
-              <button type="button" class="btn btn-sm btn-soft share-link-btn" data-action="copy-page-link">🔗 링크 복사</button>
-            </div>
-            <div class="header-chips" id="header-chips" aria-live="polite"></div>
-          </div>
-        </div>
-        <div class="profile-bar" id="profile-bar" aria-label="사람별 기록 전환"></div>
-      </header>
-
       <nav class="top-nav" aria-label="주요 메뉴">
         <a href="#schedule" class="nav-btn" data-tab="schedule">
           <span class="nav-icon" aria-hidden="true">🍜</span>
@@ -162,6 +143,25 @@
           </section>
         </div>
       </main>
+
+      <header id="app-header" class="app-header hidden" aria-hidden="true">
+        <div class="header-top">
+          <div>
+            <p class="header-eyebrow" id="header-eyebrow">항공권 입력 전 · 여행지 미설정</p>
+            <h1 class="header-title">일본 여행 가이드</h1>
+          </div>
+          <div class="header-right">
+            <div class="header-actions">
+              <button type="button" class="btn btn-sm btn-soft header-vjw-btn" data-action="open-vjw-modal">🪪 VJW QR</button>
+              <button type="button" class="btn btn-sm btn-soft header-phrase-btn" data-action="open-phrase-translator">🗣️ 회화·번역</button>
+              <button type="button" class="btn btn-sm btn-soft header-settings-btn" data-action="open-basic-info-sheet">⚙️ 기본정보</button>
+              <button type="button" class="btn btn-sm btn-soft share-link-btn" data-action="copy-page-link">🔗 링크 복사</button>
+            </div>
+            <div class="header-chips" id="header-chips" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="profile-bar" id="profile-bar" aria-label="사람별 기록 전환"></div>
+      </header>
       <script>
         (function () {
           var appMain = document.getElementById('app-main');

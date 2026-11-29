@@ -74,8 +74,16 @@ a {
 .app-header {
   position: static;
   background: var(--bg);
-  border-bottom: 1px solid var(--border);
-  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  padding: 14px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+}
+
+.app-header.hidden {
+  display: none;
+}
+
+.app-shell[data-active-tab="checklist"] .app-main {
+  padding-bottom: 14px;
 }
 
 .header-top {
@@ -883,7 +891,7 @@ a {
   border-bottom: 1px solid var(--border);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  padding: 6px 8px;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 6px;
   gap: 4px;
 }
 
@@ -1535,7 +1543,7 @@ a {
 
 @media (max-width: 400px) {
   .app-header {
-    padding: 10px 12px;
+    padding: 12px 12px calc(22px + env(safe-area-inset-bottom, 0px));
   }
 
   .app-main {
