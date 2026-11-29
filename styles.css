@@ -1,25 +1,29 @@
 :root {
-  --bg: #faf7f2;
+  --bg: #f6f7fb;
   --surface: #ffffff;
-  --surface-muted: #f3ede3;
-  --border: #e6dccf;
-  --text: #1c1917;
-  --text-muted: #57534e;
-  --accent: #d94e28;
-  --accent-dark: #b93b1a;
-  --accent-soft: #fdece6;
-  --matcha: #1f7a5a;
-  --matcha-soft: #e6f4ee;
-  --clinic: #0f766e;
-  --clinic-soft: #e6f6f4;
-  --amber: #b45309;
-  --amber-soft: #fef3c7;
-  --danger: #b91c1c;
+  --surface-muted: #f2f3fb;
+  --border: #e5e7f3;
+  --text: #181a2a;
+  --text-muted: #646982;
+  --accent: #5e5ce6;
+  --accent-dark: #4b47d6;
+  --accent-gradient: linear-gradient(135deg, #6366f1 0%, #7b5cf5 100%);
+  --accent-soft: #eef0ff;
+  --coral: #ef5366;
+  --coral-soft: #ffecef;
+  --matcha: #14b88a;
+  --matcha-dark: #0e966f;
+  --matcha-soft: #e2f7f0;
+  --clinic: #0ea5a4;
+  --clinic-soft: #e6f7f7;
+  --amber: #d97706;
+  --amber-soft: #fff5db;
+  --danger: #dc2626;
   --danger-soft: #fee2e2;
-  --shadow-sm: 0 2px 8px rgba(28, 25, 23, 0.06);
-  --shadow-md: 0 8px 24px rgba(28, 25, 23, 0.1);
-  --radius-md: 14px;
-  --radius-lg: 18px;
+  --shadow-sm: 0 4px 14px rgba(30, 35, 72, 0.05);
+  --shadow-md: 0 10px 26px rgba(94, 92, 230, 0.12);
+  --radius-md: 15px;
+  --radius-lg: 20px;
 }
 
 *,
@@ -261,13 +265,14 @@ a {
 }
 
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-gradient);
+  border-color: transparent;
   color: #ffffff;
+  box-shadow: 0 6px 16px rgba(99, 102, 241, 0.26);
 }
 
 .btn-primary:hover {
-  background: var(--accent-dark);
+  filter: brightness(0.96);
 }
 
 .btn-matcha {
@@ -284,7 +289,7 @@ a {
 
 .btn-soft {
   background: var(--accent-soft);
-  border-color: #f9cbbd;
+  border-color: #dce0ff;
   color: var(--accent-dark);
 }
 
@@ -302,8 +307,8 @@ a {
 
 /* Now Hero Card */
 .now-card {
-  background: linear-gradient(135deg, #fff6f2 0%, #ffffff 70%);
-  border: 2px solid #f4b6a3;
+  background: linear-gradient(180deg, #f8f9ff 0%, #ffffff 65%);
+  border: 1.5px solid #dfe3ff;
   border-radius: var(--radius-lg);
   padding: 18px;
   box-shadow: var(--shadow-md);
@@ -323,7 +328,7 @@ a {
   gap: 6px;
   padding: 5px 12px;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--coral);
   color: #ffffff;
   font-size: 0.84rem;
   font-weight: 800;
@@ -368,9 +373,10 @@ a {
 }
 
 .day-tab.active {
-  background: var(--text);
-  border-color: var(--text);
+  background: var(--accent-gradient);
+  border-color: transparent;
   color: #ffffff;
+  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.24);
 }
 
 .day-tab-title {
@@ -994,7 +1000,7 @@ a {
   width: 44px;
   height: 5px;
   border-radius: 999px;
-  background: #d6c8b6;
+  background: #d5d9ef;
   margin: 0 auto;
 }
 
@@ -1036,7 +1042,7 @@ a {
 
 .planb-card.is-selected {
   border: 2px solid var(--accent);
-  background: #fff9f7;
+  background: #f7f8ff;
 }
 
 /* Toast */
@@ -1305,8 +1311,8 @@ a {
 }
 
 .food-cat-chip.is-active {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-gradient);
+  border-color: transparent;
   color: #ffffff;
 }
 
@@ -4803,4 +4809,355 @@ summary:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+/* =====================================================
+   3번 시안: 사진 카드 중심 매거진형 (라벤더-인디고 & 플로팅 배지)
+   ===================================================== */
+
+.magazine-card-media {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #e9ecf8;
+  margin-bottom: 10px;
+}
+
+.magazine-card-media.is-hero {
+  aspect-ratio: 16 / 9;
+}
+
+.magazine-card-media.is-spot {
+  aspect-ratio: 16 / 7.5;
+}
+
+.magazine-card-media.is-reco {
+  aspect-ratio: 16 / 8;
+}
+
+.magazine-card-media.is-acc {
+  aspect-ratio: 16 / 8;
+}
+
+.magazine-card-media.is-reco-split,
+.magazine-card-media.is-planb-thumb {
+  width: 108px;
+  height: 92px;
+  flex-shrink: 0;
+  margin-bottom: 0;
+  border-radius: 14px;
+}
+
+@media (max-width: 380px) {
+  .magazine-card-media.is-reco-split,
+  .magazine-card-media.is-planb-thumb {
+    width: 94px;
+    height: 82px;
+  }
+}
+
+img.magazine-photo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.magazine-media-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.06) 38%, rgba(15, 23, 42, 0.62) 100%);
+  pointer-events: none;
+}
+
+.magazine-media-top-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  max-width: calc(100% - 16px);
+  pointer-events: none;
+}
+
+.media-float-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #ffffff;
+  background: var(--accent);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.24);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.media-float-pill.is-coral {
+  background: var(--coral);
+}
+
+.media-float-pill.is-mint {
+  background: var(--matcha);
+}
+
+.media-float-pill.is-indigo {
+  background: var(--accent);
+}
+
+.magazine-media-overlay {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 8px;
+  z-index: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  max-width: calc(100% - 20px);
+  pointer-events: none;
+}
+
+.magazine-media-eyebrow {
+  display: inline-block;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(24, 26, 42, 0.74);
+  color: #ffffff;
+  font-size: 0.74rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(4px);
+}
+
+.now-card.is-magazine,
+.spot-card.is-magazine,
+.nearby-reco-item.is-magazine {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  background: #ffffff;
+  border-color: #e2e5f5;
+  box-shadow: 0 6px 18px rgba(30, 35, 72, 0.06);
+}
+
+.now-card.is-magazine {
+  padding: 14px;
+}
+
+.spot-card.is-magazine {
+  padding: 12px;
+}
+
+.nearby-reco-item.is-magazine {
+  padding: 12px;
+}
+
+.reco-split-top,
+.planb-split-row {
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.planb-split-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.planb-current-card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 18px;
+}
+
+.planb-callout-box {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  background: #f1f3ff;
+  border: 1px solid #dfe3ff;
+  border-radius: 16px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.planb-callout-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  background: #e1e5ff;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-weight: 800;
+  font-size: 1rem;
+}
+
+/* =====================================================
+   가계부 인디고 히어로 배너
+   ===================================================== */
+
+.budget-hero-banner {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  background: var(--accent-gradient);
+  color: #ffffff;
+  border-radius: 18px;
+  padding: 16px 18px;
+  margin-bottom: 12px;
+  box-shadow: 0 8px 20px rgba(94, 92, 230, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.budget-hero-amount {
+  font-size: 1.75rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+/* =====================================================
+   첫 사용 10초 3단계 퀵 가이드
+   ===================================================== */
+
+.quick-intro-card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid #dfe3ff;
+  background: linear-gradient(180deg, #f2f4ff 0%, #ffffff 100%);
+}
+
+.quick-intro-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quick-intro-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quick-intro-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #cfd5eb;
+  transition: background-color 160ms ease, transform 160ms ease;
+}
+
+.quick-intro-dot.is-active {
+  width: 20px;
+  background: var(--accent);
+}
+
+.quick-intro-title {
+  margin: 8px 0 4px;
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
+.quick-intro-desc {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.quick-intro-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.quick-intro-actions .btn {
+  min-height: 44px;
+}
+
+/* =====================================================
+   가계부 면세(Tax-Free) 힌트 & 누적 합계
+   ===================================================== */
+
+.expense-taxfree-hint {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.expense-taxfree-hint:empty {
+  display: none;
+  padding: 0;
+}
+
+.expense-taxfree-hint.is-eligible {
+  background: #f1f3ff;
+  border: 1px solid #dfe3ff;
+}
+
+.expense-taxfree-hint.is-near {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+
+.budget-taxfree-summary {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f1f3ff;
+  border: 1px solid #dfe3ff;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }

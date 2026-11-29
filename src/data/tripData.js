@@ -627,6 +627,143 @@ function buildFoodBusinessHours(item) {
   };
 }
 
+export const PLACE_MEDIA_CATALOG = {
+  categoryPhotos: {
+    airport: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/5/56/%E9%96%A2%E8%A5%BF%E5%9B%BD%E9%9A%9B%E7%A9%BA%E6%B8%AF%E5%85%A8%E4%BD%93%E5%86%99%E7%9C%9F20220811.jpg/330px-%E9%96%A2%E8%A5%BF%E5%9B%BD%E9%9A%9B%E7%A9%BA%E6%B8%AF%E5%85%A8%E4%BD%93%E5%86%99%E7%9C%9F20220811.jpg',
+    train: 'https://commons.wikimedia.org/wiki/Special:FilePath/Nankai_50000_series_Rapit_cars_50703_50203_Imamiyaebisu_Station_Osaka_line_scan_dllu.jpg?width=640',
+    dotonbori: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f4/Osaka_Dotonbori_Ebisu_Bridge.jpg/330px-Osaka_Dotonbori_Ebisu_Bridge.jpg',
+    castle: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/c/ca/Osaka_Castle_03bs3200.jpg/330px-Osaka_Castle_03bs3200.jpg',
+    sky: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f9/2018_Umeda_Sky_Building.jpg/330px-2018_Umeda_Sky_Building.jpg',
+    tsutenkaku: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d2/New_Tsutenkaku%2C_Osaka.jpg/330px-New_Tsutenkaku%2C_Osaka.jpg',
+    harukas: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a5/%E3%81%82%E3%81%B9%E3%81%AE%E3%83%8F%E3%83%AB%E3%82%AB%E3%82%B9.jpg/330px-%E3%81%82%E3%81%B9%E3%81%AE%E3%83%8F%E3%83%AB%E3%82%AB%E3%82%B9.jpg',
+    hepfive: 'https://commons.wikimedia.org/wiki/Special:FilePath/Umeda_HEP-Five_Pottwale.jpg?width=640',
+    kuromon: 'https://commons.wikimedia.org/wiki/Special:FilePath/Kuromon_Ichiba_Market_at_Lalaport_Kadoma2.jpg?width=640',
+    shinsaibashi: 'https://commons.wikimedia.org/wiki/Special:FilePath/Shinsaibashi_Day_view_201406.jpg?width=640',
+    hotel: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/3/36/Livorno_-_Hotel_Palazzo_-_2025-09-29_20-09-38_001.jpg/330px-Livorno_-_Hotel_Palazzo_-_2025-09-29_20-09-38_001.jpg',
+    okonomi: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/5/59/Okonomiyaki_001.jpg/330px-Okonomiyaki_001.jpg',
+    takoyaki: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/5/5c/%E3%82%BD%E3%83%BC%E3%82%B9%E3%81%A8%E3%83%9D%E3%83%B3%E9%85%A2%E3%81%AE%E3%81%9F%E3%81%93%E7%84%BC%E3%81%8D.jpg/330px-%E3%82%BD%E3%83%BC%E3%82%B9%E3%81%A8%E3%83%9D%E3%83%B3%E9%85%A2%E3%81%AE%E3%81%9F%E3%81%93%E7%84%BC%E3%81%8D.jpg',
+    meat: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/9/93/%22Amai-Yuwaku%22_Special_Loin_Pork_Cutlet1.jpg/330px-%22Amai-Yuwaku%22_Special_Loin_Pork_Cutlet1.jpg',
+    yakiniku: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b7/Yakiniku_002.jpg/330px-Yakiniku_002.jpg',
+    ramen: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c3/Shoyu_Ramen%EF%BC%88Tokyo_Ramen%EF%BC%89_-_01.jpg/330px-Shoyu_Ramen%EF%BC%88Tokyo_Ramen%EF%BC%89_-_01.jpg',
+    sushi: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/6/60/Sushi_platter.jpg/330px-Sushi_platter.jpg',
+    izakaya: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f4/KushikatsuDaruma01.jpg/330px-KushikatsuDaruma01.jpg',
+    cafe: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d8/Caffe_Latte_at_Pulse_Cafe.jpg/330px-Caffe_Latte_at_Pulse_Cafe.jpg',
+  },
+  officialFoodSites: {
+    'd1-dinner': 'https://ajinoya-okonomiyaki.com/top/',
+    'd1-dinner-chibo': 'https://www.chibo.com/',
+    'd1-dinner-mizuno': 'https://www.mizuno-osaka.com/',
+    'd1-snack': 'https://takoyaki-wanaka.com/',
+    'd1-snack-kukuru': 'https://www.shirohato.com/kukuru/',
+    'd1-snack-akaoni': 'https://www.doutonbori-akaoni.com/',
+    'd2-lunch': 'https://www.gyukatsu-motomura.com/',
+    'd2-lunch-daiki': 'https://www.daiki-suisan.co.jp/',
+    'd2-lunch-ichiran': 'https://ichiran.com/',
+    'd2-dinner-rikimaru': 'https://www.rikimaru-group.com/',
+    'd3-shopping': 'https://www.rikuro.co.jp/',
+    'd3-shopping-551': 'https://www.551horai.co.jp/',
+    'd3-market-marufuku': 'https://www.marufukucoffeeten.com/',
+    'nf-dn-fukutaro': 'https://29taro.com/',
+    'nf-kn-fukutaro': 'https://29taro.com/',
+    'nf-dn-kinryu': 'https://www.kinryuramen.com/',
+    'nf-dn-gyukatsu-namba': 'https://www.gyukatsu-motomura.com/',
+    'nf-um-motomura': 'https://www.gyukatsu-motomura.com/',
+    'nf-dn-daiki': 'https://www.daiki-suisan.co.jp/',
+    'nf-sh-daiki': 'https://www.daiki-suisan.co.jp/',
+    'nf-dn-sushizanmai': 'https://www.kiyomura.co.jp/',
+    'nf-dn-daruma-doton': 'https://www.kushikatu-daruma.com/',
+    'nf-kn-daruma': 'https://www.kushikatu-daruma.com/',
+    'nf-um-daruma': 'https://www.kushikatu-daruma.com/',
+    'nf-dn-marufuku': 'https://www.marufukucoffeeten.com/',
+    'nf-sh-fugetsu': 'https://fugetsu.jp/',
+    'nf-sh-ichiran': 'https://ichiran.com/',
+    'nf-sh-torikizoku': 'https://torikizoku.co.jp/',
+    'nf-sh-kogaryu': 'https://www.kougaryu.jp/',
+    'nf-sh-streamer': 'https://streamer.coffee/',
+    'nf-um-kiji': 'https://www.o-kizi.jp/',
+    'nf-um-bluebottle': 'https://store.bluebottlecoffee.jp/',
+    'nf-cs-starbucks-osakajo': 'https://www.starbucks.co.jp/',
+  },
+};
+
+export function resolvePlaceMedia(item = {}) {
+  const cp = PLACE_MEDIA_CATALOG.categoryPhotos;
+  const id = String(item.id || '');
+  const nameText = `${item.name || ''} ${item.area || ''} ${item.mapQuery || ''}`;
+  const officialSiteUrl = item.officialSiteUrl || PLACE_MEDIA_CATALOG.officialFoodSites[id] || '';
+  if (item.media && item.media.photoUrl) {
+    return {
+      photoUrl: item.media.photoUrl,
+      officialSiteUrl: item.media.officialSiteUrl || officialSiteUrl,
+      kindLabel: item.media.kindLabel || item.category || '대표 사진',
+    };
+  }
+
+  let photoUrl = cp.dotonbori;
+  let kindLabel = item.category || '오사카 스팟';
+  if (id.startsWith('acc-') || /호텔|숙소|hotel|mimaru|henn na|sotetsu/i.test(nameText)) {
+    photoUrl = cp.hotel;
+    kindLabel = '숙소 대표';
+  } else if (id === 'd1-airport' || id === 'd3-departure' || id === 'ns-ap-skyview' || /공항|airport|kix|인천|출국|입국/i.test(nameText)) {
+    photoUrl = cp.airport;
+    kindLabel = '공항·터미널';
+  } else if (id.includes('airport-move') || id.includes('airport-express') || id.includes('airport-bus') || /난바역|라피트|전철|역|station/i.test(nameText)) {
+    photoUrl = cp.train;
+    kindLabel = '역·열차';
+  } else if (id.includes('castle') || id === 'ns-cs-tenshukaku' || id === 'ns-cs-museum' || /오사카성|천수각|역사박물관/i.test(nameText)) {
+    photoUrl = cp.castle;
+    kindLabel = '오사카성 명소';
+  } else if (id.includes('sky') || id === 'ns-um-sky' || id === 'ns-um-grandfront' || /스카이빌딩|공중정원|우메다/i.test(nameText)) {
+    photoUrl = cp.sky;
+    kindLabel = '우메다 명소';
+  } else if (id.includes('hepfive') || id === 'ns-um-hepfive' || /hep five|관람차/i.test(nameText)) {
+    photoUrl = cp.hepfive;
+    kindLabel = 'HEP FIVE';
+  } else if (/신세카이|츠텐카쿠|tsutenkaku/i.test(nameText)) {
+    photoUrl = cp.tsutenkaku;
+    kindLabel = '신세카이';
+  } else if (/하루카스|harukas|텐시바/i.test(nameText)) {
+    photoUrl = cp.harukas;
+    kindLabel = '텐노지 명소';
+  } else if (/구로몬|kuromon|키즈/i.test(nameText)) {
+    photoUrl = cp.kuromon;
+    kindLabel = '구로몬 시장';
+  } else if (/신사이바시|아메무라|호리에|파르코|포켓몬|병원|클리닉/i.test(nameText)) {
+    photoUrl = cp.shinsaibashi;
+    kindLabel = '신사이바시';
+  } else if (item.foodCategory === 'okonomi' || /오코노미|네기야키|아지노야|치보|미즈노|후쿠타로|후게츠|키지/i.test(nameText)) {
+    photoUrl = cp.okonomi;
+    kindLabel = '오코노미야키';
+  } else if (/타코야키|와나카|쿠쿠루|아카오니|코가류|리쿠로|호라이/i.test(nameText)) {
+    photoUrl = cp.takoyaki;
+    kindLabel = '오사카 명물';
+  } else if (item.foodCategory === 'ramen' || /라멘|츠케멘|우동|이치란|킨류/i.test(nameText)) {
+    photoUrl = cp.ramen;
+    kindLabel = '라멘·우동';
+  } else if (item.foodCategory === 'sushi' || /스시|초밥|다이키|참치|카이센/i.test(nameText)) {
+    photoUrl = cp.sushi;
+    kindLabel = '스시·해산물';
+  } else if (/야키니쿠|와규|yakiniku|잇토|리키마루/i.test(nameText)) {
+    photoUrl = cp.yakiniku;
+    kindLabel = '와규 야키니쿠';
+  } else if (item.foodCategory === 'meat' || /규카츠|돈카츠|비프카츠|버거|모토무라/i.test(nameText)) {
+    photoUrl = cp.meat;
+    kindLabel = '규카츠·미트';
+  } else if (item.foodCategory === 'izakaya' || /쿠시카츠|다루마|이자카야|토리키조쿠/i.test(nameText)) {
+    photoUrl = cp.izakaya;
+    kindLabel = '꼬치·이자카야';
+  } else if (item.foodCategory === 'cafe' || /커피|카페|스타벅스|블루보틀|주스/i.test(nameText)) {
+    photoUrl = cp.cafe;
+    kindLabel = '카페·디저트';
+  }
+
+  return {
+    photoUrl,
+    officialSiteUrl,
+    kindLabel,
+  };
+}
+
 export const NEARBY_FOOD_POOL = Object.fromEntries(
   Object.entries(RAW_NEARBY_FOOD_POOL).map(([zone, items]) => [
     zone,
@@ -636,6 +773,7 @@ export const NEARBY_FOOD_POOL = Object.fromEntries(
       durationMin: item.durationMin || DEFAULT_CATEGORY_DURATION[item.foodCategory] || 60,
       coords: item.coords || NEARBY_ITEM_COORDS[item.id] || null,
       businessHours: item.businessHours || buildFoodBusinessHours(item),
+      media: resolvePlaceMedia(item),
     })),
   ]),
 );
@@ -1077,6 +1215,7 @@ export const NEARBY_SIGHTSEEING_POOL = Object.fromEntries(
       coords: item.coords || NEARBY_ITEM_COORDS[item.id] || null,
       businessHours:
         item.businessHours || parseOpenHoursTextToBusinessHours(item.openHours || '', item.closeTime || ''),
+      media: resolvePlaceMedia(item),
     })),
   ]),
 );
@@ -1195,7 +1334,7 @@ export const TRAIN_TIMETABLES = [
   },
 ];
 
-export const TRIP_DATA = {
+const RAW_TRIP_DATA = {
   meta: {
     title: '오사카 2박 3일 · 첫 방문 관광+먹방 (12.8~12.10)',
     subtitle: '첫 방문 관광+먹방 단일 코스 · 12/9 13:00 슬림클리닉(3명) · 헨나 호텔 난바',
@@ -3086,6 +3225,38 @@ export const TRIP_DATA = {
     { id: 'sp-drug-kyusoku', store: '드럭스토어', name: '휴족시간 (18매)', unitJpy: 698, qty: 1, taxRate: 10, memo: '발 피로 회복' },
     { id: 'sp-drug-jelly', store: '드럭스토어', name: '오리히로 곤약젤리·킷캣 묶음', unitJpy: 1200, qty: 2, taxRate: 8, memo: '위탁 캐리어 권장' },
   ],
+};
+
+export const TRIP_DATA = {
+  ...RAW_TRIP_DATA,
+  defaultAccommodation: {
+    ...RAW_TRIP_DATA.defaultAccommodation,
+    media: resolvePlaceMedia({ id: 'acc-default', ...RAW_TRIP_DATA.defaultAccommodation }),
+  },
+  recommendedAccommodations: (RAW_TRIP_DATA.recommendedAccommodations || []).map((acc) => ({
+    ...acc,
+    media: resolvePlaceMedia(acc),
+  })),
+  days: (RAW_TRIP_DATA.days || []).map((day) => ({
+    ...day,
+    spots: (day.spots || []).map((spot) => ({
+      ...spot,
+      media: resolvePlaceMedia(spot),
+      planBs: Array.isArray(spot.planBs)
+        ? spot.planBs.map((pb) => ({
+            ...pb,
+            media: resolvePlaceMedia(pb),
+          }))
+        : [],
+    })),
+  })),
+  decemberWeatherGuide: {
+    ...RAW_TRIP_DATA.decemberWeatherGuide,
+    indoorAlternatives: (RAW_TRIP_DATA.decemberWeatherGuide?.indoorAlternatives || []).map((alt) => ({
+      ...alt,
+      media: resolvePlaceMedia(alt),
+    })),
+  },
 };
 
 export const COURSE_PRESETS = [

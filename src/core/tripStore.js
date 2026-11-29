@@ -1517,6 +1517,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     closeTime: c.activeCloseTime,
     businessHours: sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours),
     sourceRecoId: typeof spot.sourceRecoId === 'string' ? spot.sourceRecoId : '',
+    media: c.activePlanB?.media || spot.media || null,
     deadlineTime: activeDeadlineTime,
     deadlineType: activeDeadlineType,
     peakNote: c.peakNote,
@@ -3420,6 +3421,85 @@ export function calculateTaxFreeShopping({ amountJpy = 0, taxRate = 10, exchange
   };
 }
 
+export function isShoppingExpenseCategory(category) {
+  return /(쇼핑|기념품|면세|shopping|donki|드럭)/i.test(String(category || '').trim());
+}
+
+export function evaluateShoppingTaxFreeExpense({ category = '', amountJpy = 0, taxRate = 10, exchangeRate = 9.2 } = {}) {
+  const isShopping = isShoppingExpenseCategory(category);
+  const parsed = Number(amountJpy);
+  const cleanAmount = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
+  const fx = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const rate = Number(taxRate) === 8 ? 8 : 10;
+  const isEligible = isShopping && cleanAmount >= 5000;
+  const estimatedRefundJpy = isEligible ? Math.max(0, Math.round(cleanAmount - cleanAmount / (1 + rate / 100))) : 0;
+  const estimatedRefundKrw = Math.round(estimatedRefundJpy * fx);
+  const remainingToThresholdJpy = isShopping && cleanAmount > 0 && cleanAmount < 5000 ? 5000 - cleanAmount : 0;
+  return {
+    isShopping,
+    amountJpy: cleanAmount,
+    isEligible,
+    badgeLabel: isEligible ? '🛂 면세(Tax-Free) 대상 · 여권 제시' : '',
+    estimatedRefundJpy,
+    estimatedRefundKrw,
+    remainingToThresholdJpy,
+  };
+}
+
+export function computeBudgetTaxFreeSummary(state, tripData = null) {
+  const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
+  let eligibleCount = 0;
+  let eligibleTotalJpy = 0;
+  let shoppingTotalJpy = 0;
+
+  for (const item of state?.extraExpenses || []) {
+    if (!item || !isShoppingExpenseCategory(item.category)) continue;
+    const amt = Math.max(0, Math.round(Number(item.amountJpy || 0)));
+    if (amt <= 0) continue;
+    shoppingTotalJpy += amt;
+    if (amt >= 5000) {
+      eligibleCount += 1;
+      eligibleTotalJpy += amt;
+    }
+  }
+
+  const spotExpenses = state?.spotExpenses && typeof state.spotExpenses === 'object' ? state.spotExpenses : {};
+  const checkedSpotIds = new Set();
+  for (const day of tripData?.days || []) {
+    const spots = getOrderedDaySpots(day, state);
+    for (const spot of spots) {
+      if (!spot || !spot.id || checkedSpotIds.has(spot.id)) continue;
+      checkedSpotIds.add(spot.id);
+      const isShopSpot = spot.category === '쇼핑' || spot.spotType === 'shopping' || isShoppingExpenseCategory(spot.category);
+      if (!isShopSpot) continue;
+      const amt = Math.max(0, Math.round(Number(spotExpenses[spot.id] || 0)));
+      if (amt <= 0) continue;
+      shoppingTotalJpy += amt;
+      if (amt >= 5000) {
+        eligibleCount += 1;
+        eligibleTotalJpy += amt;
+      }
+    }
+  }
+
+  const shoppingList = Array.isArray(state?.shoppingItems) ? state.shoppingItems : [];
+  const purchasedItems = shoppingList.filter((it) => it && it.purchased);
+  const purchasedSummary = computeShoppingTaxFreeSummary(purchasedItems, rate);
+  const shoppingListEligibleJpy = purchasedSummary.taxFree?.isEligible ? purchasedSummary.totalJpy : 0;
+
+  const estimatedRefundJpy = Math.max(0, Math.round(eligibleTotalJpy - eligibleTotalJpy / 1.1));
+  return {
+    eligibleCount,
+    eligibleTotalJpy,
+    eligibleTotalKrw: Math.round(eligibleTotalJpy * rate),
+    estimatedRefundJpy,
+    estimatedRefundKrw: Math.round(estimatedRefundJpy * rate),
+    shoppingTotalJpy,
+    shoppingListEligibleJpy,
+    thresholdJpy: 5000,
+  };
+}
+
 export function setActiveDay(state, dayId) {
   if (!dayId || state.activeDayId === dayId) return state;
   return { ...state, activeDayId: dayId };
@@ -3753,6 +3833,7 @@ function normalizeCustomSpot(rawSpot, dayId, fallbackIdx = 0) {
     isCustomAdded: true,
     sourceRecoId: typeof rawSpot.sourceRecoId === 'string' ? rawSpot.sourceRecoId.trim() : '',
     businessHours: sanitizeBusinessHours(rawSpot.businessHours),
+    media: rawSpot.media && typeof rawSpot.media === 'object' ? { ...rawSpot.media } : null,
   };
 }
 
@@ -3772,6 +3853,7 @@ export function addCustomAddedSpot(
     tip = '',
     sourceRecoId = '',
     businessHours = null,
+    media = null,
   } = {},
 ) {
   const targetDayId = typeof dayId === 'string' ? dayId.trim() : '';
@@ -3793,6 +3875,7 @@ export function addCustomAddedSpot(
       tip,
       sourceRecoId,
       businessHours,
+      media,
     },
     targetDayId,
     0,
@@ -6153,6 +6236,7 @@ export function computeSummary(tripData, state) {
     perPersonDailyRecommendedKrw,
     isOverBudget: hasExplicitBudgetKrw ? totalSpentKrw > totalBudgetKrw : totalSpentJpy > totalBudgetJpy,
     budgetUsagePercent,
+    taxFreeSummary: computeBudgetTaxFreeSummary(state, tripData),
     perPerson: {
       budgetJpy: perPersonBudgetJpy,
       budgetKrw: perPersonBudgetKrw,
