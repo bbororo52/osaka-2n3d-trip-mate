@@ -605,6 +605,90 @@ function sanitizeOptionalBudgetKrw(raw, fallback = null) {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : fallback;
 }
 
+export const DEFAULT_NEARBY_CRITERIA = Object.freeze({
+  defaultAnchor: 'destination',
+  defaultSort: 'distance',
+  maxDistanceMeters: 0,
+  openOnly: false,
+  maxPerPersonJpy: 0,
+  alertRadiusMeters: 550,
+});
+
+export function sanitizeNearbyCriteria(raw, fallback = DEFAULT_NEARBY_CRITERIA) {
+  const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_NEARBY_CRITERIA;
+  const src = raw && typeof raw === 'object' ? raw : {};
+
+  const validAnchors = new Set(['destination', 'accommodation', 'gps']);
+  const baseAnchor = validAnchors.has(base.defaultAnchor) ? base.defaultAnchor : DEFAULT_NEARBY_CRITERIA.defaultAnchor;
+  const defaultAnchor = validAnchors.has(src.defaultAnchor) ? src.defaultAnchor : baseAnchor;
+
+  const baseSort = base.defaultSort === 'default' ? 'default' : 'distance';
+  const defaultSort =
+    src.defaultSort === 'default' || src.defaultSort === 'distance' ? src.defaultSort : baseSort;
+
+  const parseBounded = (value, min, max, zeroAllowed, fb) => {
+    if (value === undefined || value === null || value === '') return fb;
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fb;
+    const rounded = Math.round(num);
+    if (zeroAllowed && rounded <= 0) return 0;
+    return Math.min(max, Math.max(min, rounded));
+  };
+
+  const baseMaxDist = Number(base.maxDistanceMeters) > 0 ? Math.min(5000, Math.max(100, Math.round(Number(base.maxDistanceMeters)))) : 0;
+  const maxDistanceMeters = parseBounded(src.maxDistanceMeters, 100, 5000, true, baseMaxDist);
+
+  const openOnly = src.openOnly !== undefined ? Boolean(src.openOnly) : Boolean(base.openOnly);
+
+  const baseMaxPerPerson = Number(base.maxPerPersonJpy) > 0 ? Math.min(50000, Math.max(300, Math.round(Number(base.maxPerPersonJpy)))) : 0;
+  const maxPerPersonJpy = parseBounded(src.maxPerPersonJpy, 300, 50000, true, baseMaxPerPerson);
+
+  const baseAlertRadius =
+    Number(base.alertRadiusMeters) > 0
+      ? Math.min(3000, Math.max(150, Math.round(Number(base.alertRadiusMeters))))
+      : DEFAULT_NEARBY_CRITERIA.alertRadiusMeters;
+  const rawAlert = Number(src.alertRadiusMeters);
+  const alertRadiusMeters =
+    src.alertRadiusMeters !== undefined && src.alertRadiusMeters !== null && src.alertRadiusMeters !== '' && Number.isFinite(rawAlert) && rawAlert > 0
+      ? Math.min(3000, Math.max(150, Math.round(rawAlert)))
+      : baseAlertRadius;
+
+  return {
+    defaultAnchor,
+    defaultSort,
+    maxDistanceMeters,
+    openOnly,
+    maxPerPersonJpy,
+    alertRadiusMeters,
+  };
+}
+
+export const FONT_SCALE_OPTIONS = Object.freeze([
+  { id: 'small', label: '작게', percentLabel: '88%', rootFontSize: '87.5%' },
+  { id: 'normal', label: '보통', percentLabel: '100%', rootFontSize: '100%' },
+  { id: 'large', label: '크게', percentLabel: '113%', rootFontSize: '112.5%' },
+  { id: 'xlarge', label: '아주 크게', percentLabel: '125%', rootFontSize: '125%' },
+]);
+
+export function sanitizeFontScale(raw, fallback = 'normal') {
+  const valid = new Set(FONT_SCALE_OPTIONS.map((opt) => opt.id));
+  if (typeof raw === 'string' && valid.has(raw.trim())) {
+    return raw.trim();
+  }
+  return typeof fallback === 'string' && valid.has(fallback) ? fallback : 'normal';
+}
+
+function sanitizeFoodStamps(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const cleanKey = typeof key === 'string' ? key.trim() : '';
+    if (!cleanKey || typeof val !== 'boolean') continue;
+    out[cleanKey] = val;
+  }
+  return out;
+}
+
 export function createInitialState(tripData) {
   const firstDayId = tripData?.days?.[0]?.id || 'day1';
   const defaultRate = Number(tripData?.meta?.defaultExchangeRate) > 0 ? Number(tripData.meta.defaultExchangeRate) : 9.2;
@@ -629,6 +713,7 @@ export function createInitialState(tripData) {
     customAddedSpots,
     completedSpotIds: [],
     spotCompletedAt: {},
+    foodStamps: {},
     skippedSpotIds: [],
     planBSelections: {},
     customSpotOverrides: {},
@@ -645,6 +730,7 @@ export function createInitialState(tripData) {
       travelerCount: defaultTravelers,
       companionNames: [],
       flightCostKrw: 0,
+      nearbyCriteria: sanitizeNearbyCriteria(null),
     },
     accommodation: cloneEmptyAccommodation(),
     clinicBooking: cloneEmptyClinicBooking(),
@@ -3115,6 +3201,57 @@ export function partitionDaySpotsByStatus(evaluatedSpots) {
   };
 }
 
+export function filterDaySpotsForRemainingView(evaluatedSpots, { hideCompleted = false } = {}) {
+  const partition = partitionDaySpotsByStatus(evaluatedSpots);
+  const hide = Boolean(hideCompleted);
+  return {
+    hideCompleted: hide,
+    visibleSpots: partition.activeSpots,
+    activeSpots: partition.activeSpots,
+    pastSpots: partition.pastSpots,
+    activeCount: partition.activeCount,
+    completedCount: partition.completedCount,
+    skippedCount: partition.skippedCount,
+    pastCount: partition.pastCount,
+    hiddenCount: hide ? partition.pastCount : 0,
+    showPastSection: !hide && partition.pastCount > 0,
+  };
+}
+
+export function filterAllDaysRemainingSpots(tripData, state, { hideCompleted = false } = {}) {
+  const safeData = tripData || {};
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const hide = Boolean(hideCompleted);
+  let totalSpots = 0;
+  let totalCompleted = 0;
+  let totalSkipped = 0;
+  let totalRemaining = 0;
+
+  const dayViews = days.map((day) => {
+    const dayEval = evaluateDaySchedule(day, state, safeData);
+    const view = filterDaySpotsForRemainingView(dayEval.spots, { hideCompleted: hide });
+    totalSpots += Array.isArray(dayEval.spots) ? dayEval.spots.length : 0;
+    totalCompleted += view.completedCount;
+    totalSkipped += view.skippedCount;
+    totalRemaining += view.activeCount;
+    return {
+      dayId: day.id,
+      shortLabel: day.shortLabel || day.id,
+      dateLabel: day.dateLabel || '',
+      ...view,
+    };
+  });
+
+  return {
+    hideCompleted: hide,
+    totalSpots,
+    totalCompleted,
+    totalSkipped,
+    totalRemaining,
+    days: dayViews,
+  };
+}
+
 export function partitionChecklistItemsByStatus(items, checkedItems = []) {
   const list = Array.isArray(items) ? items : [];
   const checkedSet =
@@ -3987,6 +4124,8 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
   delete nextSpotCompletedAt[cleanId];
   const nextSpotTimeOffsets = { ...(state?.spotTimeOffsets || {}) };
   delete nextSpotTimeOffsets[cleanId];
+  const nextFoodStamps = { ...(state?.foodStamps || {}) };
+  delete nextFoodStamps[cleanId];
 
   return {
     ...state,
@@ -4000,6 +4139,7 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
     daySpotOrders: nextOrders,
     completedSpotIds: (state?.completedSpotIds || []).filter((id) => id !== cleanId),
     spotCompletedAt: nextSpotCompletedAt,
+    foodStamps: nextFoodStamps,
     spotTimeOffsets: nextSpotTimeOffsets,
     skippedSpotIds: (state?.skippedSpotIds || []).filter((id) => id !== cleanId),
     spotExpenses: nextSpotExpenses,
@@ -4042,6 +4182,62 @@ export function formatKakaoScheduleNotice(tripData, state) {
   return lines.join('\n');
 }
 
+export function buildKakaoFullScheduleText(tripData, state) {
+  const safeData = tripData || {};
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const summary = computeSummary(safeData, state);
+  const dest = resolveTripDestination(state);
+  const periodText = hasConfiguredTripPeriod(state)
+    ? formatHeaderPeriodLabel(state.tripPeriod)
+    : '여행 기간 미설정';
+
+  const lines = [`✈️ ${dest.cityLabel} 2박 3일 전체 일정 (${periodText} · ${summary.travelerCount}명)`];
+
+  for (const day of days) {
+    const dayEval = evaluateDaySchedule(day, state, safeData);
+    const dayTitle = day.title ? ` · ${day.title}` : '';
+    const offsetText = dayEval.offsetMin !== 0 ? ` [${dayEval.offsetLabel} 조정]` : '';
+    const dayHeading = `📅 ${day.shortLabel || day.id}${day.dateLabel ? ` (${day.dateLabel})` : ''}${dayTitle}${offsetText}`;
+    lines.push('', dayHeading);
+
+    for (const r of dayEval.spots || []) {
+      const timeLabel = r.effectiveTime || r.time || '시간 미정';
+      if (r.skipped) {
+        lines.push(`- [제외] ${timeLabel} ${r.name}`);
+        continue;
+      }
+      const donePrefix = r.completed ? '[완료] ' : '';
+      const areaText = r.area ? ` · ${r.area}` : '';
+      const actualTag =
+        r.completed && r.hasActualCompletedAt && Number.isFinite(r.completedAtMin)
+          ? ` (${formatMinutesToTime(r.completedAtMin)} 방문)`
+          : '';
+      lines.push(`- ${donePrefix}${timeLabel} ${r.name}${areaText}${actualTag}`);
+
+      let transitText = '';
+      if (r.activeTransit) {
+        const icon = r.activeTransit.icon || '🚆';
+        const dur = Number(r.activeTransit.durationMin) > 0 ? ` (${r.activeTransit.durationMin}분)` : '';
+        const fare =
+          Number(r.activeTransit.costJpy) > 0 ? ` · ¥${Number(r.activeTransit.costJpy).toLocaleString('ko-KR')}` : '';
+        transitText = `${icon} ${r.activeTransit.label}${dur}${fare}`;
+      } else if (typeof r.transitFromPrev === 'string' && r.transitFromPrev.trim()) {
+        transitText = r.transitFromPrev.trim();
+      }
+      if (transitText) {
+        lines.push(`   └ 이동: ${transitText}`);
+      }
+    }
+  }
+
+  lines.push(
+    '',
+    `✅ 진행: ${summary.completedCount}/${summary.totalSpots} 완료 (${summary.progressPercent}%)`,
+    `💰 예상 합계: ¥${summary.estimatedTotalJpy.toLocaleString('ko-KR')} (${summary.travelerCount}인 · 1인 약 ¥${summary.perPerson.estimatedJpy.toLocaleString('ko-KR')})`,
+  );
+  return lines.join('\n');
+}
+
 export function toggleSpotComplete(state, spotId, options = null) {
   if (!spotId) return state;
   const already = state.completedSpotIds.includes(spotId);
@@ -4062,12 +4258,29 @@ export function toggleSpotComplete(state, spotId, options = null) {
     } else {
       delete nextSpotCompletedAt[spotId];
     }
+  } else if (options && options.autoRecordTime) {
+    const dt = options.now !== undefined ? new Date(options.now) : new Date();
+    const autoMin = Number.isNaN(dt.getTime()) ? null : sanitizeCompletedAtMinutes(dt.getHours() * 60 + dt.getMinutes());
+    if (autoMin !== null) {
+      nextSpotCompletedAt[spotId] = autoMin;
+    }
+  }
+
+  const prevFoodStamps =
+    state?.foodStamps && typeof state.foodStamps === 'object' && !Array.isArray(state.foodStamps)
+      ? state.foodStamps
+      : {};
+  let nextFoodStamps = prevFoodStamps;
+  if (prevFoodStamps[spotId] === false) {
+    nextFoodStamps = { ...prevFoodStamps };
+    delete nextFoodStamps[spotId];
   }
 
   return {
     ...state,
     completedSpotIds,
     spotCompletedAt: nextSpotCompletedAt,
+    foodStamps: nextFoodStamps,
     skippedSpotIds,
     manualNowSpotId,
   };
@@ -4089,10 +4302,21 @@ export function completeSpotAtTime(state, spotId, completedAtMin = null) {
     delete nextSpotCompletedAt[cleanId];
   }
 
+  const prevFoodStamps =
+    state?.foodStamps && typeof state.foodStamps === 'object' && !Array.isArray(state.foodStamps)
+      ? state.foodStamps
+      : {};
+  let nextFoodStamps = prevFoodStamps;
+  if (prevFoodStamps[cleanId] === false) {
+    nextFoodStamps = { ...prevFoodStamps };
+    delete nextFoodStamps[cleanId];
+  }
+
   return {
     ...state,
     completedSpotIds,
     spotCompletedAt: nextSpotCompletedAt,
+    foodStamps: nextFoodStamps,
     skippedSpotIds,
     manualNowSpotId,
   };
@@ -4399,7 +4623,7 @@ export function setSpotNote(state, spotId, note) {
 
 export function updateSettings(
   state,
-  { exchangeRate, totalBudgetJpy, totalBudgetKrw, travelerCount, companionNames, flightCostKrw } = {},
+  { exchangeRate, totalBudgetJpy, totalBudgetKrw, travelerCount, companionNames, flightCostKrw, nearbyCriteria } = {},
 ) {
   const nextRate = Number(exchangeRate);
   const parsedBudgetRaw =
@@ -4418,6 +4642,11 @@ export function updateSettings(
   const prevFlight = sanitizeFlightCostKrw(state?.settings?.flightCostKrw, 0);
   const nextFlightCostKrw =
     flightCostKrw !== undefined ? sanitizeFlightCostKrw(flightCostKrw, prevFlight) : prevFlight;
+  const prevNearby = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
+  const nextNearbyCriteria =
+    nearbyCriteria !== undefined
+      ? sanitizeNearbyCriteria({ ...prevNearby, ...nearbyCriteria }, prevNearby)
+      : prevNearby;
 
   return {
     ...state,
@@ -4428,6 +4657,7 @@ export function updateSettings(
       travelerCount: nextCount,
       companionNames: nextCompanions,
       flightCostKrw: nextFlightCostKrw,
+      nearbyCriteria: nextNearbyCriteria,
     },
   };
 }
@@ -5964,30 +6194,40 @@ export function applyParsedAccommodationBooking(state, parsed = {}) {
   return nextState;
 }
 
-export function computeDay3DepartureCountdown(state, tripData) {
+export function computeDay3DepartureCountdown(state, tripData, options = null) {
   const inbDefault = tripData?.flights?.inbound || {};
+  const overrideRaw = typeof options?.inboundDepTime === 'string' ? options.inboundDepTime.trim() : '';
+  const overrideMin = /^\d{1,2}:\d{2}$/.test(overrideRaw) ? parseTimeToMinutes(overrideRaw) : null;
   const userInboundRaw = typeof state?.flightBooking?.inboundDepTime === 'string' ? state.flightBooking.inboundDepTime.trim() : '';
   const userInboundMin = /^\d{1,2}:\d{2}$/.test(userInboundRaw) ? parseTimeToMinutes(userInboundRaw) : null;
   const defaultInboundMin = parseTimeToMinutes(inbDefault.depTime || '14:50') ?? 14 * 60 + 50;
-  const isUserFlightConfigured = Number.isFinite(userInboundMin);
-  const flightDepMin = isUserFlightConfigured ? userInboundMin : defaultInboundMin;
+  const isUserFlightConfigured = Number.isFinite(overrideMin) || Number.isFinite(userInboundMin);
+  const flightDepMin = Number.isFinite(overrideMin)
+    ? overrideMin
+    : Number.isFinite(userInboundMin)
+      ? userInboundMin
+      : defaultInboundMin;
   const flightDepTime = formatMinutesToTime(flightDepMin);
 
   const dest = resolveTripDestination(state);
   const airportBufferMin = 150; // 2시간 30분 전 도착 권장
+  const checkinBufferMin = 60; // 출발 1시간 전 수속 마감 참고
 
-  let transitMin = 45; // 기본 난카이 라피트/공항급행 + 승차 여유
+  let transitMin = dest.isOsaka ? 45 : 50; // 기본 난카이 라피트/공항급행 + 승차 여유
+  let transitLabel = dest.isOsaka ? '난카이 라피트/공항급행 + 승차 여유' : '공항철도·이동 여유';
   const day3 = (tripData?.days || []).find((d) => d.id === 'day3');
-  const airportSpot = (day3?.spots || []).find(
-    (s) => s.id === 'd3-airport-move' || s.deadlineType === 'airport',
-  );
+  const airportSpot =
+    (day3?.spots || []).find((s) => s.id === 'd3-airport-move') ||
+    (day3?.spots || []).find((s) => s.deadlineType === 'airport');
+  const selectedId = airportSpot ? state?.transitSelections?.[airportSpot.id] : null;
+  let selectedOpt = null;
   if (airportSpot && Array.isArray(airportSpot.transitOptions)) {
-    const selectedId = state?.transitSelections?.[airportSpot.id];
-    const selectedOpt = selectedId
-      ? airportSpot.transitOptions.find((o) => o.id === selectedId)
+    selectedOpt = selectedId
+      ? airportSpot.transitOptions.find((o) => o.id === selectedId) || null
       : null;
     if (selectedOpt && Number(selectedOpt.durationMin) > 0) {
       transitMin = Math.max(30, Math.min(90, Number(selectedOpt.durationMin) + 10));
+      if (selectedOpt.label) transitLabel = String(selectedOpt.label).trim();
     }
   }
 
@@ -5995,21 +6235,59 @@ export function computeDay3DepartureCountdown(state, tripData) {
   const airportArriveTime = formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin));
   const cityDepartDeadline = formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin - transitMin));
   const baggagePrepTime = formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin - transitMin - 15));
+  const checkinCloseTime = formatMinutesToTime(wrapMin(flightDepMin - checkinBufferMin));
+  const hubLabel = dest.isOsaka ? '난카이 난바역' : dest.zoneLabel || '도심 출발역';
+  const airportLabel = dest.isOsaka
+    ? '간사이공항 (KIX)'
+    : dest.airportName
+      ? dest.airportCode && !dest.airportName.includes(dest.airportCode)
+        ? `${dest.airportName} (${dest.airportCode})`
+        : dest.airportName
+      : state?.flightBooking?.arrAirport || '출발 공항';
+
+  const transitOptionsSummary =
+    airportSpot && Array.isArray(airportSpot.transitOptions)
+      ? airportSpot.transitOptions.map((opt) => {
+          const optTransitMin = Math.max(30, Math.min(90, Number(opt.durationMin || 35) + 10));
+          return {
+            id: opt.id,
+            icon: opt.icon || '🚄',
+            label: opt.label,
+            durationMin: Number(opt.durationMin || 0),
+            totalTransitMin: optTransitMin,
+            departDeadline: formatMinutesToTime(wrapMin(flightDepMin - airportBufferMin - optTransitMin)),
+            selected: Boolean(selectedOpt && selectedOpt.id === opt.id),
+          };
+        })
+      : [];
+
+  const stationDeadlineLabel = dest.isOsaka ? '난바역 출발 마감' : '시내 출발 마감';
+  const steps = [
+    { id: 'baggage', label: '수하물·코인라커 정리', time: baggagePrepTime, detail: '출발 15분 전 마감' },
+    { id: 'station', label: stationDeadlineLabel, time: cityDepartDeadline, detail: `${hubLabel} (${transitMin}분)` },
+    { id: 'airport', label: '공항 도착 권장', time: airportArriveTime, detail: '출발 2시간 30분 전' },
+    { id: 'checkin', label: '수속 마감 참고', time: checkinCloseTime, detail: '출발 60분 전' },
+    { id: 'flight', label: '귀국편 출발', time: flightDepTime, detail: airportLabel },
+  ];
 
   return {
     flightDepTime,
     flightNo: String(state?.flightBooking?.inboundFlightNo || inbDefault.flightNo || '').trim(),
     airline: String(state?.flightBooking?.airline || inbDefault.airline || '').trim(),
-    airportLabel: dest.isOsaka
-      ? '간사이공항 (KIX)'
-      : state?.flightBooking?.arrAirport || dest.airportName || '출발 공항',
-    hubLabel: dest.isOsaka ? '난카이 난바역' : dest.zoneLabel || '도심 출발역',
+    airportLabel,
+    hubLabel,
     isUserFlightConfigured,
     airportBufferMin,
     transitMin,
+    transitLabel,
     airportArriveTime,
     cityDepartDeadline,
+    nambaDepartDeadline: cityDepartDeadline,
+    stationDeadlineLabel,
     baggagePrepTime,
+    checkinCloseTime,
+    transitOptionsSummary,
+    steps,
   };
 }
 
@@ -6785,6 +7063,10 @@ function normalizeState(raw, tripData) {
     raw.settings?.flightCostKrw !== undefined
       ? sanitizeFlightCostKrw(raw.settings.flightCostKrw, base.settings.flightCostKrw)
       : base.settings.flightCostKrw;
+  const settingsNearbyCriteria = sanitizeNearbyCriteria(
+    raw.settings?.nearbyCriteria,
+    base.settings.nearbyCriteria,
+  );
   const clinicEstimated = Number(raw.clinicBooking?.estimatedJpy);
   const coursePreset = DEFAULT_COURSE_PRESET;
   const onboardingDone = true;
@@ -6921,6 +7203,7 @@ function normalizeState(raw, tripData) {
     customAddedSpots,
     completedSpotIds: toStringArray(raw.completedSpotIds),
     spotCompletedAt,
+    foodStamps: sanitizeFoodStamps(raw.foodStamps),
     skippedSpotIds: toStringArray(raw.skippedSpotIds),
     planBSelections,
     customSpotOverrides,
@@ -6937,6 +7220,7 @@ function normalizeState(raw, tripData) {
       travelerCount: settingsTravelers,
       companionNames: sanitizeCompanionNames(raw.settings?.companionNames),
       flightCostKrw: settingsFlightCostKrw,
+      nearbyCriteria: settingsNearbyCriteria,
     },
     accommodation: {
       name: rawAccName,
@@ -7019,6 +7303,7 @@ export function resetVisitsOnly(state) {
     ...state,
     completedSpotIds: [],
     spotCompletedAt: {},
+    foodStamps: {},
     spotTimeOffsets: {},
     skippedSpotIds: [],
     manualNowSpotId: null,
@@ -10458,19 +10743,38 @@ export function getNearbyRecommendations(
   tripData,
   state,
   {
-    anchor = 'destination',
+    anchor = undefined,
     kind = 'all',
     foodCategory = 'all',
     userCoords = null,
     spotId = null,
     zone = null,
-    sortBy = 'distance',
+    sortBy = undefined,
+    maxDistanceMeters = undefined,
+    openOnly = undefined,
+    maxPerPersonJpy = undefined,
     now = null,
   } = {},
 ) {
   const effectiveNow = now !== null && now !== undefined ? now : Date.now();
-  const effectiveSort = sortBy === 'default' ? 'default' : 'distance';
-  const context = resolveNearbyContext(tripData, state, { anchor, userCoords, spotId, zone });
+  const criteria = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
+  const effectiveAnchor = anchor || criteria.defaultAnchor || 'destination';
+  const effectiveSort = (sortBy || criteria.defaultSort) === 'default' ? 'default' : 'distance';
+  const effectiveMaxDist =
+    maxDistanceMeters !== undefined
+      ? Number(maxDistanceMeters) > 0
+        ? Math.round(Number(maxDistanceMeters))
+        : 0
+      : criteria.maxDistanceMeters;
+  const effectiveOpenOnly = openOnly !== undefined ? Boolean(openOnly) : criteria.openOnly;
+  const effectiveMaxPerPersonJpy =
+    maxPerPersonJpy !== undefined
+      ? Number(maxPerPersonJpy) > 0
+        ? Math.round(Number(maxPerPersonJpy))
+        : 0
+      : criteria.maxPerPersonJpy;
+
+  const context = resolveNearbyContext(tripData, state, { anchor: effectiveAnchor, userCoords, spotId, zone });
   const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const foodPool = tripData?.nearbyFoodPool && typeof tripData.nearbyFoodPool === 'object' ? tripData.nearbyFoodPool : {};
   const sightPool =
@@ -10538,12 +10842,27 @@ export function getNearbyRecommendations(
     });
   };
 
-  const allFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => mapItem(item, 'food', idx)));
+  const isOpenItem = (item) =>
+    !item.businessStatus || (item.businessStatus.status !== 'closed' && item.businessStatus.status !== 'break');
+
+  const mappedFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => mapItem(item, 'food', idx)));
+  const allFoods = mappedFoods.filter((item) => {
+    if (effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) return false;
+    if (effectiveOpenOnly && !isOpenItem(item)) return false;
+    if (effectiveMaxPerPersonJpy > 0 && item.perPersonJpy > effectiveMaxPerPersonJpy) return false;
+    return true;
+  });
   const foods =
     foodCategory && foodCategory !== 'all'
       ? allFoods.filter((item) => item.foodCategory === foodCategory)
       : allFoods;
-  const sights = sortByDistanceIfNeeded(rawSights.map((item, idx) => mapItem(item, 'sight', idx)));
+
+  const mappedSights = sortByDistanceIfNeeded(rawSights.map((item, idx) => mapItem(item, 'sight', idx)));
+  const sights = mappedSights.filter((item) => {
+    if (effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) return false;
+    if (effectiveOpenOnly && !isOpenItem(item)) return false;
+    return true;
+  });
 
   const items =
     kind === 'food'
@@ -10558,7 +10877,17 @@ export function getNearbyRecommendations(
     sights,
     totalFoodCount: allFoods.length,
     totalSightCount: sights.length,
+    rawFoodCount: mappedFoods.length,
+    rawSightCount: mappedSights.length,
     sortBy: effectiveSort,
+    appliedCriteria: {
+      anchor: effectiveAnchor,
+      sortBy: effectiveSort,
+      maxDistanceMeters: effectiveMaxDist,
+      openOnly: effectiveOpenOnly,
+      maxPerPersonJpy: effectiveMaxPerPersonJpy,
+      alertRadiusMeters: criteria.alertRadiusMeters,
+    },
     jstTime: getJstTimeParts(effectiveNow).hhmm,
     items,
   };
@@ -10568,7 +10897,7 @@ export function detectNearbyZoneAlert(
   tripData,
   state,
   userCoords,
-  { radiusMeters = 550, maxAccuracyMeters = 250, accuracyMeters = null, excludedZones = [] } = {},
+  { radiusMeters = undefined, maxAccuracyMeters = 250, accuracyMeters = null, excludedZones = [] } = {},
 ) {
   if (!isValidCoord(userCoords)) return null;
   if (accuracyMeters !== null && accuracyMeters !== undefined) {
@@ -10576,7 +10905,9 @@ export function detectNearbyZoneAlert(
     if (!Number.isFinite(acc) || acc > maxAccuracyMeters) return null;
   }
 
-  const maxRadius = Number(radiusMeters) > 0 ? Number(radiusMeters) : 550;
+  const criteria = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
+  const maxRadius = Number(radiusMeters) > 0 ? Number(radiusMeters) : criteria.alertRadiusMeters || 550;
+  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const excludedSet = new Set(Array.isArray(excludedZones) ? excludedZones : Array.from(excludedZones || []));
   const zoneLabels = {
     ...DEFAULT_ZONE_LABELS,
@@ -10602,7 +10933,12 @@ export function detectNearbyZoneAlert(
     if (!best || distanceMeters < best.distanceMeters) {
       const foods = Array.isArray(foodPool[z]) ? foodPool[z] : [];
       const sights = Array.isArray(sightPool[z]) ? sightPool[z] : [];
-      const topFood = foods[0] || null;
+      const topFood =
+        (criteria.maxPerPersonJpy > 0
+          ? foods.find((f) => Math.round(Number(f.estimatedJpy || 0) / travelerCount) <= criteria.maxPerPersonJpy)
+          : null) ||
+        foods[0] ||
+        null;
       const topSight = sights[0] || null;
       const firstTarget = topFood || topSight;
       if (!firstTarget) continue;
@@ -10620,4 +10956,970 @@ export function detectNearbyZoneAlert(
     }
   }
   return best;
+}
+
+export function isFoodStampSpot(spot) {
+  return Boolean(spot && (spot.isFoodSpot || spot.category === '먹방'));
+}
+
+function inferFoodStampMeta(spot) {
+  const text = `${spot?.name || ''} ${spot?.signature || ''}`;
+  if (/타코야키|와나카|쿠쿠루|아카오니/i.test(text)) return { icon: '🐙', tag: '타코야키' };
+  if (/오코노미야키|야키소바|아지노야|치보|미즈노/i.test(text)) return { icon: '🥞', tag: '오코노미야키' };
+  if (/규카츠|돈카츠|미소카츠|모토무라/i.test(text)) return { icon: '🥩', tag: '규카츠' };
+  if (/야키니쿠|와규|잇토|리키마루|징기스칸/i.test(text)) return { icon: '🔥', tag: '야키니쿠' };
+  if (/라멘|이치란|츠케멘|우동|소바/i.test(text)) return { icon: '🍜', tag: '라멘·면' };
+  if (/스시|초밥|카이센동|해산물|시장|구로몬|키즈|쓰키지/i.test(text)) return { icon: '🍣', tag: '해산물·시장' };
+  if (/치즈케이크|리쿠로|디저트|카페|커피|토스트|말차/i.test(text)) return { icon: '🍰', tag: '디저트·카페' };
+  if (/호라이|부타만|만두|교자|모츠나베|테바사키|이자카야|야키토리/i.test(text)) return { icon: '🥟', tag: '로컬 먹방' };
+  return { icon: '🍽️', tag: '맛집' };
+}
+
+export function toggleFoodStamp(state, spotId) {
+  const cleanId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!cleanId) return state;
+  const isSpotDone = Array.isArray(state?.completedSpotIds) && state.completedSpotIds.includes(cleanId);
+  const prevMap =
+    state?.foodStamps && typeof state.foodStamps === 'object' && !Array.isArray(state.foodStamps)
+      ? state.foodStamps
+      : {};
+  const currentlyStamped = prevMap[cleanId] === true ? true : prevMap[cleanId] === false ? false : isSpotDone;
+  const nextMap = { ...prevMap };
+  if (currentlyStamped) {
+    if (isSpotDone) nextMap[cleanId] = false;
+    else delete nextMap[cleanId];
+  } else {
+    if (isSpotDone) delete nextMap[cleanId];
+    else nextMap[cleanId] = true;
+  }
+  return {
+    ...state,
+    foodStamps: nextMap,
+  };
+}
+
+export function buildFoodStampRally(tripData, state) {
+  const safeData = tripData || {};
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const stampMap =
+    state?.foodStamps && typeof state.foodStamps === 'object' && !Array.isArray(state.foodStamps)
+      ? state.foodStamps
+      : {};
+  const stamps = [];
+
+  for (const day of days) {
+    const evalDay = evaluateDaySchedule(day, state, safeData);
+    for (const r of evalDay.spots || []) {
+      if (!isFoodStampSpot(r) || r.skipped) continue;
+      const manualVal = stampMap[r.id];
+      const spotCompleted = Boolean(r.completed);
+      const stamped = manualVal === true ? true : manualVal === false ? false : spotCompleted;
+      const autoLinked = Boolean(stamped && spotCompleted && manualVal !== false);
+      const stampSource = !stamped ? 'none' : autoLinked ? 'spot-auto' : 'manual';
+      const visitedTime =
+        r.hasActualCompletedAt && Number.isFinite(r.completedAtMin)
+          ? formatMinutesToTime(r.completedAtMin)
+          : r.effectiveTime || '';
+      const meta = inferFoodStampMeta(r);
+      stamps.push({
+        id: r.id,
+        spotId: r.id,
+        dayId: day.id,
+        dayShortLabel: day.shortLabel || day.id,
+        name: r.name,
+        signature: r.signature || '',
+        area: r.area || '',
+        time: r.effectiveTime || r.time || '',
+        visitedTime,
+        hasActualCompletedAt: Boolean(r.hasActualCompletedAt),
+        icon: meta.icon,
+        tag: meta.tag,
+        spotCompleted,
+        stamped,
+        autoLinked,
+        stampSource,
+      });
+    }
+  }
+
+  const totalCount = stamps.length;
+  const completedCount = stamps.filter((s) => s.stamped).length;
+  const autoLinkedCount = stamps.filter((s) => s.autoLinked).length;
+  const manualCount = stamps.filter((s) => s.stampSource === 'manual').length;
+  const remainingCount = Math.max(0, totalCount - completedCount);
+  const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+  const isAllComplete = totalCount > 0 && completedCount === totalCount;
+
+  return {
+    stamps,
+    totalCount,
+    completedCount,
+    autoLinkedCount,
+    manualCount,
+    remainingCount,
+    percent,
+    isAllComplete,
+  };
+}
+
+export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {}) {
+  const safeData = tripData || {};
+  const summary = computeSummary(safeData, state);
+  const dest = resolveTripDestination(state);
+  const periodLabel = hasConfiguredTripPeriod(state)
+    ? formatHeaderPeriodLabel(state.tripPeriod)
+    : '여행 기간 미설정';
+
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const visitedEntries = [];
+
+  for (const day of days) {
+    const evalDay = evaluateDaySchedule(day, state, safeData);
+    for (const r of evalDay.spots || []) {
+      const isFood = isFoodStampSpot(r);
+      if (r.completed) {
+        const visitedTime =
+          r.hasActualCompletedAt && Number.isFinite(r.completedAtMin)
+            ? formatMinutesToTime(r.completedAtMin)
+            : r.effectiveTime || '';
+        const entry = {
+          dayId: day.id,
+          dayShortLabel: day.shortLabel || day.id,
+          spotId: r.id,
+          name: r.name,
+          area: r.area || '',
+          visitedTime,
+          hasActualCompletedAt: Boolean(r.hasActualCompletedAt),
+          isFood,
+        };
+        visitedEntries.push(entry);
+      }
+    }
+  }
+
+  const foodRally = buildFoodStampRally(safeData, state);
+  const foodTotalCount = foodRally.totalCount;
+  const foodVisitedEntries = foodRally.stamps
+    .filter((st) => st.stamped)
+    .map((st) => ({
+      dayId: st.dayId,
+      dayShortLabel: st.dayShortLabel,
+      spotId: st.spotId,
+      name: st.name,
+      area: st.area,
+      visitedTime: st.visitedTime,
+      hasActualCompletedAt: st.hasActualCompletedAt,
+      isFood: true,
+      autoLinked: st.autoLinked,
+      stampSource: st.stampSource,
+    }));
+
+  const fmtJpy = (n) => `¥${Math.round(Number(n || 0)).toLocaleString('ko-KR')}`;
+  const fmtKrw = (n) => `${Math.round(Number(n || 0)).toLocaleString('ko-KR')}원`;
+  const localSpentJpy = Number(summary.spotSpentJpy || 0) + Number(summary.extraSpentJpy || 0);
+
+  const lines = [
+    `✈️ ${dest.cityLabel} 여행 요약 리포트 (${periodLabel} · ${summary.travelerCount}명)`,
+    `📍 일정 진행: ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)`,
+    `🍽️ 먹거리 도장깨기: ${foodVisitedEntries.length}/${foodTotalCount}곳 완료`,
+    `💰 총 지출: ${fmtJpy(summary.totalSpentJpy)} (약 ${fmtKrw(summary.totalSpentKrw)}) · 1인 ${fmtJpy(summary.perPerson.spentJpy)} (${fmtKrw(summary.perPerson.spentKrw)})`,
+    `   └ 현지 사용 ${fmtJpy(localSpentJpy)}${summary.flightCostKrw > 0 ? ` · 항공 ${fmtKrw(summary.flightCostKrw)}` : ''}${summary.accommodationCostKrw > 0 ? ` · 숙소 ${fmtKrw(summary.accommodationCostKrw)}` : ''}`,
+    '',
+    '✅ 완료된 일정',
+  ];
+
+  if (visitedEntries.length > 0) {
+    for (const item of visitedEntries) {
+      const timeTag = item.visitedTime
+        ? `${item.dayShortLabel} ${item.visitedTime}${item.hasActualCompletedAt ? ' 실제 방문' : ''}`
+        : item.dayShortLabel;
+      lines.push(`- [${timeTag}] ${item.name}${item.area ? ` (${item.area})` : ''}`);
+    }
+  } else {
+    lines.push('- 아직 완료 체크한 일정이 없습니다.');
+  }
+
+  lines.push('');
+  lines.push(`🍜 먹거리 도장깨기 (${foodVisitedEntries.length}/${foodTotalCount}곳)`);
+  if (foodVisitedEntries.length > 0) {
+    lines.push(foodVisitedEntries.map((f) => `✓ ${f.name}`).join(' · '));
+  } else {
+    lines.push('- 아직 완료한 먹거리 스팟이 없습니다.');
+  }
+
+  const generatedDate = new Date(now);
+  if (!Number.isNaN(generatedDate.getTime())) {
+    const hh = String(generatedDate.getHours()).padStart(2, '0');
+    const mm = String(generatedDate.getMinutes()).padStart(2, '0');
+    lines.push('');
+    lines.push(`작성 시각 ${hh}:${mm}`);
+  }
+
+  return {
+    text: lines.join('\n'),
+    completedCount: summary.completedCount,
+    totalSpots: summary.totalSpots,
+    progressPercent: summary.progressPercent,
+    foodCompletedCount: foodVisitedEntries.length,
+    foodTotalCount,
+    foodStampRally: foodRally,
+    totalSpentJpy: summary.totalSpentJpy,
+    totalSpentKrw: summary.totalSpentKrw,
+    perPersonSpentJpy: summary.perPerson.spentJpy,
+    perPersonSpentKrw: summary.perPerson.spentKrw,
+    visitedEntries,
+    foodVisitedEntries,
+  };
+}
+
+// =========================================================================
+// 순수 JS ISO/IEC 18004 QR 코드 생성기 (ECC-L, Version 1~10) & 카톡 초대 문구
+// =========================================================================
+const QR_GF_EXP = new Uint8Array(512);
+const QR_GF_LOG = new Uint8Array(256);
+(() => {
+  let x = 1;
+  for (let i = 0; i < 255; i += 1) {
+    QR_GF_EXP[i] = x;
+    QR_GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i += 1) {
+    QR_GF_EXP[i] = QR_GF_EXP[i - 255];
+  }
+})();
+
+function qrGfMul(a, b) {
+  if (a === 0 || b === 0) return 0;
+  return QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]];
+}
+
+function qrRsEncode(dataBlock, ecCount) {
+  let gen = [1];
+  for (let i = 0; i < ecCount; i += 1) {
+    const next = new Array(gen.length + 1).fill(0);
+    const factor = QR_GF_EXP[i];
+    for (let j = 0; j < gen.length; j += 1) {
+      next[j] ^= gen[j];
+      next[j + 1] ^= qrGfMul(gen[j], factor);
+    }
+    gen = next;
+  }
+  const msg = new Uint8Array(dataBlock.length + ecCount);
+  msg.set(dataBlock);
+  for (let i = 0; i < dataBlock.length; i += 1) {
+    const coef = msg[i];
+    if (coef !== 0) {
+      for (let j = 0; j < gen.length; j += 1) {
+        msg[i + j] ^= qrGfMul(gen[j], coef);
+      }
+    }
+  }
+  return msg.slice(dataBlock.length);
+}
+
+const QR_VERSION_SPECS_L = [
+  null,
+  { version: 1, maxBytes: 17, totalData: 19, ecPerBlock: 7, blocks: [[1, 19]], align: [] },
+  { version: 2, maxBytes: 32, totalData: 34, ecPerBlock: 10, blocks: [[1, 34]], align: [6, 18] },
+  { version: 3, maxBytes: 53, totalData: 55, ecPerBlock: 15, blocks: [[1, 55]], align: [6, 22] },
+  { version: 4, maxBytes: 78, totalData: 80, ecPerBlock: 20, blocks: [[1, 80]], align: [6, 26] },
+  { version: 5, maxBytes: 106, totalData: 108, ecPerBlock: 26, blocks: [[1, 108]], align: [6, 30] },
+  { version: 6, maxBytes: 134, totalData: 136, ecPerBlock: 18, blocks: [[2, 68]], align: [6, 34] },
+  { version: 7, maxBytes: 154, totalData: 156, ecPerBlock: 20, blocks: [[2, 78]], align: [6, 22, 38] },
+  { version: 8, maxBytes: 192, totalData: 194, ecPerBlock: 24, blocks: [[2, 97]], align: [6, 24, 42] },
+  { version: 9, maxBytes: 230, totalData: 232, ecPerBlock: 30, blocks: [[2, 116]], align: [6, 26, 46] },
+  { version: 10, maxBytes: 271, totalData: 274, ecPerBlock: 18, blocks: [[2, 68], [2, 69]], align: [6, 28, 50] },
+];
+
+export function generateQrMatrix(text) {
+  const rawStr = String(text || '');
+  let bytes = new TextEncoder().encode(rawStr);
+  if (bytes.length > 271) {
+    bytes = bytes.slice(0, 271);
+  }
+  const spec = QR_VERSION_SPECS_L.find((s) => s && bytes.length <= s.maxBytes) || QR_VERSION_SPECS_L[10];
+  const { version, totalData, ecPerBlock, blocks, align } = spec;
+  const size = version * 4 + 17;
+
+  // 1) 비트 스트림 (Byte mode 0100)
+  const bitBuf = [];
+  const pushBits = (val, len) => {
+    for (let i = len - 1; i >= 0; i -= 1) {
+      bitBuf.push((val >>> i) & 1);
+    }
+  };
+  pushBits(0b0100, 4);
+  pushBits(bytes.length, version >= 10 ? 16 : 8);
+  for (const b of bytes) {
+    pushBits(b, 8);
+  }
+  const totalDataBits = totalData * 8;
+  const termLen = Math.min(4, totalDataBits - bitBuf.length);
+  pushBits(0, termLen);
+  while (bitBuf.length % 8 !== 0) {
+    bitBuf.push(0);
+  }
+  let padToggle = 0;
+  while (bitBuf.length < totalDataBits) {
+    pushBits(padToggle === 0 ? 0xec : 0x11, 8);
+    padToggle ^= 1;
+  }
+
+  const dataCw = new Uint8Array(totalData);
+  for (let i = 0; i < totalData; i += 1) {
+    let v = 0;
+    for (let b = 0; b < 8; b += 1) {
+      v = (v << 1) | bitBuf[i * 8 + b];
+    }
+    dataCw[i] = v;
+  }
+
+  // 2) 블록 분할 + Reed-Solomon ECC + 인터리브
+  const dataBlocks = [];
+  const ecBlocks = [];
+  let offset = 0;
+  for (const [count, len] of blocks) {
+    for (let c = 0; c < count; c += 1) {
+      const blk = dataCw.slice(offset, offset + len);
+      offset += len;
+      dataBlocks.push(blk);
+      ecBlocks.push(qrRsEncode(blk, ecPerBlock));
+    }
+  }
+  const interleaved = [];
+  const maxDataLen = Math.max(...dataBlocks.map((b) => b.length));
+  for (let i = 0; i < maxDataLen; i += 1) {
+    for (const blk of dataBlocks) {
+      if (i < blk.length) interleaved.push(blk[i]);
+    }
+  }
+  for (let i = 0; i < ecPerBlock; i += 1) {
+    for (const ec of ecBlocks) {
+      interleaved.push(ec[i]);
+    }
+  }
+
+  // 3) 기능 패턴 배치
+  const modules = Array.from({ length: size }, () => Array(size).fill(false));
+  const isFunction = Array.from({ length: size }, () => Array(size).fill(false));
+  const setFn = (r, c, dark) => {
+    if (r < 0 || r >= size || c < 0 || c >= size) return;
+    modules[r][c] = Boolean(dark);
+    isFunction[r][c] = true;
+  };
+  const drawFinder = (topR, leftC) => {
+    for (let dr = -1; dr <= 7; dr += 1) {
+      for (let dc = -1; dc <= 7; dc += 1) {
+        const rr = topR + dr;
+        const cc = leftC + dc;
+        if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
+        const dist = Math.max(Math.abs(dr - 3), Math.abs(dc - 3));
+        setFn(rr, cc, dist !== 2 && dist !== 4);
+      }
+    }
+  };
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+
+  for (let i = 8; i < size - 8; i += 1) {
+    setFn(6, i, i % 2 === 0);
+    setFn(i, 6, i % 2 === 0);
+  }
+
+  for (const r of align) {
+    for (const c of align) {
+      if (isFunction[r][c]) continue;
+      for (let dr = -2; dr <= 2; dr += 1) {
+        for (let dc = -2; dc <= 2; dc += 1) {
+          setFn(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+        }
+      }
+    }
+  }
+
+  // 포맷 정보 영역 예약 + Dark module
+  for (let i = 0; i <= 8; i += 1) {
+    if (i !== 6) {
+      isFunction[8][i] = true;
+      isFunction[i][8] = true;
+    }
+  }
+  for (let i = size - 8; i < size; i += 1) {
+    isFunction[8][i] = true;
+    isFunction[i][8] = true;
+  }
+  setFn(size - 8, 8, true);
+
+  // V7+ 버전 정보
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i += 1) {
+      rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    }
+    const verBits = (version << 12) | rem;
+    for (let i = 0; i < 18; i += 1) {
+      const bit = ((verBits >>> i) & 1) !== 0;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFn(b, a, bit);
+      setFn(a, b, bit);
+    }
+  }
+
+  // 4) 데이터 비트 지그재그 배치
+  const totalBits = interleaved.length * 8;
+  let bitIdx = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert += 1) {
+      const upward = ((right + 1) & 2) === 0;
+      const r = upward ? size - 1 - vert : vert;
+      for (let j = 0; j < 2; j += 1) {
+        const c = right - j;
+        if (!isFunction[r][c]) {
+          let dark = false;
+          if (bitIdx < totalBits) {
+            const byteVal = interleaved[bitIdx >>> 3];
+            dark = ((byteVal >>> (7 - (bitIdx & 7))) & 1) !== 0;
+            bitIdx += 1;
+          }
+          modules[r][c] = dark;
+        }
+      }
+    }
+  }
+
+  // 5) 마스크 평가 & 포맷 정보 기록
+  const applyFormat = (grid, maskId) => {
+    const data = (1 << 3) | maskId; // ECC-L = 01
+    let rem = data;
+    for (let i = 0; i < 10; i += 1) {
+      rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    }
+    const fmt = ((data << 10) | rem) ^ 0x5412;
+    for (let i = 0; i <= 5; i += 1) grid[8][i] = ((fmt >>> i) & 1) !== 0;
+    grid[8][7] = ((fmt >>> 6) & 1) !== 0;
+    grid[8][8] = ((fmt >>> 7) & 1) !== 0;
+    grid[7][8] = ((fmt >>> 8) & 1) !== 0;
+    for (let i = 9; i < 15; i += 1) grid[14 - i][8] = ((fmt >>> i) & 1) !== 0;
+
+    for (let i = 0; i < 7; i += 1) grid[size - 1 - i][8] = ((fmt >>> i) & 1) !== 0;
+    for (let i = 7; i < 15; i += 1) grid[8][size - 15 + i] = ((fmt >>> i) & 1) !== 0;
+    grid[size - 8][8] = true;
+  };
+
+  const maskInvert = (maskId, r, c) => {
+    switch (maskId) {
+      case 0: return (r + c) % 2 === 0;
+      case 1: return r % 2 === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5: return ((r * c) % 2 + (r * c) % 3) === 0;
+      case 6: return (((r * c) % 2 + (r * c) % 3) % 2) === 0;
+      case 7: return (((r + c) % 2 + (r * c) % 3) % 2) === 0;
+      default: return false;
+    }
+  };
+
+  const scorePenalty = (grid) => {
+    let penalty = 0;
+    for (let r = 0; r < size; r += 1) {
+      let runColor = grid[r][0];
+      let runLen = 1;
+      for (let c = 1; c < size; c += 1) {
+        if (grid[r][c] === runColor) {
+          runLen += 1;
+          if (runLen === 5) penalty += 3;
+          else if (runLen > 5) penalty += 1;
+        } else {
+          runColor = grid[r][c];
+          runLen = 1;
+        }
+      }
+    }
+    for (let c = 0; c < size; c += 1) {
+      let runColor = grid[0][c];
+      let runLen = 1;
+      for (let r = 1; r < size; r += 1) {
+        if (grid[r][c] === runColor) {
+          runLen += 1;
+          if (runLen === 5) penalty += 3;
+          else if (runLen > 5) penalty += 1;
+        } else {
+          runColor = grid[r][c];
+          runLen = 1;
+        }
+      }
+    }
+    for (let r = 0; r < size - 1; r += 1) {
+      for (let c = 0; c < size - 1; c += 1) {
+        const v = grid[r][c];
+        if (grid[r][c + 1] === v && grid[r + 1][c] === v && grid[r + 1][c + 1] === v) {
+          penalty += 3;
+        }
+      }
+    }
+    let darkCount = 0;
+    for (let r = 0; r < size; r += 1) {
+      for (let c = 0; c < size; c += 1) {
+        if (grid[r][c]) darkCount += 1;
+      }
+    }
+    const pct = (darkCount * 100) / (size * size);
+    penalty += Math.floor(Math.abs(pct - 50) / 5) * 10;
+    return penalty;
+  };
+
+  let bestMask = 0;
+  let bestPenalty = Infinity;
+  let bestGrid = null;
+  for (let m = 0; m < 8; m += 1) {
+    const candidate = modules.map((row, r) =>
+      row.map((val, c) => (!isFunction[r][c] && maskInvert(m, r, c) ? !val : val)),
+    );
+    applyFormat(candidate, m);
+    const p = scorePenalty(candidate);
+    if (p < bestPenalty) {
+      bestPenalty = p;
+      bestMask = m;
+      bestGrid = candidate;
+    }
+  }
+
+  return {
+    version,
+    size,
+    mask: bestMask,
+    modules: bestGrid || modules,
+  };
+}
+
+export function renderQrCodeSvg(text, { label = '동기화 방 QR 코드', quietZone = 4 } = {}) {
+  const { size, modules } = generateQrMatrix(text);
+  const q = Math.max(2, Math.round(Number(quietZone) || 4));
+  const total = size + q * 2;
+  const cmds = [];
+  for (let r = 0; r < size; r += 1) {
+    for (let c = 0; c < size; c += 1) {
+      if (modules[r][c]) {
+        cmds.push(`M${c + q} ${r + q}h1v1h-1z`);
+      }
+    }
+  }
+  return `<svg class="sync-qr-svg" viewBox="0 0 ${total} ${total}" width="100%" height="100%" shape-rendering="crispEdges" role="img" aria-label="${escapeHtml(label)}"><rect width="${total}" height="${total}" fill="#ffffff"/><path d="${cmds.join('')}" fill="#181a2a"/></svg>`;
+}
+
+export function buildSyncKakaoInviteText({ roomCode = '', shareUrl = '', state = null, tripData = null } = {}) {
+  const dest = resolveTripDestination(state || {});
+  const periodLabel = state && hasConfiguredTripPeriod(state)
+    ? formatHeaderPeriodLabel(state.tripPeriod)
+    : '2박 3일';
+  const count = clampTravelerCount(state?.settings?.travelerCount, clampTravelerCount(tripData?.meta?.travelerCount, 3));
+  const roomShort = String(roomCode || '').trim().slice(-6).toUpperCase() || 'SYNC';
+  return [
+    `✈️ [${dest.cityLabel} 여행 가이드] 동행자 ${count}명 실시간 동기화 초대`,
+    `📅 일정: ${periodLabel} · 방 코드 ${roomShort}`,
+    '아래 링크를 열거나 화면 QR 코드를 스캔하면 일정·체크·지출이 자동으로 맞춰집니다.',
+    shareUrl,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+// =========================================================================
+// 오프라인 수정 대기 큐(체크·지출·메모) & 네트워크 복귀(online) 재시도 동기화
+// =========================================================================
+export const OFFLINE_SYNC_QUEUE_STORAGE_KEY = 'osaka-trip-mate-offline-sync-queue-v1';
+
+function isPersonalChecklistItemId(id = '', tripData = null) {
+  const clean = String(id || '').trim();
+  if (!clean) return false;
+  if (/^(pre|in)-/.test(clean)) return true;
+  if (tripData) {
+    return getPersonalChecklistIdSet(tripData).has(clean);
+  }
+  return false;
+}
+
+export function classifyOfflineSyncChanges(prevState, nextState, tripData = null) {
+  const categories = [];
+  const prev = prevState && typeof prevState === 'object' ? prevState : {};
+  const next = nextState && typeof nextState === 'object' ? nextState : {};
+  const diffJson = (a, b) => stableSyncStringify(a ?? null) !== stableSyncStringify(b ?? null);
+
+  const sharedPrevChecked = Array.isArray(prev.checkedItems)
+    ? prev.checkedItems.filter((id) => !isPersonalChecklistItemId(id, tripData)).sort()
+    : [];
+  const sharedNextChecked = Array.isArray(next.checkedItems)
+    ? next.checkedItems.filter((id) => !isPersonalChecklistItemId(id, tripData)).sort()
+    : [];
+
+  if (
+    diffJson(prev.completedSpotIds, next.completedSpotIds) ||
+    diffJson(prev.skippedSpotIds, next.skippedSpotIds) ||
+    diffJson(prev.spotCompletedAt, next.spotCompletedAt) ||
+    diffJson(prev.foodStamps, next.foodStamps) ||
+    diffJson(sharedPrevChecked, sharedNextChecked)
+  ) {
+    categories.push('check');
+  }
+
+  if (
+    diffJson(prev.spotExpenses, next.spotExpenses) ||
+    diffJson(prev.extraExpenses, next.extraExpenses) ||
+    diffJson(prev.settings, next.settings)
+  ) {
+    categories.push('expense');
+  }
+
+  if (
+    diffJson(prev.spotNotes, next.spotNotes) ||
+    diffJson(prev.lockerMemos, next.lockerMemos) ||
+    diffJson(prev.shoppingItems, next.shoppingItems) ||
+    diffJson(prev.customSpotOverrides, next.customSpotOverrides) ||
+    diffJson(prev.customAddedSpots, next.customAddedSpots)
+  ) {
+    categories.push('note');
+  }
+
+  if (categories.length === 0) {
+    const prevForShared = { ...prev, checkedItems: sharedPrevChecked };
+    const nextForShared = { ...next, checkedItems: sharedNextChecked };
+    if (hasSharedSyncChanges(prevForShared, nextForShared, tripData)) {
+      categories.push('schedule');
+    }
+  }
+
+  return categories;
+}
+
+export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalState, categories = [], tripData = null) {
+  const remote = normalizeState(remoteState || {}, tripData);
+  const local = normalizeState(queuedLocalState || {}, tripData);
+  const cats = new Set(Array.isArray(categories) && categories.length > 0 ? categories : ['check', 'expense', 'note', 'schedule']);
+
+  const merged = { ...remote };
+  const mergeById = (remoteArr = [], localArr = []) => {
+    const map = new Map();
+    for (const item of remoteArr) {
+      if (item && item.id) map.set(item.id, item);
+    }
+    for (const item of localArr) {
+      if (item && item.id) map.set(item.id, item);
+    }
+    return Array.from(map.values());
+  };
+
+  if (cats.has('check')) {
+    const completedSet = new Set([...(remote.completedSpotIds || []), ...(local.completedSpotIds || [])]);
+    const skippedSet = new Set([...(remote.skippedSpotIds || []), ...(local.skippedSpotIds || [])]);
+    for (const id of completedSet) skippedSet.delete(id);
+    const sharedChecked = new Set([
+      ...(remote.checkedItems || []).filter((id) => !isPersonalChecklistItemId(id, tripData)),
+      ...(local.checkedItems || []).filter((id) => !isPersonalChecklistItemId(id, tripData)),
+    ]);
+    merged.completedSpotIds = Array.from(completedSet);
+    merged.skippedSpotIds = Array.from(skippedSet);
+    merged.spotCompletedAt = { ...(remote.spotCompletedAt || {}), ...(local.spotCompletedAt || {}) };
+    const mergedFoodStamps = { ...(remote.foodStamps || {}), ...(local.foodStamps || {}) };
+    const remoteCompletedSet = new Set(remote.completedSpotIds || []);
+    for (const id of local.completedSpotIds || []) {
+      if (!remoteCompletedSet.has(id) && mergedFoodStamps[id] === false && local.foodStamps?.[id] !== false) {
+        delete mergedFoodStamps[id];
+      }
+    }
+    merged.foodStamps = mergedFoodStamps;
+    merged.checkedItems = Array.from(sharedChecked);
+  }
+
+  if (cats.has('expense')) {
+    merged.spotExpenses = { ...(remote.spotExpenses || {}), ...(local.spotExpenses || {}) };
+    merged.extraExpenses = mergeById(remote.extraExpenses, local.extraExpenses);
+    merged.settings = { ...(remote.settings || {}), ...(local.settings || {}) };
+  }
+
+  if (cats.has('note')) {
+    merged.spotNotes = { ...(remote.spotNotes || {}), ...(local.spotNotes || {}) };
+    merged.lockerMemos = mergeById(remote.lockerMemos, local.lockerMemos);
+    merged.shoppingItems = mergeById(remote.shoppingItems, local.shoppingItems);
+    merged.customSpotOverrides = { ...(remote.customSpotOverrides || {}), ...(local.customSpotOverrides || {}) };
+    const nextCustom = { ...(remote.customAddedSpots || {}) };
+    for (const [dayId, list] of Object.entries(local.customAddedSpots || {})) {
+      nextCustom[dayId] = mergeById(nextCustom[dayId] || [], list || []);
+    }
+    merged.customAddedSpots = nextCustom;
+  }
+
+  if (cats.has('schedule')) {
+    merged.transitSelections = { ...(remote.transitSelections || {}), ...(local.transitSelections || {}) };
+    merged.planBSelections = { ...(remote.planBSelections || {}), ...(local.planBSelections || {}) };
+    merged.spotTimeOffsets = { ...(remote.spotTimeOffsets || {}), ...(local.spotTimeOffsets || {}) };
+  }
+
+  return normalizeState(merged, tripData);
+}
+
+export function createOfflineSyncQueue({
+  storage = null,
+  storageKey = OFFLINE_SYNC_QUEUE_STORAGE_KEY,
+  maxEntries = 50,
+} = {}) {
+  let memoryMap = {};
+
+  const readStore = () => {
+    if (storage && typeof storage.getItem === 'function') {
+      try {
+        const raw = storage.getItem(storageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            memoryMap = parsed;
+            return parsed;
+          }
+        }
+      } catch {
+        // fallback to memoryMap
+      }
+    }
+    return memoryMap;
+  };
+
+  const writeStore = (nextMap) => {
+    memoryMap = nextMap;
+    if (storage && typeof storage.setItem === 'function') {
+      try {
+        storage.setItem(storageKey, JSON.stringify(nextMap));
+      } catch {
+        // ignore storage quota / restriction
+      }
+    }
+  };
+
+  function getBucket(roomCode) {
+    const cleanRoom = sanitizeSyncRoomCode(roomCode);
+    if (!cleanRoom) return null;
+    const all = readStore();
+    return all[cleanRoom] || null;
+  }
+
+  function enqueue({ roomCode = '', categories = [], summary = '', state = null, tripData = null } = {}) {
+    const cleanRoom = sanitizeSyncRoomCode(roomCode);
+    if (!cleanRoom || !state) return { ok: false, reason: 'invalid-args', pendingCount: 0 };
+    const all = { ...readStore() };
+    const prevBucket = all[cleanRoom] && typeof all[cleanRoom] === 'object' ? all[cleanRoom] : { entries: [], attempts: 0, lastError: '' };
+    const prevEntries = Array.isArray(prevBucket.entries) ? prevBucket.entries : [];
+    const safeCats = Array.isArray(categories) && categories.length > 0 ? categories : ['schedule'];
+    const nextEntry = {
+      id: `oq-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      categories: safeCats,
+      summary: String(summary || ''),
+      createdAt: Date.now(),
+    };
+    const nextEntries = [...prevEntries, nextEntry].slice(-Math.max(1, Number(maxEntries) || 50));
+    all[cleanRoom] = {
+      entries: nextEntries,
+      attempts: Number(prevBucket.attempts || 0),
+      lastError: String(prevBucket.lastError || ''),
+      updatedAt: Date.now(),
+      latestState: stripSensitiveForSync(state, tripData),
+    };
+    writeStore(all);
+    return { ok: true, pendingCount: nextEntries.length, summary: getSummary(cleanRoom) };
+  }
+
+  function getEntries(roomCode) {
+    const bucket = getBucket(roomCode);
+    return Array.isArray(bucket?.entries) ? [...bucket.entries] : [];
+  }
+
+  function getPendingCount(roomCode) {
+    return getEntries(roomCode).length;
+  }
+
+  function getSummary(roomCode) {
+    const bucket = getBucket(roomCode);
+    const entries = Array.isArray(bucket?.entries) ? bucket.entries : [];
+    let checkCount = 0;
+    let expenseCount = 0;
+    let noteCount = 0;
+    let scheduleCount = 0;
+    const catSet = new Set();
+    for (const e of entries) {
+      const cats = Array.isArray(e?.categories) ? e.categories : [];
+      for (const c of cats) catSet.add(c);
+      if (cats.includes('check')) checkCount += 1;
+      if (cats.includes('expense')) expenseCount += 1;
+      if (cats.includes('note')) noteCount += 1;
+      if (cats.includes('schedule')) scheduleCount += 1;
+    }
+    return {
+      totalCount: entries.length,
+      checkCount,
+      expenseCount,
+      noteCount,
+      scheduleCount,
+      categories: Array.from(catSet),
+      attempts: Number(bucket?.attempts || 0),
+      lastError: String(bucket?.lastError || ''),
+      latestState: bucket?.latestState || null,
+    };
+  }
+
+  function clear(roomCode) {
+    const cleanRoom = sanitizeSyncRoomCode(roomCode);
+    if (!cleanRoom) return;
+    const all = { ...readStore() };
+    if (cleanRoom in all) {
+      delete all[cleanRoom];
+      writeStore(all);
+    }
+  }
+
+  async function flush({
+    roomCode = '',
+    syncClient = null,
+    tripData = null,
+    getOnline = () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+    maxRetries = 3,
+    retryDelayMs = 0,
+  } = {}) {
+    const cleanRoom = sanitizeSyncRoomCode(roomCode);
+    if (!cleanRoom) return { ok: false, reason: 'invalid-room', pendingCount: 0 };
+    const bucket = getBucket(cleanRoom);
+    const entries = Array.isArray(bucket?.entries) ? bucket.entries : [];
+    if (entries.length === 0 || !bucket?.latestState) {
+      return { ok: true, flushedCount: 0, pendingCount: 0 };
+    }
+    if (!getOnline()) {
+      return { ok: false, reason: 'offline', pendingCount: entries.length };
+    }
+    if (!syncClient || typeof syncClient.push !== 'function') {
+      return { ok: false, reason: 'no-client', pendingCount: entries.length };
+    }
+
+    const totalQueued = entries.length;
+    const allCategories = getSummary(cleanRoom).categories;
+    let stateToPush = bucket.latestState;
+    const maxTry = Math.max(1, Number(maxRetries) || 1);
+
+    for (let attempt = 1; attempt <= maxTry; attempt += 1) {
+      const res = await syncClient.push(stateToPush, tripData);
+      if (res?.ok) {
+        clear(cleanRoom);
+        return { ok: true, flushedCount: totalQueued, pendingCount: 0, rev: res.rev, attempts: attempt };
+      }
+      if (res?.reason === 'conflict' && res.remote?.state) {
+        stateToPush = stripSensitiveForSync(
+          mergeOfflineQueuedChangesIntoRemote(res.remote.state, stateToPush, allCategories, tripData),
+          tripData,
+        );
+        const retryAfterMerge = await syncClient.push(stateToPush, tripData);
+        if (retryAfterMerge?.ok) {
+          clear(cleanRoom);
+          return {
+            ok: true,
+            flushedCount: totalQueued,
+            pendingCount: 0,
+            rev: retryAfterMerge.rev,
+            mergedConflict: true,
+          };
+        }
+      }
+      if (res?.reason === 'offline' || res?.reason === 'unsupported') {
+        return { ok: false, reason: res.reason, pendingCount: entries.length };
+      }
+
+      const all = { ...readStore() };
+      if (all[cleanRoom]) {
+        all[cleanRoom] = {
+          ...all[cleanRoom],
+          attempts: Number(all[cleanRoom].attempts || 0) + 1,
+          lastError: String(res?.reason || 'push-failed'),
+          latestState: stateToPush,
+        };
+        writeStore(all);
+      }
+
+      if (attempt < maxTry && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+    }
+
+    return { ok: false, reason: 'retry-exhausted', pendingCount: entries.length };
+  }
+
+  return {
+    enqueue,
+    getEntries,
+    getPendingCount,
+    getSummary,
+    clear,
+    flush,
+  };
+}
+
+export function buildPhotoGalleryState(rawItems = [], initialIndex = 0) {
+  const source = Array.isArray(rawItems) ? rawItems : [];
+  const items = [];
+  const seenKeys = new Map();
+  let resolvedInitial = 0;
+
+  for (let i = 0; i < source.length; i += 1) {
+    const raw = source[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const src = typeof raw.src === 'string' ? raw.src.trim() : '';
+    if (!src) continue;
+    const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '여행 사진';
+    const caption = typeof raw.caption === 'string' ? raw.caption.trim() : '';
+    const fallbackSrc = typeof raw.fallbackSrc === 'string' ? raw.fallbackSrc.trim() : '';
+    const key = `${src}|${title}`;
+
+    let mappedIdx;
+    if (seenKeys.has(key)) {
+      mappedIdx = seenKeys.get(key);
+    } else {
+      mappedIdx = items.length;
+      seenKeys.set(key, mappedIdx);
+      items.push({ src, fallbackSrc, title, caption });
+    }
+    if (i === initialIndex) {
+      resolvedInitial = mappedIdx;
+    }
+  }
+
+  return {
+    items,
+    activeIndex: items.length > 0 ? Math.max(0, Math.min(items.length - 1, resolvedInitial)) : 0,
+  };
+}
+
+export function stepPhotoGalleryIndex(currentIndex, step, totalLength) {
+  const total = Math.floor(Number(totalLength || 0));
+  if (total <= 0) return 0;
+  const cur = Number.isFinite(Number(currentIndex)) ? Math.floor(Number(currentIndex)) : 0;
+  const delta = Number.isFinite(Number(step)) ? Math.trunc(Number(step)) : 1;
+  return (((cur + delta) % total) + total) % total;
+}
+
+export function resolveImageViewerSwipeStep(dx, dy, { thresholdPx = 40, ratio = 1.2 } = {}) {
+  const x = Number(dx);
+  const y = Number(dy);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return 0;
+  if (Math.abs(x) >= thresholdPx && Math.abs(x) > Math.abs(y) * ratio) {
+    return x < 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+export function formatPhotoCounterLabel(currentIndex, totalLength) {
+  const total = Math.floor(Number(totalLength || 0));
+  if (total <= 0) return '';
+  const cur = Number.isFinite(Number(currentIndex))
+    ? Math.max(0, Math.min(total - 1, Math.floor(Number(currentIndex))))
+    : 0;
+  return `${cur + 1}/${total}`;
 }
