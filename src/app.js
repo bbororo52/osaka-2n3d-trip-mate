@@ -115,6 +115,7 @@ import {
   getNearbyRecommendations,
   resolveNearbyContext,
   getWizardDraftExtraPassengerCount,
+  getNextSpotDepartureCountdown,
   getNextTrainDepartures,
   getNowSpot,
   getOpenOverlayLayerCount,
@@ -154,6 +155,8 @@ import {
   renderQrCodeSvg,
   sanitizeFontScale,
   sanitizeNearbyCriteria,
+  sanitizeSpeechVoiceGender,
+  SPEECH_VOICE_GENDER_OPTIONS,
   removeExtraExpense,
   removeFlightAttachmentMeta,
   removeFlightTicket,
@@ -192,6 +195,7 @@ import {
   setManualNowSpot,
   setSpotExpense,
   setSpotNote,
+  setSpotReview,
   setVjwQrMeta,
   stepPhotoGalleryIndex,
   shiftDayTimeOffset,
@@ -305,6 +309,7 @@ let taxFreeAmountInput = '5500';
 let taxFreeRate = 10;
 let activeDrag = null;
 let pendingResetScope = null;
+let resetModalBackedUp = false;
 let daySwipeState = null;
 let hasFatalRenderError = false;
 let bootLoadError = null;
@@ -356,6 +361,7 @@ const ARRIVAL_COOLDOWN_MS = 15 * 60 * 1000;
 const GPS_AUTO_PREF_KEY = 'osaka-trip-mate:gps-auto-v1';
 const NEARBY_ALERTS_PREF_KEY = 'osaka-trip-mate:nearby-alerts-v1';
 const FONT_SCALE_PREF_KEY = 'osaka-trip-mate:font-scale-v1';
+const SPEECH_VOICE_GENDER_PREF_KEY = 'osaka-trip-mate:speech-voice-gender-v1';
 const NEARBY_RECO_COOLDOWN_MS = 30 * 60 * 1000;
 const HIDE_COMPLETED_SPOTS_PREF_KEY = 'osaka-trip-mate:hide-completed-spots-v1';
 let gpsBannerDismissed = false;
@@ -390,6 +396,31 @@ function saveFontScalePref(scale) {
   }
 }
 applyFontScale(activeFontScale);
+let activeSpeechVoiceGender = (() => {
+  try {
+    return sanitizeSpeechVoiceGender(
+      safeLocalStorage ? safeLocalStorage.getItem(SPEECH_VOICE_GENDER_PREF_KEY) : 'female',
+    );
+  } catch {
+    return 'female';
+  }
+})();
+function saveSpeechVoiceGenderPref(gender) {
+  try {
+    if (safeLocalStorage) {
+      safeLocalStorage.setItem(SPEECH_VOICE_GENDER_PREF_KEY, sanitizeSpeechVoiceGender(gender));
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+if (typeof window !== 'undefined' && typeof window.speechSynthesis?.getVoices === 'function') {
+  try {
+    window.speechSynthesis.getVoices();
+  } catch {
+    // ignore speech voice warmup failure
+  }
+}
 let nearbyRecoAlertsEnabled = (() => {
   try {
     return safeLocalStorage ? safeLocalStorage.getItem(NEARBY_ALERTS_PREF_KEY) !== 'off' : true;
@@ -2511,21 +2542,110 @@ function saveQuickIntroDismissed(dismissed) {
   }
 }
 
-function buildPlaceFallbackArtDataUrl(category = '', title = '') {
-  const safeCat = String(category || '오사카').slice(0, 14);
-  const safeTitle = String(title || '여행 스팟').slice(0, 22);
-  let palette = ['#f97316', '#ea580c', '📍'];
-  if (/먹방|식당|오코노미|야키니쿠|스시|라멘|맛집|간식/i.test(safeCat + safeTitle)) {
-    palette = ['#d94e28', '#b45309', '🍽️'];
-  } else if (/공항|항공|역|라피트|이동|교통/i.test(safeCat + safeTitle)) {
-    palette = ['#1d4ed8', '#0f766e', '🚄'];
-  } else if (/숙소|호텔|체크인|체크아웃/i.test(safeCat + safeTitle)) {
-    palette = ['#0f766e', '#1f7a5a', '🏨'];
-  } else if (/쇼핑|면세|돈키|시장|마트/i.test(safeCat + safeTitle)) {
-    palette = ['#b45309', '#d97706', '🛍️'];
+const ZONE_THUMBNAIL_THEMES = Object.freeze({
+  'dotonbori-namba': {
+    key: 'dotonbori-namba',
+    label: '도톤보리·난바',
+    shortLabel: '도톤보리',
+    icon: '🦀',
+    from: '#d94e28',
+    to: '#ea580c',
+  },
+  'shinsaibashi-horie': {
+    key: 'shinsaibashi-horie',
+    label: '신사이바시·호리에',
+    shortLabel: '신사이바시',
+    icon: '🛍️',
+    from: '#6366f1',
+    to: '#4f46e5',
+  },
+  umeda: {
+    key: 'umeda',
+    label: '우메다',
+    shortLabel: '우메다',
+    icon: '🌃',
+    from: '#1e3a8a',
+    to: '#0f766e',
+  },
+  'kuromon-namba': {
+    key: 'kuromon-namba',
+    label: '구로몬·니폰바시',
+    shortLabel: '구로몬시장',
+    icon: '🍣',
+    from: '#b45309',
+    to: '#d97706',
+  },
+  shinsekai: {
+    key: 'shinsekai',
+    label: '신세카이·텐노지',
+    shortLabel: '신세카이',
+    icon: '🗼',
+    from: '#be123c',
+    to: '#e11d48',
+  },
+  castle: {
+    key: 'castle',
+    label: '오사카성·모리노미야',
+    shortLabel: '오사카성',
+    icon: '🏯',
+    from: '#0f766e',
+    to: '#15803d',
+  },
+  airport: {
+    key: 'airport',
+    label: '간사이공항·린쿠',
+    shortLabel: '간사이공항',
+    icon: '✈️',
+    from: '#0369a1',
+    to: '#1d4ed8',
+  },
+  'osaka-default': {
+    key: 'osaka-default',
+    label: '오사카',
+    shortLabel: '오사카',
+    icon: '📍',
+    from: '#475569',
+    to: '#334155',
+  },
+});
+
+function resolvePhotoZoneTheme({ zone = '', area = '', title = '', category = '' } = {}) {
+  const cleanZone = typeof zone === 'string' ? zone.trim() : '';
+  if (cleanZone && ZONE_THUMBNAIL_THEMES[cleanZone]) {
+    return ZONE_THUMBNAIL_THEMES[cleanZone];
   }
+  const combined = `${area} ${title} ${category}`;
+  if (/도톤보리|난바|호젠지|돈키호테|에비스바시/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES['dotonbori-namba'];
+  }
+  if (/신사이바시|호리에|아메리카무라|아메무라|헨나/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES['shinsaibashi-horie'];
+  }
+  if (/우메다|스카이빌딩|공중정원|한큐|오사카역|키지|카메스시|그란비아/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES.umeda;
+  }
+  if (/구로몬|니폰바시|닛폰바시|덴덴타운/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES['kuromon-namba'];
+  }
+  if (/신세카이|텐노지|츠텐카쿠|도부쓰엔마에|치토세/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES.shinsekai;
+  }
+  if (/오사카성|천수각|모리노미야/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES.castle;
+  }
+  if (/간사이|공항|KIX|ITM|라피트|항공|출국|입국|린쿠/i.test(combined)) {
+    return ZONE_THUMBNAIL_THEMES.airport;
+  }
+  return ZONE_THUMBNAIL_THEMES['osaka-default'];
+}
+
+function buildPlaceFallbackArtDataUrl(category = '', title = '', zoneTheme = null) {
+  const theme = zoneTheme || resolvePhotoZoneTheme({ title, category });
+  const safeCat = String(category || theme.label || '오사카').slice(0, 14);
+  const safeTitle = String(title || '여행 스팟').slice(0, 22);
+  const zoneLabel = String(theme.label || '오사카').slice(0, 16);
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette[0]}"/><stop offset="100%" stop-color="${palette[1]}"/></linearGradient></defs><rect width="640" height="320" fill="url(#g)"/><circle cx="560" cy="60" r="90" fill="#ffffff" fill-opacity="0.12"/><circle cx="90" cy="280" r="110" fill="#ffffff" fill-opacity="0.09"/><text x="36" y="130" font-family="sans-serif" font-size="22" font-weight="700" fill="#ffffff" fill-opacity="0.9">${esc(palette[2])} ${esc(safeCat)}</text><text x="36" y="180" font-family="sans-serif" font-size="30" font-weight="800" fill="#ffffff">${esc(safeTitle)}</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${theme.from}"/><stop offset="100%" stop-color="${theme.to}"/></linearGradient></defs><rect width="640" height="320" fill="url(#g)"/><circle cx="560" cy="60" r="90" fill="#ffffff" fill-opacity="0.12"/><circle cx="90" cy="280" r="110" fill="#ffffff" fill-opacity="0.09"/><text x="36" y="122" font-family="sans-serif" font-size="22" font-weight="700" fill="#ffffff" fill-opacity="0.92">${esc(theme.icon)} ${esc(zoneLabel)} · ${esc(safeCat)}</text><text x="36" y="176" font-family="sans-serif" font-size="30" font-weight="800" fill="#ffffff">${esc(safeTitle)}</text></svg>`;
   return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
@@ -2548,28 +2668,35 @@ function renderMagazinePhotoHtml({
   media = null,
   title = '',
   category = '',
+  zone = '',
+  area = '',
   variant = 'spot',
   topBadgeHtml = '',
   overlayLeftHtml = '',
   overlayRightHtml = '',
 } = {}) {
-  const resolvedMedia = media && media.photoUrl ? media : resolvePlaceMedia({ name: title, category });
-  const fallbackSvg = buildPlaceFallbackArtDataUrl(resolvedMedia.kindLabel || category, title);
-  const initialSrc = isOffline ? fallbackSvg : resolvedMedia.photoUrl || fallbackSvg;
+  const resolvedMedia = media && media.photoUrl ? media : resolvePlaceMedia({ name: title, category, area, zone });
+  const zoneTheme = resolvePhotoZoneTheme({ zone, area, title, category });
+  const fallbackSvg = buildPlaceFallbackArtDataUrl(resolvedMedia.kindLabel || category, title, zoneTheme);
+  const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+  const initialSrc = offlineNow ? fallbackSvg : resolvedMedia.photoUrl || fallbackSvg;
   const officialUrl = resolvedMedia.officialSiteUrl || '';
   const cachedOg = officialUrl ? ogPhotoMemoryCache.get(officialUrl) || '' : '';
   const apiBase = resolvePlacePhotoApiBase();
   const displaySrc =
-    !isOffline && cachedOg && apiBase
+    !offlineNow && cachedOg && apiBase
       ? `${apiBase}?mode=image&img=${encodeURIComponent(cachedOg)}`
       : initialSrc;
+  const isCompactThumb = variant === 'reco-split' || variant === 'planb-thumb';
+  const useFallbackInitially = offlineNow || !displaySrc || displaySrc === fallbackSvg;
 
   const photoTitle = title || category || '대표 사진';
   const photoCaption = category && category !== title ? category : '';
 
   return `
     <div
-      class="magazine-card-media is-${escapeHtml(variant)}"
+      class="magazine-card-media is-${escapeHtml(variant)}${useFallbackInitially ? ' is-photo-fallback' : ''}"
+      data-zone-theme="${escapeHtml(zoneTheme.key)}"
       data-action="open-photo-gallery"
       data-photo-title="${escapeHtml(photoTitle)}"
       data-photo-caption="${escapeHtml(photoCaption)}"
@@ -2582,11 +2709,24 @@ function renderMagazinePhotoHtml({
         src="${escapeHtml(displaySrc)}"
         data-fallback-src="${escapeHtml(fallbackSvg)}"
         data-official-site-url="${escapeHtml(officialUrl)}"
+        ${useFallbackInitially ? 'data-fallback-applied="1"' : ''}
         alt="${escapeHtml(photoTitle)}"
         loading="eager"
         decoding="async"
         referrerpolicy="no-referrer"
       />
+      <div
+        class="zone-fallback-thumb-card is-zone-${escapeHtml(zoneTheme.key)}${isCompactThumb ? ' is-compact' : ''}"
+        data-zone-theme="${escapeHtml(zoneTheme.key)}"
+        aria-hidden="true"
+      >
+        <div class="zone-fallback-thumb-top">
+          <span class="zone-fallback-thumb-icon">${escapeHtml(zoneTheme.icon)}</span>
+          <span class="zone-fallback-thumb-zone">${escapeHtml(isCompactThumb ? zoneTheme.shortLabel : zoneTheme.label)}</span>
+        </div>
+        <div class="zone-fallback-thumb-title">${escapeHtml(photoTitle)}</div>
+        ${!isCompactThumb && category ? `<div class="zone-fallback-thumb-meta">${escapeHtml(category)}</div>` : ''}
+      </div>
       <div class="magazine-media-scrim" aria-hidden="true"></div>
       ${topBadgeHtml ? `<div class="magazine-media-top-badge">${topBadgeHtml}</div>` : ''}
       ${
@@ -2603,22 +2743,31 @@ function renderMagazinePhotoHtml({
   `;
 }
 
+function applyMagazinePhotoFallback(img) {
+  if (!img || !img.classList?.contains('magazine-photo-img')) return;
+  const mediaBox = typeof img.closest === 'function' ? img.closest('.magazine-card-media') : null;
+  if (mediaBox) {
+    mediaBox.classList.add('is-photo-fallback');
+  }
+  if (img.dataset?.fallbackSrc && img.dataset.fallbackApplied !== '1') {
+    img.dataset.fallbackApplied = '1';
+    img.src = img.dataset.fallbackSrc;
+  }
+}
+
 function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
   if (typeof window === 'undefined') return;
   const scopeEl = rootEl || mainEl || document;
   if (!scopeEl) return;
+  const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
   for (const img of scopeEl.querySelectorAll('img.magazine-photo-img')) {
-    if (
-      img.complete &&
-      img.naturalWidth === 0 &&
-      img.dataset?.fallbackSrc &&
-      img.dataset.fallbackApplied !== '1'
-    ) {
-      img.dataset.fallbackApplied = '1';
-      img.src = img.dataset.fallbackSrc;
+    if (offlineNow || (img.complete && img.naturalWidth === 0) || img.dataset?.fallbackApplied === '1') {
+      applyMagazinePhotoFallback(img);
+    } else if (img.complete && img.naturalWidth > 0) {
+      img.closest?.('.magazine-card-media')?.classList.remove('is-photo-fallback');
     }
   }
-  if (isOffline) return;
+  if (offlineNow) return;
   const apiBase = resolvePlacePhotoApiBase();
   if (!apiBase || typeof fetch !== 'function') return;
 
@@ -2629,7 +2778,16 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
     if (cached === '') continue;
     if (cached) {
       const proxySrc = `${apiBase}?mode=image&img=${encodeURIComponent(cached)}`;
-      if (img.getAttribute('src') !== proxySrc) {
+      if (img.getAttribute('src') !== proxySrc && img.dataset.fallbackApplied !== '1') {
+        img.addEventListener(
+          'load',
+          () => {
+            if (img.dataset.fallbackApplied !== '1' && img.naturalWidth > 0) {
+              img.closest?.('.magazine-card-media')?.classList.remove('is-photo-fallback');
+            }
+          },
+          { once: true },
+        );
         img.src = proxySrc;
       }
       continue;
@@ -2645,6 +2803,15 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
         const proxySrc = `${apiBase}?mode=image&img=${encodeURIComponent(ogUrl)}`;
         for (const el of mainEl.querySelectorAll('img.magazine-photo-img[data-official-site-url]')) {
           if (el.dataset.officialSiteUrl === siteUrl && !el.dataset.fallbackApplied) {
+            el.addEventListener(
+              'load',
+              () => {
+                if (el.dataset.fallbackApplied !== '1' && el.naturalWidth > 0) {
+                  el.closest?.('.magazine-card-media')?.classList.remove('is-photo-fallback');
+                }
+              },
+              { once: true },
+            );
             el.src = proxySrc;
           }
         }
@@ -2799,11 +2966,15 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   const nowDay = activeData?.days?.find((d) => d.id === dayId) || null;
   const nowDayExec = getDayExecutionSummary(nowDay, state, activeData);
   const nowTiming = getSpotTimingStatus(nowDay, resolved, nowMs);
+  const departureCountdown = getNextSpotDepartureCountdown(nowDay, resolved, nowMs);
+  const isNowOverdue = departureCountdown.isOverdue || nowTiming.isOverdue;
+  const delayBadgeText = departureCountdown.delayBadgeLabel || (nowTiming.isOverdue ? '⏰ 지연' : '');
   const keyDeadlines = getUpcomingKeyDeadlines(activeData, state, nowMs, resolved.id);
-  const countdownVariant = nowTiming.isOverdue ? 'is-overdue' : nowTiming.isUrgent ? 'is-urgent' : 'is-upcoming';
-  const countdownMainText = nowTiming.countdownText
-    ? `${nowTiming.isOverdue ? '예정 시각 초과 · ' : '다음 스팟까지 '}${nowTiming.countdownText} (목표 ${resolved.effectiveTime})`
-    : `목표 시각 ${resolved.effectiveTime}`;
+  const countdownVariant = isNowOverdue ? 'is-overdue' : nowTiming.isUrgent || departureCountdown.isUrgent ? 'is-urgent' : 'is-upcoming';
+  const countdownMainText = departureCountdown.departureText ||
+    (nowTiming.countdownText
+      ? `${nowTiming.isOverdue ? '예정 시각 초과 · ' : '다음 스팟까지 '}${nowTiming.countdownText} (목표 ${resolved.effectiveTime})`
+      : `목표 시각 ${resolved.effectiveTime}`);
   const isEnteringNow = recentPromotedNowSpotId === resolved.id && !prefersReducedMotion();
 
   const milestonesHtml =
@@ -2868,10 +3039,12 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
     media: resolved.media,
     title: resolved.name,
     category: resolved.category,
+    zone: resolved.zone || '',
+    area: resolved.area || '',
     variant: 'hero',
     topBadgeHtml: `<span class="media-float-pill is-coral">${escapeHtml(resolved.isFoodSpot ? '현재 맛집' : '지금 일정')} · ${escapeHtml(dayShortLabel)}</span>`,
     overlayLeftHtml: `<span class="now-pill">지금 · ${escapeHtml(dayShortLabel)}</span>`,
-    overlayRightHtml: `${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연</span>' : ''}<span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)}</span>`,
+    overlayRightHtml: `${isNowOverdue ? `<span class="badge badge-danger now-overdue-badge">${escapeHtml(delayBadgeText)}</span>` : ''}<span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)}</span>`,
   });
 
   const nowTransitOptionsHtml =
@@ -2913,12 +3086,12 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       : '';
 
   return `
-    <section class="now-card is-magazine ${nowTiming.isOverdue ? 'is-overdue' : ''} ${isEnteringNow ? 'is-entering' : ''}" aria-label="지금 갈 다음 스팟">
+    <section class="now-card is-magazine ${isNowOverdue ? 'is-overdue' : ''} ${isEnteringNow ? 'is-entering' : ''}" aria-label="지금 갈 다음 스팟">
       ${nowMediaHtml}
       <div class="now-top">
         <span class="now-pill">지금 · ${escapeHtml(dayShortLabel)}</span>
         <div class="input-row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-          ${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연</span>' : ''}
+          ${isNowOverdue ? `<span class="badge badge-danger now-overdue-badge">${escapeHtml(delayBadgeText)}</span>` : ''}
           ${renderScheduleBizWarningBadgesHtml(
             (resolved.warnings || []).filter(
               (w) => w.type === 'closed-day' || w.type === 'break-time' || w.type === 'before-open',
@@ -2928,6 +3101,20 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
         </div>
       </div>
       <h2 class="now-name">${escapeHtml(resolved.name)}</h2>
+      ${
+        departureCountdown.status !== 'inactive'
+          ? `
+            <div class="now-departure-strip is-${escapeHtml(departureCountdown.status === 'overdue' ? 'overdue' : departureCountdown.isUrgent ? 'urgent' : 'upcoming')}" data-countdown-status="${escapeHtml(departureCountdown.status)}" aria-live="polite">
+              <div class="now-departure-main">
+                <span class="now-departure-icon" aria-hidden="true">${departureCountdown.isOverdue ? '🚨' : departureCountdown.isUrgent ? '⚡' : '⏱️'}</span>
+                <strong>${escapeHtml(departureCountdown.countdownLabel)}</strong>
+                ${departureCountdown.isOverdue ? `<span class="badge badge-danger now-overdue-badge">${escapeHtml(departureCountdown.delayBadgeLabel)}</span>` : ''}
+              </div>
+              <div class="now-departure-sub small muted">목표 ${escapeHtml(departureCountdown.targetTime)}${departureCountdown.suggestedDepartTime ? ` · 권장 출발 ${escapeHtml(departureCountdown.suggestedDepartTime)}` : ''}</div>
+            </div>
+          `
+          : ''
+      }
       ${
         resolved.warnings.length > 0
           ? `<div class="spot-conflict-box ${escapeHtml(resolved.conflictLevel)}">⚠️ ${escapeHtml(resolved.warnings.map((w) => `${w.label} (${w.detail})`).join(' · '))}</div>`
@@ -3204,6 +3391,8 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
               media: item.media,
               title: item.name,
               category: catLabel,
+              zone: item.zone || ctx.zone || '',
+              area: item.area || '',
               variant: 'reco-split',
               topBadgeHtml: `<span class="media-float-pill is-mint">${escapeHtml(isFood ? '추천 맛집' : '추천 스팟')}</span>`,
             });
@@ -4232,6 +4421,8 @@ function renderScheduleTab(summary) {
       media: r.media,
       title: r.name,
       category: r.category,
+      zone: r.zone || '',
+      area: r.area || '',
       variant: 'spot',
       topBadgeHtml: `<span class="media-float-pill ${r.completed ? 'is-mint' : r.isFoodSpot ? 'is-coral' : 'is-indigo'}">${escapeHtml(r.completed ? '✓ 완료' : r.isFoodSpot ? '맛집' : r.category || '일정')}</span>`,
       overlayLeftHtml: `<span class="badge">${escapeHtml(r.effectiveTime || '')}</span>${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}`,
@@ -4241,6 +4432,37 @@ function renderScheduleTab(summary) {
           : `<span class="badge">${escapeHtml(r.category)}</span>`
       }`,
     });
+
+    const reviewSectionHtml = r.completed
+      ? `
+        <div class="spot-review-box" data-spot-id="${escapeHtml(r.id)}" aria-label="완료 스팟 만족도 및 한 줄 후기">
+          <div class="spot-review-stars-row">
+            <span class="spot-review-label small"><strong>⭐ 만족도</strong>${r.reviewRating > 0 ? ` <span class="badge badge-accent">${Number(r.reviewRating)}/5</span>` : ''}</span>
+            <div class="spot-star-buttons" role="group" aria-label="별점 1~5점 선택">
+              ${[1, 2, 3, 4, 5]
+                .map((star) => {
+                  const isFilled = star <= Number(r.reviewRating || 0);
+                  const isExact = Number(r.reviewRating || 0) === star;
+                  return `<button type="button" class="btn btn-sm spot-star-btn ${isFilled ? 'is-active' : ''}" data-action="set-spot-rating" data-spot-id="${escapeHtml(r.id)}" data-rating="${star}" aria-label="${star}점" aria-pressed="${String(isExact)}">${isFilled ? '★' : '☆'}</button>`;
+                })
+                .join('')}
+            </div>
+          </div>
+          <form class="spot-review-form" data-form="spot-review" data-spot-id="${escapeHtml(r.id)}">
+            <input
+              type="text"
+              class="input spot-review-input"
+              name="comment"
+              maxlength="160"
+              value="${escapeHtml(r.reviewComment || '')}"
+              placeholder="한 줄 후기 남기기 (예: 오코노미야키 줄 설 가치 있음)"
+              aria-label="완료 스팟 한 줄 후기"
+            />
+            <button type="submit" class="btn btn-sm btn-soft spot-review-save-btn">후기 저장</button>
+          </form>
+        </div>
+      `
+      : '';
 
     return `
       <div class="timeline-item" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}">
@@ -4268,6 +4490,7 @@ function renderScheduleTab(summary) {
             </button>
             <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
           </div>
+          ${reviewSectionHtml}
           ${expandedBodyHtml}
         </article>
       </div>
@@ -6872,6 +7095,8 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           }),
           title: acc.name || '오사카 숙소',
           category: '숙소',
+          zone: acc.zone || '',
+          area: acc.area || acc.address || '',
           variant: 'acc',
           eyebrow: accConfigured ? acc.area || '예약 숙소' : '추천 숙소',
         })}
@@ -7109,8 +7334,21 @@ const PHRASE_CATEGORY_FILTERS = [
   { key: 'transit', label: '이동·편의', categories: ['택시', '관광', '편의', '이동'] },
 ];
 
+function renderSpeechVoiceGenderBarHtml({ compact = false } = {}) {
+  const buttonsHtml = SPEECH_VOICE_GENDER_OPTIONS.map((opt) => {
+    const isActive = activeSpeechVoiceGender === opt.id;
+    return `<button type="button" class="btn btn-sm ${isActive ? 'btn-primary' : 'btn-soft'} phrase-voice-btn" data-action="set-speech-voice-gender" data-voice-gender="${escapeHtml(opt.id)}" aria-pressed="${String(isActive)}" aria-label="${escapeHtml(opt.label)} 선택">${escapeHtml(opt.shortLabel)}</button>`;
+  }).join('');
+  return `
+    <div class="phrase-voice-bar ${compact ? 'is-compact' : ''}" role="group" aria-label="음성 읽기 목소리 선택">
+      <span class="phrase-voice-label">🗣️ 읽기 목소리</span>
+      <div class="phrase-voice-pills">${buttonsHtml}</div>
+    </div>
+  `;
+}
+
 function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0 } = {}) {
-  const res = speakText(text, { lang, rate });
+  const res = speakText(text, { lang, rate, voiceGender: activeSpeechVoiceGender });
   if (!res.ok) {
     showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
     return false;
@@ -7382,6 +7620,7 @@ function renderChecklistTab() {
         </div>
       </summary>
       <div class="card-accordion-body">
+        ${renderSpeechVoiceGenderBarHtml()}
         <div class="phrase-filter-bar" role="group" aria-label="회화 상황 필터">${phraseFilterHtml}</div>
         <div class="phrase-grid">${phraseCardsHtml}</div>
 
@@ -7640,6 +7879,54 @@ function renderChecklistTab() {
   `;
 }
 
+function isElementFocusableVisible(el) {
+  if (!el || el.nodeType !== 1 || !el.isConnected || el.disabled) return false;
+  if (el.closest?.('.hidden') || el.closest?.('[aria-hidden="true"]')) return false;
+  const closedDetails = el.closest?.('details:not([open])');
+  if (closedDetails) {
+    const summaryEl = el.closest?.('summary');
+    if (!summaryEl || summaryEl.parentElement !== closedDetails) {
+      return false;
+    }
+  }
+  if (typeof el.focus !== 'function') return false;
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+    return false;
+  }
+  return true;
+}
+
+function getTopmostOpenDialogEl() {
+  if (typeof document === 'undefined') return null;
+  const candidates = [
+    imageViewerModalEl,
+    vjwModalEl,
+    arrivalModalEl,
+    document.getElementById('phrase-overlay'),
+    resetModalEl,
+    basicInfoSheetEl,
+    planBSheetEl,
+  ];
+  for (const el of candidates) {
+    if (el && !el.classList.contains('hidden') && el.getAttribute('aria-hidden') !== 'true') {
+      return el;
+    }
+  }
+  return null;
+}
+
+function getDialogFocusableElements(overlayEl) {
+  if (!overlayEl || typeof overlayEl.querySelectorAll !== 'function') return [];
+  const panel =
+    overlayEl.querySelector('.sheet-panel, .modal-panel, .image-viewer-panel, .phrase-overlay-panel') || overlayEl;
+  const raw = Array.from(
+    panel.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  return raw.filter((el) => isElementFocusableVisible(el));
+}
+
 function buildOverlayOpenerSelector(el) {
   if (!el || el.nodeType !== 1) return '';
   if (el.id) return `#${escapeSelectorValue(el.id)}`;
@@ -7653,15 +7940,35 @@ function buildOverlayOpenerSelector(el) {
   if (el.dataset.attachmentId) selector += `[data-attachment-id="${escapeSelectorValue(el.dataset.attachmentId)}"]`;
   if (el.dataset.resetScope) selector += `[data-reset-scope="${escapeSelectorValue(el.dataset.resetScope)}"]`;
   if (el.dataset.vjwSlot) selector += `[data-vjw-slot="${escapeSelectorValue(el.dataset.vjwSlot)}"]`;
+  if (el.dataset.gallerySource) selector += `[data-gallery-source="${escapeSelectorValue(el.dataset.gallerySource)}"]`;
+  if (el.dataset.photoTitle) selector += `[data-photo-title="${escapeSelectorValue(el.dataset.photoTitle)}"]`;
+  if (el.dataset.categoryId) selector += `[data-category-id="${escapeSelectorValue(el.dataset.categoryId)}"]`;
+  if (el.dataset.dayId) selector += `[data-day-id="${escapeSelectorValue(el.dataset.dayId)}"]`;
+  if (el.dataset.tab) selector += `[data-tab="${escapeSelectorValue(el.dataset.tab)}"]`;
 
   if (el.closest?.('.header-actions')) {
     selector = `.header-actions ${selector}`;
   } else if (el.closest?.('#vjw-qr-modal')) {
     selector = `#vjw-qr-modal ${selector}`;
+  } else if (el.closest?.('#basic-info-sheet')) {
+    selector = `#basic-info-sheet ${selector}`;
+  } else if (el.closest?.('#planb-sheet')) {
+    selector = `#planb-sheet ${selector}`;
+  } else if (el.closest?.('#reset-confirm-modal')) {
+    selector = `#reset-confirm-modal ${selector}`;
+  } else if (el.closest?.('#arrival-confirm-modal')) {
+    selector = `#arrival-confirm-modal ${selector}`;
+  } else if (el.closest?.('#phrase-overlay')) {
+    selector = `#phrase-overlay ${selector}`;
   } else {
-    const sec = el.closest?.('[data-section-key]');
-    if (sec?.dataset?.sectionKey) {
-      selector = `[data-section-key="${escapeSelectorValue(sec.dataset.sectionKey)}"] ${selector}`;
+    const spotCard = el.closest?.('[id^="spot-card-"]');
+    if (spotCard?.id) {
+      selector = `#${escapeSelectorValue(spotCard.id)} ${selector}`;
+    } else {
+      const sec = el.closest?.('[data-section-key]');
+      if (sec?.dataset?.sectionKey) {
+        selector = `[data-section-key="${escapeSelectorValue(sec.dataset.sectionKey)}"] ${selector}`;
+      }
     }
   }
   return selector;
@@ -7675,14 +7982,30 @@ function captureOverlayOpener(overlayKey, triggerEl = null) {
       target = triggerEl;
     } else {
       target = triggerEl.closest?.('button, a[href], [tabindex]:not([tabindex="-1"])') || null;
+      if (!target && triggerEl.dataset?.action) {
+        const container =
+          triggerEl.closest?.('#vjw-qr-modal, #basic-info-sheet, #planb-sheet, #reset-confirm-modal, #arrival-confirm-modal, #phrase-overlay, main, .app-shell') ||
+          document;
+        let siblingSel = `button[data-action="${escapeSelectorValue(triggerEl.dataset.action)}"]`;
+        if (triggerEl.dataset.slot) {
+          siblingSel += `[data-slot="${escapeSelectorValue(triggerEl.dataset.slot)}"]`;
+        }
+        const siblingBtn = container.querySelector(siblingSel);
+        if (siblingBtn && isElementFocusableVisible(siblingBtn)) {
+          target = siblingBtn;
+        }
+      }
     }
   }
-  if (!target && document.activeElement && document.activeElement !== document.body) {
+  if (!target && document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement) {
     target = document.activeElement;
   }
+  const selector = buildOverlayOpenerSelector(target);
+  const matchIndex = selector && target ? Array.from(document.querySelectorAll(selector)).indexOf(target) : -1;
   overlayOpenerMap.set(overlayKey, {
     element: target,
-    selector: buildOverlayOpenerSelector(target),
+    selector,
+    matchIndex,
   });
 }
 
@@ -7690,10 +8013,8 @@ function focusDialogPanel(overlayEl) {
   if (!overlayEl || typeof overlayEl.querySelector !== 'function') return;
   const panel =
     overlayEl.querySelector('.sheet-panel, .modal-panel, .image-viewer-panel, .phrase-overlay-panel') || overlayEl;
-  const focusTarget =
-    panel.querySelector(
-      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href]',
-    ) || panel;
+  const focusable = getDialogFocusableElements(overlayEl);
+  const focusTarget = focusable[0] || panel;
   if (focusTarget && typeof focusTarget.focus === 'function') {
     try {
       focusTarget.focus({ preventScroll: true });
@@ -7710,15 +8031,29 @@ function focusDialogPanel(overlayEl) {
 function restoreOverlayFocus(overlayKey) {
   const entry = overlayOpenerMap.get(overlayKey);
   overlayOpenerMap.delete(overlayKey);
-  if (!entry || pendingFocusSelector || typeof document === 'undefined') return;
+  if (pendingFocusSelector || typeof document === 'undefined') return;
 
   let target = null;
-  if (entry.element?.isConnected && !entry.element.disabled && !entry.element.closest?.('.hidden')) {
+  if (isElementFocusableVisible(entry?.element)) {
     target = entry.element;
-  } else if (entry.selector) {
-    const fallback = document.querySelector(entry.selector);
-    if (fallback && !fallback.disabled && !fallback.closest?.('.hidden')) {
-      target = fallback;
+  } else if (entry?.selector) {
+    const matches = Array.from(document.querySelectorAll(entry.selector));
+    if (Number.isInteger(entry.matchIndex) && entry.matchIndex >= 0 && isElementFocusableVisible(matches[entry.matchIndex])) {
+      target = matches[entry.matchIndex];
+    } else {
+      target = matches.find((el) => isElementFocusableVisible(el)) || null;
+    }
+  }
+
+  if (!target) {
+    const topDialog = getTopmostOpenDialogEl();
+    if (topDialog) {
+      focusDialogPanel(topDialog);
+      return;
+    }
+    const activeNav = document.querySelector('.top-nav .nav-btn.is-active');
+    if (isElementFocusableVisible(activeNav)) {
+      target = activeNav;
     }
   }
 
@@ -7781,6 +8116,8 @@ function renderPlanBOptionCardsHtml({
         media: pb.media || resolvePlaceMedia(pb),
         title: pb.name,
         category: catMeta?.label || pb.area || '대체 추천',
+        zone: pb.zone || spot.zone || '',
+        area: pb.area || '',
         variant: 'planb-thumb',
         topBadgeHtml: `<span class="media-float-pill ${isSelected ? 'is-indigo' : 'is-mint'}">${isSelected ? '적용 중' : isFoodSpot ? '대체 맛집' : '대체 추천'}</span>`,
       });
@@ -7843,11 +8180,14 @@ function renderPlanBSheet() {
       : '대안 교체 · 직접 수정 · 빼기 (자동 재계산)';
   }
   planBSheetTitleEl.textContent = `${resolved.name}`;
+  planBSheetEl.setAttribute('aria-label', `${resolved.name || '일정 변경 및 대체 맛집 선택'}`);
 
   const currentHeroMediaHtml = renderMagazinePhotoHtml({
     media: resolved.media || resolvePlaceMedia(resolved),
     title: resolved.name,
     category: resolved.category || (isFoodSpot ? '맛집' : '일정'),
+    zone: resolved.zone || '',
+    area: resolved.area || '',
     variant: 'hero',
     topBadgeHtml: `<span class="media-float-pill is-coral">${isFoodSpot ? '현재 맛집' : '현재 일정'}</span>`,
     overlayRightHtml: `<span class="badge">${escapeHtml(resolved.effectiveTime || '')} · 약 ${Number(resolved.durationMin || 45)}분</span>`,
@@ -8001,14 +8341,26 @@ function renderPlanBSheet() {
 function renderResetConfirmModal() {
   if (!resetModalEl || !resetModalTitleEl || !resetModalBodyEl) return;
   if (!pendingResetScope) {
+    resetModalBackedUp = false;
     resetModalEl.classList.add('hidden');
     resetModalEl.setAttribute('aria-hidden', 'true');
     return;
   }
   const wasHidden = resetModalEl.classList.contains('hidden');
+  if (wasHidden) {
+    resetModalBackedUp = false;
+  }
   const summary = getResetImpactSummary(state, pendingResetScope);
+  const countBadgesHtml = Array.isArray(summary.deleteCountBadges) && summary.deleteCountBadges.length > 0
+    ? `<div class="reset-count-chips">${summary.deleteCountBadges.map((b) => `<span class="reset-count-chip">${escapeHtml(b)}</span>`).join('')}</div>`
+    : '';
   resetModalTitleEl.textContent = summary.title;
+  resetModalEl.setAttribute('aria-label', summary.title || '기록 초기화 확인');
   resetModalBodyEl.innerHTML = `
+    <div class="reset-delete-count-summary" id="reset-delete-count-summary">
+      <strong>총 ${Number(summary.totalDeleteCount || 0)}건 초기화 예정</strong>
+      ${countBadgesHtml}
+    </div>
     <div class="modal-summary-box">
       <strong>⚠️ 삭제·초기화되는 항목</strong>
       <ul>${summary.deleteItems.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
@@ -8016,6 +8368,10 @@ function renderResetConfirmModal() {
     <div class="modal-preserve-box">
       <strong>✓ 유지·안내</strong>
       <ul>${summary.preserveItems.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+    </div>
+    <div class="reset-prebackup-box" id="reset-prebackup-box">
+      <div class="small"><strong>💾 초기화 전 1탭 백업</strong> · 혹시 모를 복원을 위해 현재 기록을 파일로 먼저 저장할 수 있습니다.</div>
+      <button type="button" class="btn btn-sm ${resetModalBackedUp ? 'btn-matcha' : 'btn-primary'}" id="reset-modal-backup-btn" data-action="export-download-from-reset">${resetModalBackedUp ? '✓ JSON 백업 저장됨 (다시 저장)' : '💾 먼저 JSON 백업 파일 저장'}</button>
     </div>
   `;
   resetModalEl.classList.remove('hidden');
@@ -8112,6 +8468,7 @@ function renderBasicInfoSheet({ force = false } = {}) {
       </div>
     </form>
   `;
+  basicInfoSheetEl.setAttribute('aria-label', '여행 기본정보 설정');
   basicInfoSheetEl.classList.remove('hidden');
   basicInfoSheetEl.setAttribute('aria-hidden', 'false');
   hydrateBookingFormDraftsInDom(basicInfoSheetBodyEl);
@@ -8130,6 +8487,7 @@ function ensurePhraseOverlayEl() {
     overlayEl.setAttribute('role', 'dialog');
     overlayEl.setAttribute('aria-modal', 'true');
     overlayEl.setAttribute('aria-hidden', 'true');
+    overlayEl.setAttribute('aria-labelledby', 'phrase-overlay-title');
     overlayEl.setAttribute('aria-label', '큰 글씨 일본어 회화 카드');
     document.body.appendChild(overlayEl);
   }
@@ -8187,7 +8545,7 @@ function renderPhraseOverlay() {
       <div class="input-row" style="justify-content:space-between;align-items:center;">
         <div class="input-row" style="gap:6px;">
           <span class="badge badge-accent">${escapeHtml(active.category)}</span>
-          <strong>${escapeHtml(active.ko)}</strong>
+          <strong id="phrase-overlay-title">${escapeHtml(active.ko)}</strong>
         </div>
         <button type="button" class="btn btn-sm btn-ghost" data-action="close-phrase-overlay">✕ 닫기</button>
       </div>
@@ -8198,11 +8556,14 @@ function renderPhraseOverlay() {
         <button type="button" class="btn btn-sm btn-ghost" data-action="stop-speech">⏹ 중지</button>
         <button type="button" class="btn btn-sm btn-ghost" data-action="copy-overlay-text">📋 복사</button>
       </div>
+      ${renderSpeechVoiceGenderBarHtml({ compact: true })}
       ${active.pron ? `<div class="phrase-overlay-pron">${active.isCustom ? '원문' : '발음'}: ${escapeHtml(active.pron)}</div>` : ''}
       ${active.note ? `<p class="small muted" style="margin:0;text-align:center;">💡 ${escapeHtml(active.note)}</p>` : ''}
       ${chipsHtml ? `<div class="phrase-overlay-chips" role="group" aria-label="다른 회화 바로 전환">${chipsHtml}</div>` : ''}
     </div>
   `;
+  overlayEl.setAttribute('aria-labelledby', 'phrase-overlay-title');
+  overlayEl.setAttribute('aria-label', `${active.category}: ${active.ko}` || '큰 글씨 일본어 회화 카드');
   overlayEl.classList.remove('hidden');
   overlayEl.setAttribute('aria-hidden', 'false');
   if (wasHidden) {
@@ -8454,6 +8815,10 @@ function renderImageViewerModal() {
   }
 
   if (imageViewerTitleEl) imageViewerTitleEl.textContent = title;
+  imageViewerModalEl.setAttribute(
+    'aria-label',
+    (title || '').replace(/^📷\s*/, '').trim() || '이미지 크게 보기',
+  );
   if (imageViewerMetaEl) imageViewerMetaEl.textContent = metaText;
   if (imageViewerZoomBtnEl) {
     imageViewerZoomBtnEl.textContent = imageViewerZoomed ? '🔎 축소 맞춤' : '🔍 원본 확대';
@@ -8560,6 +8925,7 @@ function renderVjwQrModal() {
       <a class="btn btn-sm btn-soft" href="https://www.vjw.digital.go.jp/" target="_blank" rel="noopener noreferrer">🌐 VJW 공식 사이트</a>
     </div>
   `;
+  vjwModalEl.setAttribute('aria-label', `Visit Japan Web ${slotTitle} 보관함`);
   vjwModalEl.classList.remove('hidden');
   vjwModalEl.setAttribute('aria-hidden', 'false');
   if (wasHidden) {
@@ -8582,6 +8948,7 @@ function renderArrivalConfirmModal() {
   if (arrivalModalTitleEl) {
     arrivalModalTitleEl.textContent = `📍 ${item.name} 도착`;
   }
+  arrivalModalEl.setAttribute('aria-label', `${item.name} 도착 확인`);
   arrivalModalBodyEl.innerHTML = `
     <div class="small muted">
       ${escapeHtml(item.dayShortLabel || '')}${item.effectiveTime ? ` · 기존 예정 ${escapeHtml(item.effectiveTime)}` : ''} · 현재 위치에서 <strong>${escapeHtml(item.distanceLabel || '근처')}</strong>
@@ -9081,21 +9448,87 @@ function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayI
   });
 }
 
+let jumpNowHighlightTimer = null;
+
+function highlightJumpNowTarget(el) {
+  if (!el || typeof el.classList === 'undefined') return;
+  if (jumpNowHighlightTimer) {
+    clearTimeout(jumpNowHighlightTimer);
+    jumpNowHighlightTimer = null;
+  }
+  el.classList.remove('is-jump-highlight');
+  void el.offsetWidth;
+  el.classList.add('is-jump-highlight');
+  jumpNowHighlightTimer = setTimeout(() => {
+    el.classList.remove('is-jump-highlight');
+    jumpNowHighlightTimer = null;
+  }, 1150);
+}
+
 function updateJumpNowFab() {
   if (!jumpNowFabEl) return;
-  if (state.activeTab !== 'schedule' || imageViewerSlot || vjwModalOpen || pendingArrivalSpot || basicInfoSheetOpen || planBSheetSpotId || pendingResetScope || activePhraseId || activeCustomOverlay) {
+  if (
+    state.activeTab !== 'schedule' ||
+    imageViewerSlot ||
+    vjwModalOpen ||
+    pendingArrivalSpot ||
+    basicInfoSheetOpen ||
+    planBSheetSpotId ||
+    pendingResetScope ||
+    activePhraseId ||
+    activeCustomOverlay
+  ) {
     jumpNowFabEl.classList.add('hidden');
+    jumpNowFabEl.setAttribute('aria-hidden', 'true');
     return;
   }
   const activeData = getActiveTripData();
   const nowInfo = getNowSpot(activeData, state);
-  const nowCardEl = document.querySelector('.now-card');
-  if (!nowInfo || !nowCardEl) {
+  if (!nowInfo) {
     jumpNowFabEl.classList.add('hidden');
+    jumpNowFabEl.setAttribute('aria-hidden', 'true');
     return;
   }
-  const rect = nowCardEl.getBoundingClientRect();
-  jumpNowFabEl.classList.toggle('hidden', rect.bottom >= 64);
+  const nowCardEl = document.querySelector('.now-card');
+  const spotCardEl = document.getElementById(`spot-card-${nowInfo.spot.id}`);
+  const isSpotVisibleInDom = Boolean(
+    spotCardEl && !spotCardEl.closest('details:not([open])') && spotCardEl.getClientRects().length > 0,
+  );
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+  const nowHeroPast = !nowCardEl || nowCardEl.getBoundingClientRect().bottom < 64;
+
+  let shouldShow = false;
+  let directionArrow = '↑';
+  if (isSpotVisibleInDom) {
+    const spotRect = spotCardEl.getBoundingClientRect();
+    const spotOnScreen = spotRect.top < vh - 80 && spotRect.bottom > 64;
+    shouldShow = nowHeroPast && !spotOnScreen;
+    directionArrow = spotRect.top >= vh - 80 ? '↓' : '↑';
+  } else {
+    shouldShow = Boolean(nowCardEl) && nowHeroPast;
+    directionArrow = '↑';
+  }
+
+  if (!shouldShow) {
+    jumpNowFabEl.classList.add('hidden');
+    jumpNowFabEl.setAttribute('aria-hidden', 'true');
+    return;
+  }
+
+  const spotName = String(nowInfo.resolved?.name || nowInfo.spot?.name || '현재 일정').trim();
+  const fabKey = `${directionArrow}|${nowInfo.spot.id}|${spotName}`;
+  if (jumpNowFabEl.dataset.fabKey !== fabKey) {
+    jumpNowFabEl.dataset.fabKey = fabKey;
+    jumpNowFabEl.dataset.nowSpotId = String(nowInfo.spot.id || '');
+    jumpNowFabEl.innerHTML = `<span class="jump-now-fab-icon" aria-hidden="true">📍</span><span class="jump-now-fab-label">지금 · ${escapeHtml(spotName)}</span><span class="jump-now-fab-arrow" aria-hidden="true">${directionArrow}</span>`;
+    jumpNowFabEl.setAttribute('aria-label', `현재 진행 중인 일정(${spotName})으로 이동`);
+    jumpNowFabEl.setAttribute(
+      'title',
+      `${nowInfo.dayShortLabel || ''} ${nowInfo.resolved?.effectiveTime || ''} ${spotName}`.trim(),
+    );
+  }
+  jumpNowFabEl.classList.remove('hidden');
+  jumpNowFabEl.setAttribute('aria-hidden', 'false');
 }
 
 function readFallbackBackupInfo() {
@@ -9678,6 +10111,25 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'set-spot-rating') {
+    const spotId = actionEl.dataset.spotId || '';
+    const clickedRating = Number(actionEl.dataset.rating || 0);
+    if (!spotId || !Number.isFinite(clickedRating) || clickedRating < 1 || clickedRating > 5) return;
+    const prevRating = Number(state?.spotReviews?.[spotId]?.rating || 0);
+    const nextRating = prevRating === clickedRating ? 0 : clickedRating;
+    const cardEl = typeof actionEl.closest === 'function' ? actionEl.closest('.spot-review-box') : null;
+    const commentInput = cardEl?.querySelector('input[name="comment"]');
+    const draftComment = commentInput ? String(commentInput.value || '') : undefined;
+    commitState(
+      setSpotReview(state, spotId, {
+        rating: nextRating,
+        ...(draftComment !== undefined ? { comment: draftComment } : {}),
+      }),
+      nextRating > 0 ? `⭐ 별점 ${nextRating}/5점을 저장했습니다.` : '별점을 해제했습니다.',
+    );
+    return;
+  }
+
   if (action === 'sync-now') {
     if (!tripSyncClient) return;
     if (activeSyncRoomCode && offlineSyncQueue.getPendingCount(activeSyncRoomCode) > 0) {
@@ -9737,14 +10189,20 @@ document.addEventListener('click', (event) => {
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
     clearVjwQrPreviewMemory(slot);
     const storageSlot = toVjwStorageSlot(slot);
+    let closedViewer = false;
     if (imageViewerSlot === storageSlot) {
       imageViewerSlot = null;
       imageViewerZoomed = false;
+      renderImageViewerModal();
+      closedViewer = true;
     }
     attachmentStore.remove(activeProfileId, storageSlot).catch(() => {});
     commitState(clearVjwQrMeta(state, slot), 'VJW QR 이미지를 삭제했습니다.');
     renderVjwQrModal();
     syncOverlayHistoryGuard();
+    if (closedViewer) {
+      restoreOverlayFocus('image-viewer');
+    }
     return;
   }
 
@@ -10051,15 +10509,21 @@ document.addEventListener('click', (event) => {
         clearAttachmentPreviewMemory('flight');
         attachmentStore.remove(activeProfileId, 'flight').catch(() => {});
       }
+      let closedViewer = false;
       if (imageViewerSlot === 'flight' && imageViewerAttachmentId === attachmentId) {
         imageViewerAttachmentId = remaining[0]?.id || null;
         if (!imageViewerAttachmentId) {
           imageViewerSlot = null;
           imageViewerZoomed = false;
+          renderImageViewerModal();
+          closedViewer = true;
         }
       }
       commitState(nextState, '선택한 항공권 이미지를 삭제했습니다.');
       syncOverlayHistoryGuard();
+      if (closedViewer) {
+        restoreOverlayFocus('image-viewer');
+      }
       return;
     }
     clearAttachmentPreviewMemory(slot);
@@ -10069,14 +10533,20 @@ document.addEventListener('click', (event) => {
         attachmentStore.remove(activeProfileId, toFlightStorageSlot(it.id)).catch(() => {});
       }
     }
+    let closedViewer = false;
     if (imageViewerSlot === slot) {
       imageViewerSlot = null;
       imageViewerAttachmentId = null;
       imageViewerZoomed = false;
+      renderImageViewerModal();
+      closedViewer = true;
     }
     attachmentStore.remove(activeProfileId, slot).catch(() => {});
     commitState(clearBookingAttachmentMeta(state, slot), '첨부한 예약 이미지를 삭제했습니다.');
     syncOverlayHistoryGuard();
+    if (closedViewer) {
+      restoreOverlayFocus('image-viewer');
+    }
     return;
   }
 
@@ -11230,7 +11700,11 @@ document.addEventListener('click', (event) => {
       wasSkipped ? '일정을 복구하고 시각·동선을 재계산했습니다.' : '일정을 뺐습니다. 이후 시각·동선·예산이 자동 조정됩니다.',
       { undoable: true },
     );
-    restoreOverlayFocus('planb');
+    if (wasSkipped) {
+      restoreOverlayFocus('planb');
+    } else {
+      overlayOpenerMap.delete('planb');
+    }
     return;
   }
 
@@ -11311,6 +11785,30 @@ document.addEventListener('click', (event) => {
 
   if (action === 'stop-speech') {
     stopSpeech();
+    return;
+  }
+
+  if (action === 'set-speech-voice-gender') {
+    const nextGender = sanitizeSpeechVoiceGender(actionEl.dataset.voiceGender, 'female');
+    const fromOverlay = Boolean(actionEl.closest?.('#phrase-overlay'));
+    activeSpeechVoiceGender = nextGender;
+    saveSpeechVoiceGenderPref(nextGender);
+    stopSpeech();
+    render();
+    if (activePhraseId || activeCustomOverlay) {
+      renderPhraseOverlay();
+      if (fromOverlay) {
+        const overlayBtn = document.querySelector(
+          `#phrase-overlay [data-action="set-speech-voice-gender"][data-voice-gender="${escapeSelectorValue(nextGender)}"]`,
+        );
+        overlayBtn?.focus?.({ preventScroll: true });
+      }
+    }
+    showToast(
+      nextGender === 'male'
+        ? '👨 음성 읽기를 남자 목소리로 변경했습니다.'
+        : '👩 음성 읽기를 여자 목소리로 변경했습니다.',
+    );
     return;
   }
 
@@ -11599,7 +12097,7 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (action === 'export-download') {
+  if (action === 'export-download' || action === 'export-download-from-reset') {
     const json = exportStateJson(state);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -11610,6 +12108,10 @@ document.addEventListener('click', (event) => {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+    if (action === 'export-download-from-reset') {
+      resetModalBackedUp = true;
+      renderResetConfirmModal();
+    }
     showToast('백업 JSON 파일을 저장했습니다.');
     return;
   }
@@ -11665,12 +12167,27 @@ document.addEventListener('click', (event) => {
       return;
     }
     const scrollToTarget = () => {
-      const target = document.getElementById(`spot-card-${nowInfo.spot.id}`) || document.querySelector('.now-card');
+      const timelineDetails = document.querySelector('details[data-details-key="sched-full-timeline"]');
+      let spotCardEl = document.getElementById(`spot-card-${nowInfo.spot.id}`);
+      if (timelineDetails && !timelineDetails.open) {
+        timelineDetails.open = true;
+        spotCardEl = document.getElementById(`spot-card-${nowInfo.spot.id}`);
+      }
+      const target =
+        (spotCardEl && spotCardEl.getClientRects().length > 0 ? spotCardEl : null) ||
+        document.querySelector('.now-card');
       if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+        highlightJumpNowTarget(target);
+      }
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => updateJumpNowFab());
+      } else {
+        updateJumpNowFab();
       }
     };
     if (state.activeDayId !== nowInfo.dayId) {
+      pendingOpenDetailsKeys.add('sched-full-timeline');
       clearRecentTimeShifts();
       commitState(setActiveDay(state, nowInfo.dayId), '', { skipSyncPush: true });
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
@@ -11848,6 +12365,7 @@ document.addEventListener('click', (event) => {
       restoreOverlayFocus('reset');
       return;
     }
+    const allResetOpener = overlayOpenerMap.get('reset');
     activeDrag = null;
     setDragScrollLock(false);
     pendingFocusSelector = null;
@@ -11892,6 +12410,10 @@ document.addEventListener('click', (event) => {
     profileStore.clearActiveProfile();
     syncOverlayHistoryGuard();
     commitState(resetTripState(TRIP_DATA), '현재 사람 프로필의 모든 여행 기록과 첨부 이미지를 초기화했습니다.');
+    if (allResetOpener) {
+      overlayOpenerMap.set('reset', allResetOpener);
+    }
+    restoreOverlayFocus('reset');
     return;
   }
 
@@ -12036,6 +12558,16 @@ document.addEventListener('submit', (event) => {
   if (formType === 'spot-note') {
     const { spotId } = form.dataset;
     commitState(setSpotNote(state, spotId, String(formData.get('note') || '')), '현장 메모를 저장했습니다.');
+    return;
+  }
+
+  if (formType === 'spot-review') {
+    const { spotId } = form.dataset;
+    const comment = String(formData.get('comment') || '');
+    commitState(
+      setSpotReview(state, spotId, { comment }),
+      comment.trim() ? '⭐ 한 줄 후기를 저장했습니다.' : '한 줄 후기를 비웠습니다.',
+    );
     return;
   }
 
@@ -13134,6 +13666,36 @@ if (imageViewerStageEl) {
 }
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Tab') {
+    const topDialog = getTopmostOpenDialogEl();
+    if (topDialog) {
+      const focusable = getDialogFocusableElements(topDialog);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        focusDialogPanel(topDialog);
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!active || !topDialog.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+        return;
+      }
+      if (event.shiftKey && (active === first || !focusable.includes(active))) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+        return;
+      }
+      if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+        return;
+      }
+    }
+  }
+
   if (
     imageViewerSlot &&
     !event.isComposing &&
@@ -13472,6 +14034,18 @@ if (typeof document !== 'undefined') {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('scroll', updateJumpNowFab, { passive: true });
+  window.addEventListener('resize', updateJumpNowFab, { passive: true });
+  if (typeof document !== 'undefined') {
+    document.addEventListener(
+      'toggle',
+      (event) => {
+        if (event.target?.dataset?.detailsKey === 'sched-full-timeline') {
+          updateJumpNowFab();
+        }
+      },
+      true,
+    );
+  }
 
   window.addEventListener('hashchange', () => {
     const nextTab = getTabFromHash();
@@ -13659,13 +14233,8 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
         img.style.display = 'none';
         return;
       }
-      if (
-        img.classList?.contains('magazine-photo-img') &&
-        img.dataset?.fallbackSrc &&
-        img.dataset.fallbackApplied !== '1'
-      ) {
-        img.dataset.fallbackApplied = '1';
-        img.src = img.dataset.fallbackSrc;
+      if (img.classList?.contains('magazine-photo-img')) {
+        applyMagazinePhotoFallback(img);
       }
     },
     true,
@@ -13677,15 +14246,8 @@ if (planBSheetBodyEl) {
     'error',
     (event) => {
       const img = event.target;
-      if (
-        img &&
-        img.tagName === 'IMG' &&
-        img.classList?.contains('magazine-photo-img') &&
-        img.dataset?.fallbackSrc &&
-        img.dataset.fallbackApplied !== '1'
-      ) {
-        img.dataset.fallbackApplied = '1';
-        img.src = img.dataset.fallbackSrc;
+      if (img && img.tagName === 'IMG' && img.classList?.contains('magazine-photo-img')) {
+        applyMagazinePhotoFallback(img);
       }
     },
     true,

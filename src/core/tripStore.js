@@ -685,6 +685,19 @@ export function sanitizeFontScale(raw, fallback = 'normal') {
   return typeof fallback === 'string' && valid.has(fallback) ? fallback : 'normal';
 }
 
+export const SPEECH_VOICE_GENDER_OPTIONS = Object.freeze([
+  { id: 'female', label: '여자 목소리', shortLabel: '👩 여자' },
+  { id: 'male', label: '남자 목소리', shortLabel: '👨 남자' },
+]);
+
+export function sanitizeSpeechVoiceGender(raw, fallback = 'female') {
+  const valid = new Set(SPEECH_VOICE_GENDER_OPTIONS.map((opt) => opt.id));
+  if (typeof raw === 'string' && valid.has(raw.trim().toLowerCase())) {
+    return raw.trim().toLowerCase();
+  }
+  return typeof fallback === 'string' && valid.has(fallback) ? fallback : 'female';
+}
+
 function sanitizeFoodStamps(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
@@ -692,6 +705,32 @@ function sanitizeFoodStamps(raw) {
     const cleanKey = typeof key === 'string' ? key.trim() : '';
     if (!cleanKey || typeof val !== 'boolean') continue;
     out[cleanKey] = val;
+  }
+  return out;
+}
+
+function sanitizeSpotReviewEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const parsedRating = Number(raw.rating);
+  const rating =
+    Number.isFinite(parsedRating) && parsedRating >= 1 && parsedRating <= 5
+      ? Math.round(parsedRating)
+      : 0;
+  const comment = typeof raw.comment === 'string' ? raw.comment.trim().slice(0, 160) : '';
+  if (rating === 0 && !comment) return null;
+  return { rating, comment };
+}
+
+function sanitizeSpotReviews(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const cleanKey = typeof key === 'string' ? key.trim() : '';
+    if (!cleanKey) continue;
+    const entry = sanitizeSpotReviewEntry(val);
+    if (entry) {
+      out[cleanKey] = entry;
+    }
   }
   return out;
 }
@@ -728,6 +767,7 @@ export function createInitialState(tripData) {
     spotExpenses: {},
     extraExpenses: [],
     spotNotes: {},
+    spotReviews: {},
     checkedItems: [],
     tripPeriod: cloneEmptyTripPeriod(),
     settings: {
@@ -1869,6 +1909,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const rawExpense = state?.spotExpenses?.[spot.id];
   const actualJpy = Number.isFinite(rawExpense) && rawExpense > 0 ? Math.round(rawExpense) : null;
   const note = typeof state?.spotNotes?.[spot.id] === 'string' ? state.spotNotes[spot.id] : '';
+  const review = sanitizeSpotReviewEntry(state?.spotReviews?.[spot.id]);
 
   const rawOffset = dayId ? clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0) : 0;
   const spotOffsetMin = clampOffsetMinutes(state?.spotTimeOffsets?.[spot.id] || 0);
@@ -2056,6 +2097,9 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     actualJpy,
     perPersonActualJpy: actualJpy !== null ? Math.round(actualJpy / travelerCount) : null,
     note,
+    review,
+    reviewRating: review?.rating || 0,
+    reviewComment: review?.comment || '',
   };
 }
 
@@ -3866,6 +3910,116 @@ export function getSpotTimingStatus(day, resolvedSpot, nowMs = Date.now()) {
   };
 }
 
+export function getNextSpotDepartureCountdown(day, resolvedSpot, nowMs = Date.now()) {
+  const inactive = {
+    status: 'inactive',
+    mode: 'none',
+    isOverdue: false,
+    isUrgent: false,
+    diffMs: null,
+    diffMinutes: null,
+    overdueMinutes: 0,
+    targetMs: null,
+    targetTime: '',
+    suggestedDepartTime: '',
+    delayBadgeLabel: '',
+    countdownLabel: '',
+    departureText: '',
+  };
+  if (!resolvedSpot || resolvedSpot.completed || resolvedSpot.skipped || !Number.isFinite(nowMs)) {
+    return inactive;
+  }
+
+  const effMin = Number.isFinite(resolvedSpot.effectiveMin)
+    ? resolvedSpot.effectiveMin
+    : parseTimeToMinutes(resolvedSpot.effectiveTime ?? resolvedSpot.time);
+  if (!Number.isFinite(effMin)) {
+    return inactive;
+  }
+
+  const targetTime = resolvedSpot.effectiveTime || resolvedSpot.time || formatMinutesToTime(effMin);
+  const transitMin = Number(resolvedSpot?.activeTransit?.durationMin || 0);
+  const suggestedDepartTime =
+    transitMin > 0 && effMin - transitMin >= 0 ? formatMinutesToTime(effMin - transitMin) : '';
+
+  const exactTargetMs = getSpotTargetTimestampMs(day, effMin);
+  let mode = 'exact-date';
+  let diffMs = null;
+  if (exactTargetMs !== null) {
+    diffMs = exactTargetMs - nowMs;
+  } else {
+    const jst = getJstTimeParts(nowMs);
+    const jstNowMin = Number.isFinite(jst.totalMinutes) ? jst.totalMinutes : jst.hours * 60 + jst.minutes;
+    mode = 'clock-only';
+    diffMs = (effMin - jstNowMin) * 60000;
+  }
+
+  if (diffMs < 0) {
+    const overdueMinutes = Math.max(1, Math.floor(Math.abs(diffMs) / 60000));
+    let delayBadgeLabel = `⏰ ${overdueMinutes}분 지연`;
+    if (overdueMinutes >= 1440) {
+      delayBadgeLabel = `⏰ ${Math.floor(overdueMinutes / 1440)}일 지연`;
+    } else if (overdueMinutes >= 60) {
+      const h = Math.floor(overdueMinutes / 60);
+      const m = overdueMinutes % 60;
+      delayBadgeLabel = m > 0 ? `⏰ ${h}시간 ${m}분 지연` : `⏰ ${h}시간 지연`;
+    }
+    const countdownLabel = formatCountdownLabel(diffMs);
+    return {
+      status: 'overdue',
+      mode,
+      isOverdue: true,
+      isUrgent: false,
+      diffMs,
+      diffMinutes: -overdueMinutes,
+      overdueMinutes,
+      targetMs: exactTargetMs,
+      targetTime,
+      suggestedDepartTime,
+      delayBadgeLabel,
+      countdownLabel,
+      departureText: `예정 시각(${targetTime})보다 ${countdownLabel}`,
+    };
+  }
+
+  if (diffMs <= 60000) {
+    return {
+      status: 'depart-now',
+      mode,
+      isOverdue: false,
+      isUrgent: true,
+      diffMs,
+      diffMinutes: diffMs === 0 ? 0 : 1,
+      overdueMinutes: 0,
+      targetMs: exactTargetMs,
+      targetTime,
+      suggestedDepartTime,
+      delayBadgeLabel: '',
+      countdownLabel: '지금 출발 (1분 이내)',
+      departureText: `지금 출발하세요 (목표 ${targetTime})`,
+    };
+  }
+
+  const remainMin = Math.ceil(diffMs / 60000);
+  const isUrgent = diffMs <= 30 * 60 * 1000;
+  const countdownLabel = `출발까지 ${formatCountdownLabel(diffMs)}`;
+  return {
+    status: isUrgent ? 'soon' : 'upcoming',
+    mode,
+    isOverdue: false,
+    isUrgent,
+    diffMs,
+    diffMinutes: remainMin,
+    overdueMinutes: 0,
+    targetMs: exactTargetMs,
+    targetTime,
+    suggestedDepartTime,
+    delayBadgeLabel: '',
+    countdownLabel,
+    departureText: `${countdownLabel} (목표 ${targetTime})`,
+  };
+}
+
 export function getUpcomingKeyDeadlines(tripData, state, nowMs = Date.now(), excludeSpotId = null) {
   const effectiveTrip = resolveEffectiveTripData(tripData, state);
   const clinicLabel = hasConfiguredClinic(state)
@@ -4494,6 +4648,8 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
   delete nextSpotExpenses[cleanId];
   const nextSpotNotes = { ...(state?.spotNotes || {}) };
   delete nextSpotNotes[cleanId];
+  const nextSpotReviews = { ...(state?.spotReviews || {}) };
+  delete nextSpotReviews[cleanId];
   const nextPlanB = { ...(state?.planBSelections || {}) };
   delete nextPlanB[cleanId];
   const nextCustomOverrides = { ...(state?.customSpotOverrides || {}) };
@@ -4524,6 +4680,7 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
     skippedSpotIds: (state?.skippedSpotIds || []).filter((id) => id !== cleanId),
     spotExpenses: nextSpotExpenses,
     spotNotes: nextSpotNotes,
+    spotReviews: nextSpotReviews,
     planBSelections: nextPlanB,
     customSpotOverrides: nextCustomOverrides,
     transitSelections: nextTransitSelections,
@@ -5000,6 +5157,36 @@ export function setSpotNote(state, spotId, note) {
   return {
     ...state,
     spotNotes: next,
+  };
+}
+
+export function setSpotReview(state, spotId, { rating, comment } = {}) {
+  const cleanId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!cleanId) return state;
+  const prevMap = sanitizeSpotReviews(state?.spotReviews);
+  const prev = prevMap[cleanId] || { rating: 0, comment: '' };
+
+  let nextRating = prev.rating;
+  if (rating !== undefined) {
+    const num = Number(rating);
+    nextRating = Number.isFinite(num) && num >= 1 && num <= 5 ? Math.round(num) : 0;
+  }
+
+  let nextComment = prev.comment;
+  if (comment !== undefined) {
+    nextComment = typeof comment === 'string' ? comment.trim().slice(0, 160) : '';
+  }
+
+  const nextMap = { ...prevMap };
+  if (nextRating === 0 && !nextComment) {
+    delete nextMap[cleanId];
+  } else {
+    nextMap[cleanId] = { rating: nextRating, comment: nextComment };
+  }
+
+  return {
+    ...state,
+    spotReviews: nextMap,
   };
 }
 
@@ -7599,6 +7786,7 @@ function normalizeState(raw, tripData) {
     spotExpenses,
     extraExpenses,
     spotNotes,
+    spotReviews: sanitizeSpotReviews(raw.spotReviews),
     checkedItems: toStringArray(raw.checkedItems),
     tripPeriod,
     settings: {
@@ -7936,19 +8124,33 @@ export function getResetImpactSummary(state, scope = 'all') {
   let title = '전체 기록 초기화 확인';
   const deleteItems = [];
   const preserveItems = [];
+  let totalDeleteCount = 0;
+  const deleteCountBadges = [];
 
   if (normalizedScope === 'visits') {
     title = '방문 기록만 초기화할까요?';
+    totalDeleteCount = completedCount + skippedCount + (hasManualNow ? 1 : 0);
+    deleteCountBadges.push(`완료 ${completedCount}건`, `건너뜀 ${skippedCount}건`);
+    if (hasManualNow) deleteCountBadges.push('수동 지정 1건');
     deleteItems.push(`완료 체크 ${completedCount}건 · 건너뜀 ${skippedCount}건${hasManualNow ? ' · 수동 Now 지정' : ''}`);
     preserveItems.push(`실제 지출 기록 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) 보존`);
     preserveItems.push('일정 교체·직접 수정·직접 추가 스팟·순서·메모·숙소·병원·체크리스트 보존');
   } else if (normalizedScope === 'expenses') {
     title = '지출 내역만 초기화할까요?';
+    totalDeleteCount = totalExpenseCount;
+    deleteCountBadges.push(
+      `스팟 지출 ${spotExpenseCount}건`,
+      `추가 지출 ${extraExpenseCount}건`,
+      `합계 ¥${totalSpentJpy.toLocaleString('ko-KR')}`,
+    );
     deleteItems.push(`스팟 지출 ${spotExpenseCount}건 + 추가 지출 ${extraExpenseCount}건 (합계 ¥${totalSpentJpy.toLocaleString('ko-KR')})`);
     preserveItems.push(`방문 완료(${completedCount}건)·건너뜀(${skippedCount}건)·일정 구성${customAddedCount > 0 ? `(직접 추가 ${customAddedCount}건)` : ''} 보존`);
     preserveItems.push('일정 메모·숙소·병원·예약정보·체크리스트 보존');
   } else if (normalizedScope === 'flight') {
     title = '✈️ 항공권 정보를 모두 지울까요?';
+    const hasFlight = hasConfiguredFlightBooking(state) ? 1 : 0;
+    totalDeleteCount = hasFlight + tickets.length + flightAtts.length;
+    deleteCountBadges.push(`동행인 ${tickets.length}명`, `첨부 ${flightAtts.length}장`);
     const routeLabel = [fb.depAirport, fb.arrAirport].filter(Boolean).join('→') || '출도착 공항';
     const flightNos = [fb.outboundFlightNo, fb.inboundFlightNo].filter(Boolean).join(' / ') || '편명';
     deleteItems.push(`항공편(${routeLabel} · ${flightNos}) 및 출도착 날짜·시각`);
@@ -7958,27 +8160,60 @@ export function getResetImpactSummary(state, scope = 'all') {
     preserveItems.push('숙소·병원·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
   } else if (normalizedScope === 'accommodation') {
     title = '🏨 숙소 예약 정보를 지울까요?';
+    const accCfg = hasConfiguredAccommodation(state) ? 1 : 0;
+    const accAtt = state?.bookingAttachments?.accommodation ? 1 : 0;
+    totalDeleteCount = accCfg + accAtt;
+    deleteCountBadges.push(`숙소 ${accCfg}건`, `첨부 ${accAtt}장`);
     deleteItems.push(
-      `숙소명(${acc.name || '미입력'})·주소·체크인/체크아웃·메모 및 숙소 예약 이미지${state?.bookingAttachments?.accommodation ? ' 1장' : ''}`,
+      `숙소명(${acc.name || '미입력'})·주소·체크인/체크아웃·메모 및 숙소 예약 이미지${accAtt ? ' 1장' : ''}`,
     );
     preserveItems.push('항공권·병원·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
   } else if (normalizedScope === 'clinic') {
     title = '🏥 병원 예약 정보를 지울까요?';
+    const clinicCfg = hasConfiguredClinic(state) ? 1 : 0;
+    const clinicAtt = state?.bookingAttachments?.clinic ? 1 : 0;
+    totalDeleteCount = clinicCfg + clinicAtt;
+    deleteCountBadges.push(`병원 ${clinicCfg}건`, `첨부 ${clinicAtt}장`);
     deleteItems.push(
-      `병원명(${clinic.name || '미입력'})·예약 시각·예상 진료비·메모 및 병원 예약 이미지${state?.bookingAttachments?.clinic ? ' 1장' : ''}`,
+      `병원명(${clinic.name || '미입력'})·예약 시각·예상 진료비·메모 및 병원 예약 이미지${clinicAtt ? ' 1장' : ''}`,
     );
     preserveItems.push('항공권·숙소·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
   } else if (normalizedScope === 'basic-info') {
     title = '⚙️ 여행 기본정보를 비울까요?';
+    totalDeleteCount = (hasConfiguredTripPeriod(state) ? 1 : 0) + (flightCostKrw > 0 ? 1 : 0);
+    deleteCountBadges.push('기본정보 초기화');
     deleteItems.push('여행 기간(출발일·귀국일), 설정 예산, 항공권 결제 금액, 동행자 이름');
     preserveItems.push('항공편·숙소·병원·방문 기록·지출·체크리스트는 그대로 보존됩니다.');
   } else if (normalizedScope === 'bookings') {
     title = '🗂️ 입력한 항공·숙소·병원·기간 정보를 모두 지울까요?';
+    const hasFlight = hasConfiguredFlightBooking(state) ? 1 : 0;
+    const accCfg = hasConfiguredAccommodation(state) ? 1 : 0;
+    const clinicCfg = hasConfiguredClinic(state) ? 1 : 0;
+    const periodCfg = hasConfiguredTripPeriod(state) ? 1 : 0;
+    totalDeleteCount = hasFlight + tickets.length + flightAtts.length + accCfg + clinicCfg + periodCfg;
+    deleteCountBadges.push(`항공 ${tickets.length}명`, `첨부 ${flightAtts.length}장`, '숙소·병원·기간');
     deleteItems.push(
       `항공권(동행인 ${tickets.length}명 · 이미지 ${flightAtts.length}장 · 금액), 숙소·병원 예약 및 이미지, 여행 기간`,
     );
     preserveItems.push('방문 완료·지출 내역·메모·체크리스트·VJW QR·엔화 지갑은 보존됩니다.');
   } else {
+    totalDeleteCount =
+      completedCount +
+      skippedCount +
+      totalExpenseCount +
+      noteCount +
+      checkedCount +
+      planBCount +
+      customSpotCount +
+      customAddedCount +
+      transitCount +
+      orderCount;
+    deleteCountBadges.push(
+      `완료·건너뜀 ${completedCount + skippedCount}건`,
+      `지출 ${totalExpenseCount}건`,
+      `메모 ${noteCount}건`,
+      `체크 ${checkedCount}건`,
+    );
     deleteItems.push(`방문 기록(완료 ${completedCount} · 건너뜀 ${skippedCount}) 및 수동 일정 변경`);
     deleteItems.push(`지출 내역 ${totalExpenseCount}건 (¥${totalSpentJpy.toLocaleString('ko-KR')}) · 메모 ${noteCount}건 · 체크리스트 ${checkedCount}건`);
     deleteItems.push(`일정 교체 ${planBCount}건 · 직접 수정 ${customSpotCount}건 · 직접 추가 ${customAddedCount}건 · 교통 ${transitCount}건 · 순서 ${orderCount}건`);
@@ -7988,6 +8223,8 @@ export function getResetImpactSummary(state, scope = 'all') {
   return {
     scope: normalizedScope,
     title,
+    totalDeleteCount,
+    deleteCountBadges,
     deleteItems,
     preserveItems,
     counts: {
@@ -10005,17 +10242,82 @@ export function resolveTranslateEndpoint(syncEndpoint = '/api/trip-sync', locati
   return '/api/translate';
 }
 
-export function selectPreferredSpeechVoice(voices, lang = 'ja-JP') {
+const FEMALE_VOICE_KEYWORDS = [
+  'kyoko',
+  'nanami',
+  'haruka',
+  'ayumi',
+  'sayaka',
+  'mayu',
+  'shiori',
+  'aoi',
+  'mizuki',
+  'o-ren',
+  'ja-jp-x-jab',
+  'ja-jp-x-htm',
+  'yuna',
+  'sora',
+  'sunhi',
+  'heami',
+  'jimin',
+  'ko-kr-x-ism',
+  'ko-kr-x-koc',
+  '女',
+  '여성',
+  '여자',
+];
+
+const MALE_VOICE_KEYWORDS = [
+  'otoya',
+  'keita',
+  'hattori',
+  'ichiro',
+  'daichi',
+  'naoki',
+  'takumi',
+  'kenji',
+  'shohei',
+  'ja-jp-x-jac',
+  'ja-jp-x-jad',
+  'injae',
+  'hyunsu',
+  'gookmin',
+  'bongjin',
+  'ko-kr-x-kod',
+  '男',
+  '남성',
+  '남자',
+];
+
+export function classifySpeechVoiceGender(voiceName) {
+  const name = String(voiceName || '').toLowerCase();
+  if (!name) return 'unknown';
+  // 'female' 안에 'male'이 포함되므로 여성 키워드/단어 경계를 먼저 판별한다.
+  if (/\b(female|woman)\b/.test(name) || FEMALE_VOICE_KEYWORDS.some((kw) => name.includes(kw))) {
+    return 'female';
+  }
+  if (/\b(male|man)\b/.test(name) || MALE_VOICE_KEYWORDS.some((kw) => name.includes(kw))) {
+    return 'male';
+  }
+  return 'unknown';
+}
+
+export function selectPreferredSpeechVoice(voices, lang = 'ja-JP', options = {}) {
   const list = Array.isArray(voices) ? voices : [];
   if (list.length === 0) return null;
   const target = String(lang || 'ja-JP').toLowerCase();
   const basePrefix = target.split(/[-_]/)[0] || 'ja';
+  const safeGender = sanitizeSpeechVoiceGender(options?.voiceGender, 'female');
 
-  const normalized = list.map((v) => ({
-    voice: v,
-    lang: String(v?.lang || '').toLowerCase().replace(/_/g, '-'),
-    name: String(v?.name || '').toLowerCase(),
-  }));
+  const normalized = list.map((v) => {
+    const rawName = String(v?.name || '');
+    return {
+      voice: v,
+      lang: String(v?.lang || '').toLowerCase().replace(/_/g, '-'),
+      name: rawName.toLowerCase(),
+      gender: classifySpeechVoiceGender(rawName),
+    };
+  });
 
   const exactMatches = normalized.filter((item) => item.lang === target);
   const prefixMatches = normalized.filter(
@@ -10024,11 +10326,25 @@ export function selectPreferredSpeechVoice(voices, lang = 'ja-JP') {
   const candidates = exactMatches.length > 0 ? exactMatches : prefixMatches;
   if (candidates.length === 0) return null;
 
-  const preferredKeywords = ['kyoko', 'otoya', 'nanami', 'keita', 'haruka', 'ayumi', 'google', 'natural'];
-  for (const kw of preferredKeywords) {
+  const preferredGenderKeywords = safeGender === 'male' ? MALE_VOICE_KEYWORDS : FEMALE_VOICE_KEYWORDS;
+  for (const kw of preferredGenderKeywords) {
     const found = candidates.find((item) => item.name.includes(kw));
     if (found) return found.voice;
   }
+
+  const sameGender = candidates.find((item) => item.gender === safeGender);
+  if (sameGender) return sameGender.voice;
+
+  const oppositeGender = safeGender === 'male' ? 'female' : 'male';
+  const nonOppositePool = candidates.filter((item) => item.gender !== oppositeGender);
+  if (nonOppositePool.length > 0) {
+    for (const kw of ['google', 'natural']) {
+      const found = nonOppositePool.find((item) => item.name.includes(kw));
+      if (found) return found.voice;
+    }
+    return nonOppositePool[0].voice;
+  }
+
   return candidates[0].voice;
 }
 
@@ -10047,6 +10363,8 @@ export function speakText(
   {
     lang = 'ja-JP',
     rate = 1.0,
+    voiceGender = 'female',
+    pitch = null,
     speechSynthesisObj = globalThis?.speechSynthesis,
     UtteranceCtor = globalThis?.SpeechSynthesisUtterance,
     onStart = null,
@@ -10065,19 +10383,36 @@ export function speakText(
   stopSpeech(speechSynthesisObj);
 
   const safeRate = Number.isFinite(Number(rate)) ? Math.max(0.5, Math.min(1.5, Number(rate))) : 1.0;
+  const safeVoiceGender = sanitizeSpeechVoiceGender(voiceGender, 'female');
   const utterance = new UtteranceCtor(cleanText);
   utterance.lang = lang;
   utterance.rate = safeRate;
 
+  let detectedGender = 'unknown';
   try {
     const voices = typeof speechSynthesisObj.getVoices === 'function' ? speechSynthesisObj.getVoices() : [];
-    const preferredVoice = selectPreferredSpeechVoice(voices, lang);
+    const preferredVoice = selectPreferredSpeechVoice(voices, lang, { voiceGender: safeVoiceGender });
     if (preferredVoice) {
       utterance.voice = preferredVoice;
+      detectedGender = classifySpeechVoiceGender(preferredVoice.name);
     }
   } catch {
     // ignore getVoices failure
   }
+
+  const matchedGender = detectedGender === safeVoiceGender;
+  let safePitch = 1.0;
+  let usedPitchFallback = false;
+  if (pitch !== null && pitch !== undefined && Number.isFinite(Number(pitch))) {
+    safePitch = Math.max(0.5, Math.min(2.0, Number(pitch)));
+  } else if (safeVoiceGender === 'male' && !matchedGender) {
+    safePitch = 0.78;
+    usedPitchFallback = true;
+  } else if (safeVoiceGender === 'female' && detectedGender === 'male') {
+    safePitch = 1.15;
+    usedPitchFallback = true;
+  }
+  utterance.pitch = safePitch;
 
   if (typeof onStart === 'function') utterance.onstart = onStart;
   if (typeof onEnd === 'function') utterance.onend = onEnd;
@@ -10085,7 +10420,16 @@ export function speakText(
 
   try {
     speechSynthesisObj.speak(utterance);
-    return { ok: true, lang, rate: safeRate, voiceName: utterance.voice?.name || '' };
+    return {
+      ok: true,
+      lang,
+      rate: safeRate,
+      pitch: safePitch,
+      voiceGender: safeVoiceGender,
+      voiceName: utterance.voice?.name || '',
+      matchedGender,
+      usedPitchFallback,
+    };
   } catch {
     return { ok: false, reason: 'speak-error', message: '음성 재생 중 오류가 발생했습니다.' };
   }
@@ -11638,6 +11982,7 @@ export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {
           r.hasActualCompletedAt && Number.isFinite(r.completedAtMin)
             ? formatMinutesToTime(r.completedAtMin)
             : r.effectiveTime || '';
+        const review = sanitizeSpotReviewEntry(state?.spotReviews?.[r.id]);
         const entry = {
           dayId: day.id,
           dayShortLabel: day.shortLabel || day.id,
@@ -11647,11 +11992,20 @@ export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {
           visitedTime,
           hasActualCompletedAt: Boolean(r.hasActualCompletedAt),
           isFood,
+          rating: review?.rating || 0,
+          comment: review?.comment || '',
         };
         visitedEntries.push(entry);
       }
     }
   }
+
+  const ratedEntries = visitedEntries.filter((item) => item.rating > 0);
+  const ratedCount = ratedEntries.length;
+  const averageRating =
+    ratedCount > 0
+      ? Math.round((ratedEntries.reduce((sum, item) => sum + item.rating, 0) / ratedCount) * 10) / 10
+      : null;
 
   const foodRally = buildFoodStampRally(safeData, state);
   const foodTotalCount = foodRally.totalCount;
@@ -11677,6 +12031,7 @@ export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {
   const lines = [
     `✈️ ${dest.cityLabel} 여행 요약 리포트 (${periodLabel} · ${summary.travelerCount}명)`,
     `📍 일정 진행: ${summary.completedCount}/${summary.totalSpots} (${summary.progressPercent}%)`,
+    ...(ratedCount > 0 ? [`⭐ 평균 만족도: ${averageRating}/5 (${ratedCount}곳 평가)`] : []),
     `🍽️ 먹거리 도장깨기: ${foodVisitedEntries.length}/${foodTotalCount}곳 완료`,
     `💰 총 지출: ${fmtJpy(summary.totalSpentJpy)} (약 ${fmtKrw(summary.totalSpentKrw)}) · 1인 ${fmtJpy(summary.perPerson.spentJpy)} (${fmtKrw(summary.perPerson.spentKrw)})`,
     `   └ 현지 사용 ${fmtJpy(localSpentJpy)}${summary.flightCostKrw > 0 ? ` · 항공 ${fmtKrw(summary.flightCostKrw)}` : ''}${summary.accommodationCostKrw > 0 ? ` · 숙소 ${fmtKrw(summary.accommodationCostKrw)}` : ''}`,
@@ -11689,7 +12044,12 @@ export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {
       const timeTag = item.visitedTime
         ? `${item.dayShortLabel} ${item.visitedTime}${item.hasActualCompletedAt ? ' 실제 방문' : ''}`
         : item.dayShortLabel;
-      lines.push(`- [${timeTag}] ${item.name}${item.area ? ` (${item.area})` : ''}`);
+      const starBadge =
+        item.rating > 0 ? ` · ${'★'.repeat(item.rating)}${'☆'.repeat(5 - item.rating)} (${item.rating}/5)` : '';
+      lines.push(`- [${timeTag}] ${item.name}${item.area ? ` (${item.area})` : ''}${starBadge}`);
+      if (item.comment) {
+        lines.push(`   └ 한 줄 후기: ${item.comment}`);
+      }
     }
   } else {
     lines.push('- 아직 완료 체크한 일정이 없습니다.');
@@ -11716,6 +12076,8 @@ export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {
     completedCount: summary.completedCount,
     totalSpots: summary.totalSpots,
     progressPercent: summary.progressPercent,
+    ratedCount,
+    averageRating,
     foodCompletedCount: foodVisitedEntries.length,
     foodTotalCount,
     foodStampRally: foodRally,
@@ -12134,6 +12496,7 @@ export function classifyOfflineSyncChanges(prevState, nextState, tripData = null
 
   if (
     diffJson(prev.spotNotes, next.spotNotes) ||
+    diffJson(prev.spotReviews, next.spotReviews) ||
     diffJson(prev.lockerMemos, next.lockerMemos) ||
     diffJson(prev.shoppingItems, next.shoppingItems) ||
     diffJson(prev.customSpotOverrides, next.customSpotOverrides) ||
@@ -12200,6 +12563,7 @@ export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalStat
 
   if (cats.has('note')) {
     merged.spotNotes = { ...(remote.spotNotes || {}), ...(local.spotNotes || {}) };
+    merged.spotReviews = { ...(remote.spotReviews || {}), ...(local.spotReviews || {}) };
     merged.lockerMemos = mergeById(remote.lockerMemos, local.lockerMemos);
     merged.shoppingItems = mergeById(remote.shoppingItems, local.shoppingItems);
     merged.customSpotOverrides = { ...(remote.customSpotOverrides || {}), ...(local.customSpotOverrides || {}) };
