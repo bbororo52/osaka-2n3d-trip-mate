@@ -7390,10 +7390,18 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
     try {
       const audio = new Audio(audioUrl);
       audio.preload = 'auto';
+      audio.defaultPlaybackRate = safeRate;
       audio.playbackRate = safeRate;
       if ('preservesPitch' in audio) audio.preservesPitch = true;
       if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
       activePhraseAudio = audio;
+      audio.addEventListener(
+        'loadedmetadata',
+        () => {
+          audio.playbackRate = safeRate;
+        },
+        { once: true },
+      );
       audio.addEventListener(
         'ended',
         () => {
@@ -14208,7 +14216,7 @@ if (typeof window !== 'undefined') {
       });
     }
     navigator.serviceWorker
-      .register('./sw.js')
+      .register('./sw.js', { updateViaCache: 'none' })
       .then((reg) => {
         swRegistration = reg;
         isSwReady = true;

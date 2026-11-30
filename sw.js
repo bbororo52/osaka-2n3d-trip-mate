@@ -1,4 +1,4 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v31';
+const CACHE_NAME = 'osaka-trip-mate-static-v32';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -42,6 +42,9 @@ self.addEventListener('fetch', (event) => {
   }
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/.netlify/functions/')) {
+    return;
+  }
+  if (request.headers?.has('range')) {
     return;
   }
 
