@@ -3282,6 +3282,11 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         const legMinutes = isCustomTransit && activeTransit ? activeTransit.durationMin : transit.minutes;
         const projected = prevActive.autoMin + prevActive.durationMin + legMinutes;
         autoMin = roundMinutesTo5(projected);
+        const spotBh = sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours);
+        const openMin = spotBh && !spotBh.is24Hours ? parseTimeToMinutes(spotBh.open) : null;
+        if (openMin !== null && baseMin !== null && baseMin >= openMin && autoMin < openMin) {
+          autoMin = openMin;
+        }
         nextTransit =
           isCustomTransit && activeTransit
             ? formatTransitSummary(activeTransit)
