@@ -35,6 +35,7 @@ import {
   buildGoogleMapsUrl,
   buildKakaoFullScheduleText,
   buildPhotoGalleryState,
+  buildPhraseAudioAssetUrl,
   buildSyncKakaoInviteText,
   buildTripSummaryReport,
   calculateDistanceMeters,
@@ -2009,7 +2010,7 @@ function resetTransientUiForProfileSwitch() {
   yenPayTargetInput = '';
   activePhraseId = null;
   activeCustomOverlay = null;
-  stopSpeech();
+  stopAllSpeech();
   if (activeSpeechRecognizer && typeof activeSpeechRecognizer.abort === 'function') {
     try {
       activeSpeechRecognizer.abort();
@@ -7347,8 +7348,86 @@ function renderSpeechVoiceGenderBarHtml({ compact = false } = {}) {
   `;
 }
 
-function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0 } = {}) {
-  const res = speakText(text, { lang, rate, voiceGender: activeSpeechVoiceGender });
+let activePhraseAudio = null;
+
+function stopAllSpeech() {
+  stopSpeech(typeof window !== 'undefined' ? window.speechSynthesis : globalThis?.speechSynthesis);
+  if (activePhraseAudio) {
+    const prevAudio = activePhraseAudio;
+    activePhraseAudio = null;
+    try {
+      prevAudio.pause?.();
+      if ('currentTime' in prevAudio) prevAudio.currentTime = 0;
+    } catch {
+      // ignore audio stop error
+    }
+  }
+}
+
+function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', isPartyCount = false } = {}) {
+  stopAllSpeech();
+  const safeRate = Number.isFinite(Number(rate)) ? Math.max(0.5, Math.min(1.5, Number(rate))) : 1.0;
+  const audioUrl =
+    lang === 'ja-JP' && phraseId
+      ? buildPhraseAudioAssetUrl(phraseId, {
+          voiceGender: activeSpeechVoiceGender,
+          travelerCount: state?.settings?.travelerCount || 3,
+          isPartyCount,
+        })
+      : '';
+
+  if (audioUrl && typeof Audio === 'function') {
+    let fellBack = false;
+    const fallbackToWebSpeech = () => {
+      if (fellBack) return;
+      fellBack = true;
+      const res = speakText(text, { lang, rate: safeRate, voiceGender: activeSpeechVoiceGender });
+      if (!res.ok) {
+        showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
+      }
+    };
+
+    try {
+      const audio = new Audio(audioUrl);
+      audio.preload = 'auto';
+      audio.playbackRate = safeRate;
+      if ('preservesPitch' in audio) audio.preservesPitch = true;
+      if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+      activePhraseAudio = audio;
+      audio.addEventListener(
+        'ended',
+        () => {
+          if (activePhraseAudio === audio) activePhraseAudio = null;
+        },
+        { once: true },
+      );
+      audio.addEventListener(
+        'error',
+        () => {
+          if (activePhraseAudio === audio) {
+            activePhraseAudio = null;
+            fallbackToWebSpeech();
+          }
+        },
+        { once: true },
+      );
+      const playPromise = typeof audio.play === 'function' ? audio.play() : null;
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err) => {
+          if (err?.name === 'AbortError') return;
+          if (activePhraseAudio === audio) {
+            activePhraseAudio = null;
+            fallbackToWebSpeech();
+          }
+        });
+      }
+      return true;
+    } catch {
+      activePhraseAudio = null;
+    }
+  }
+
+  const res = speakText(text, { lang, rate: safeRate, voiceGender: activeSpeechVoiceGender });
   if (!res.ok) {
     showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
     return false;
@@ -9565,7 +9644,7 @@ function renderFatalErrorFallback(err) {
     pendingResetScope = null;
     activePhraseId = null;
     activeCustomOverlay = null;
-    stopSpeech();
+    stopAllSpeech();
     if (typeof document !== 'undefined') {
       for (const elId of ['image-viewer-modal', 'vjw-qr-modal', 'arrival-confirm-modal', 'basic-info-sheet', 'planb-sheet', 'reset-confirm-modal', 'phrase-overlay', 'jump-now-fab']) {
         const el = document.getElementById(elId);
@@ -11758,7 +11837,12 @@ document.addEventListener('click', (event) => {
     const raw = (TRIP_DATA.diningPhrases || []).find((p) => p.id === phraseId);
     const formatted = formatDiningPhrase(raw, travelerCount);
     if (formatted) {
-      playSpeechFeedback(formatted.jp, { lang: 'ja-JP', rate: 1.0 });
+      playSpeechFeedback(formatted.jp, {
+        lang: 'ja-JP',
+        rate: 1.0,
+        phraseId: formatted.id,
+        isPartyCount: Boolean(formatted.isPartyCount),
+      });
     }
     return;
   }
@@ -11777,14 +11861,19 @@ document.addEventListener('click', (event) => {
       const raw = (TRIP_DATA.diningPhrases || []).find((p) => p.id === activePhraseId);
       const formatted = formatDiningPhrase(raw, travelerCount);
       if (formatted) {
-        playSpeechFeedback(formatted.jp, { lang: 'ja-JP', rate });
+        playSpeechFeedback(formatted.jp, {
+          lang: 'ja-JP',
+          rate,
+          phraseId: formatted.id,
+          isPartyCount: Boolean(formatted.isPartyCount),
+        });
       }
     }
     return;
   }
 
   if (action === 'stop-speech') {
-    stopSpeech();
+    stopAllSpeech();
     return;
   }
 
@@ -11793,7 +11882,7 @@ document.addEventListener('click', (event) => {
     const fromOverlay = Boolean(actionEl.closest?.('#phrase-overlay'));
     activeSpeechVoiceGender = nextGender;
     saveSpeechVoiceGenderPref(nextGender);
-    stopSpeech();
+    stopAllSpeech();
     render();
     if (activePhraseId || activeCustomOverlay) {
       renderPhraseOverlay();
@@ -11806,8 +11895,8 @@ document.addEventListener('click', (event) => {
     }
     showToast(
       nextGender === 'male'
-        ? '👨 음성 읽기를 남자 목소리로 변경했습니다.'
-        : '👩 음성 읽기를 여자 목소리로 변경했습니다.',
+        ? '👨 원어민 남자 목소리로 변경했습니다.'
+        : '👩 원어민 여자 목소리로 변경했습니다.',
     );
     return;
   }
@@ -11842,7 +11931,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'clear-translate') {
-    stopSpeech();
+    stopAllSpeech();
     translatorUiState = {
       ...translatorUiState,
       sourceText: '',
@@ -11968,7 +12057,7 @@ document.addEventListener('click', (event) => {
   if (action === 'close-phrase-overlay') {
     activePhraseId = null;
     activeCustomOverlay = null;
-    stopSpeech();
+    stopAllSpeech();
     renderPhraseOverlay();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
@@ -13772,7 +13861,7 @@ document.addEventListener('keydown', (event) => {
       event.preventDefault();
       activePhraseId = null;
       activeCustomOverlay = null;
-      stopSpeech();
+      stopAllSpeech();
       renderPhraseOverlay();
       updateJumpNowFab();
       syncOverlayHistoryGuard();
@@ -13853,7 +13942,7 @@ if (typeof window !== 'undefined') {
     } else if (target.layer === 'phrase') {
       activePhraseId = null;
       activeCustomOverlay = null;
-      stopSpeech();
+      stopAllSpeech();
       renderPhraseOverlay();
       updateJumpNowFab();
       restoreOverlayFocus('phrase');

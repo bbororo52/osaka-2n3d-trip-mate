@@ -698,6 +698,20 @@ export function sanitizeSpeechVoiceGender(raw, fallback = 'female') {
   return typeof fallback === 'string' && valid.has(fallback) ? fallback : 'female';
 }
 
+export function buildPhraseAudioAssetUrl(
+  phraseId,
+  { voiceGender = 'female', travelerCount = 3, isPartyCount = false } = {},
+) {
+  const cleanId = typeof phraseId === 'string' ? phraseId.trim() : '';
+  if (!cleanId || !/^[a-z0-9-]+$/i.test(cleanId)) return '';
+  const safeGender = sanitizeSpeechVoiceGender(voiceGender, 'female');
+  if (isPartyCount || cleanId === 'phrase-party') {
+    const count = clampTravelerCount(travelerCount, 3);
+    return `./audio/phrases/${safeGender}/phrase-party-${count}.mp3`;
+  }
+  return `./audio/phrases/${safeGender}/${cleanId}.mp3`;
+}
+
 function sanitizeFoodStamps(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
