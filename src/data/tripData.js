@@ -17,8 +17,36 @@ const DEFAULT_CATEGORY_DURATION = {
   cafe: 45,
 };
 
+const KO_WEEKDAY_TO_INDEX = {
+  일: 0,
+  월: 1,
+  화: 2,
+  수: 3,
+  목: 4,
+  금: 5,
+  토: 6,
+};
+
+function parseClosedDaysFromText(text = '') {
+  const raw = typeof text === 'string' ? text.trim() : '';
+  if (!raw) return [];
+  const days = new Set();
+  const regex = /([일월화수목금토](?:요일)?(?:\s*[·,/]\s*[일월화수목금토](?:요일)?)*)\s*(?:정기\s*)?(?:휴무|휴관|휴장)/g;
+  let m;
+  while ((m = regex.exec(raw)) !== null) {
+    const tokens = m[1].match(/[일월화수목금토]/g) || [];
+    for (const ch of tokens) {
+      if (Object.prototype.hasOwnProperty.call(KO_WEEKDAY_TO_INDEX, ch)) {
+        days.add(KO_WEEKDAY_TO_INDEX[ch]);
+      }
+    }
+  }
+  return [...days].sort((a, b) => a - b);
+}
+
 function parseOpenHoursTextToBusinessHours(openHoursText = '', fallbackCloseTime = '') {
   const raw = typeof openHoursText === 'string' ? openHoursText.trim() : '';
+  const closedDays = parseClosedDaysFromText(raw);
   const match = raw.match(/(\d{1,2}:\d{2})\s*[~-]\s*(\d{1,2}:\d{2})/);
   if (match) {
     return {
@@ -27,6 +55,7 @@ function parseOpenHoursTextToBusinessHours(openHoursText = '', fallbackCloseTime
       open: match[1].padStart(5, '0'),
       close: match[2].padStart(5, '0'),
       breaks: [],
+      closedDays,
     };
   }
   if (raw.includes('24시간') || raw.includes('상시')) {
@@ -36,6 +65,7 @@ function parseOpenHoursTextToBusinessHours(openHoursText = '', fallbackCloseTime
       open: null,
       close: null,
       breaks: [],
+      closedDays: [],
     };
   }
   if (typeof fallbackCloseTime === 'string' && /^\d{1,2}:\d{2}$/.test(fallbackCloseTime.trim())) {
@@ -45,6 +75,7 @@ function parseOpenHoursTextToBusinessHours(openHoursText = '', fallbackCloseTime
       open: '10:00',
       close: fallbackCloseTime.trim().padStart(5, '0'),
       breaks: [],
+      closedDays,
     };
   }
   return null;
@@ -58,14 +89,14 @@ const NEARBY_FOOD_HOURS_OVERRIDES = {
   'nf-sh-critters': { open: '11:00', close: '21:30', breaks: [] },
   'nf-sh-torikizoku': { open: '17:00', close: '25:00', breaks: [] },
   'nf-sh-streamer': { open: '09:00', close: '20:00', breaks: [] },
-  'nf-ss-chitose': { open: '12:00', close: '20:30', breaks: [{ start: '15:00', end: '17:00' }] },
-  'nf-ss-grillbon': { open: '11:00', close: '20:30', breaks: [{ start: '14:30', end: '17:00' }] },
-  'nf-ss-daiko': { open: '11:30', close: '21:00', breaks: [{ start: '14:30', end: '17:00' }] },
+  'nf-ss-chitose': { open: '12:00', close: '20:30', breaks: [{ start: '15:00', end: '17:00' }], closedDays: [3] },
+  'nf-ss-grillbon': { open: '11:00', close: '20:30', breaks: [{ start: '14:30', end: '17:00' }], closedDays: [2] },
+  'nf-ss-daiko': { open: '11:30', close: '21:00', breaks: [{ start: '14:30', end: '17:00' }], closedDays: [4] },
   'nf-ss-sennariya': { open: '09:00', close: '20:00', breaks: [] },
   'nf-kn-fukutaro': { open: '12:00', close: '23:00', breaks: [{ start: '15:00', end: '17:00' }] },
   'nf-kn-maruzen': { open: '09:00', close: '17:00', breaks: [] },
   'nf-kn-kurogin': { open: '09:00', close: '16:30', breaks: [] },
-  'nf-um-kiji': { open: '11:30', close: '21:30', breaks: [{ start: '15:00', end: '17:00' }] },
+  'nf-um-kiji': { open: '11:30', close: '21:30', breaks: [{ start: '15:00', end: '17:00' }], closedDays: [4] },
   'nf-um-kamesushi': { open: '12:00', close: '22:00', breaks: [{ start: '14:30', end: '17:00' }] },
   'nf-um-bluebottle': { open: '08:00', close: '21:00', breaks: [] },
   'nf-cs-okonomi-chigusa': { open: '11:00', close: '21:00', breaks: [{ start: '15:00', end: '17:00' }] },
@@ -603,6 +634,7 @@ const RAW_NEARBY_FOOD_POOL = {
 
 function buildFoodBusinessHours(item) {
   const override = NEARBY_FOOD_HOURS_OVERRIDES[item.id];
+  const parsedClosedDays = parseClosedDaysFromText(item.holidayNote || '');
   if (override) {
     return {
       is24Hours: Boolean(override.is24Hours),
@@ -610,6 +642,7 @@ function buildFoodBusinessHours(item) {
       open: override.open || null,
       close: override.close || null,
       breaks: Array.isArray(override.breaks) ? override.breaks.map((b) => ({ ...b })) : [],
+      closedDays: Array.isArray(override.closedDays) ? [...override.closedDays] : parsedClosedDays,
     };
   }
   const defaultOpen =
@@ -624,6 +657,7 @@ function buildFoodBusinessHours(item) {
     open: defaultOpen,
     close: item.closeTime || '22:00',
     breaks: [],
+    closedDays: parsedClosedDays,
   };
 }
 
@@ -1776,7 +1810,7 @@ const RAW_TRIP_DATA = {
           time: '19:10',
           durationMin: 60,
           closeTime: '22:00',
-          businessHours: { open: '11:00', close: '22:00', breaks: [{ start: '15:00', end: '17:00' }] },
+          businessHours: { open: '11:00', close: '22:00', breaks: [{ start: '15:00', end: '17:00' }], closedDays: [1] },
           peakNote: '피크 18:30~20:00 대기 30~50분',
           holidayNote: '월요일 휴무 · 라스트오더 21:30',
           category: '먹방',
@@ -1858,7 +1892,7 @@ const RAW_TRIP_DATA = {
               signature: '야마이모(마) 야키 · 모던야키 3인',
               estimatedJpy: 6900,
               closeTime: '21:30',
-              businessHours: { open: '11:00', close: '21:30', breaks: [] },
+              businessHours: { open: '11:00', close: '21:30', breaks: [], closedDays: [4] },
               peakNote: '피크 18:30~20:00 대기 30분+',
               holidayNote: '목요일 휴무',
               tip: '2층 철판 테이블이 있어 3인 식사가 편함.',
@@ -2035,7 +2069,8 @@ const RAW_TRIP_DATA = {
               signature: '10층 오사카성 파노라마 뷰 + 역사 전시 3인',
               estimatedJpy: 1800,
               closeTime: '17:00',
-              businessHours: { open: '09:30', close: '17:00', breaks: [] },
+              businessHours: { open: '09:30', close: '17:00', breaks: [], closedDays: [2] },
+              holidayNote: '화요일 휴관',
               tip: '실내가 따뜻하고 오사카성 전경 사진 스팟이 뛰어남.',
               mapQuery: 'Osaka Museum of History',
             },
@@ -2369,7 +2404,7 @@ const RAW_TRIP_DATA = {
           time: '18:30',
           durationMin: 90,
           closeTime: '22:00',
-          businessHours: { open: '17:00', close: '22:00', breaks: [] },
+          businessHours: { open: '17:00', close: '22:00', breaks: [], closedDays: [1] },
           peakNote: '18:30~20:30 만석 주의(예약 또는 대안 활용)',
           holidayNote: '월요일 휴무 · 라스트오더 21:30',
           category: '먹방',
@@ -2618,7 +2653,7 @@ const RAW_TRIP_DATA = {
               signature: '특선 카이센동 3그릇 + 우니/연어 추가',
               estimatedJpy: 7500,
               closeTime: '11:00',
-              businessHours: { open: '06:00', close: '14:00', breaks: [] },
+              businessHours: { open: '06:00', close: '14:00', breaks: [], closedDays: [0, 3] },
               holidayNote: '수·일 휴장(목 영업) · 오전 마감',
               tip: '구로몬보다 현지식이고 한 그릇으로 든든함.',
               mapQuery: 'Osaka Kizu Wholesale Market',

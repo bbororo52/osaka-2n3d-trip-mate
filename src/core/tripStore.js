@@ -37,6 +37,13 @@ function sanitizeFlightCostKrw(val, fallback = 0) {
   return Math.round(num);
 }
 
+function sanitizeExchangeRate(raw, fallback = 9.2) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  const clamped = Math.max(0.1, Math.min(1000, num));
+  return Math.round(clamped * 100) / 100;
+}
+
 function sanitizeAccommodationCurrency(val, fallback = 'KRW') {
   const clean = typeof val === 'string' ? val.trim().toUpperCase() : '';
   if (clean === 'JPY' || clean === 'KRW') return clean;
@@ -865,6 +872,68 @@ export function buildGoogleMapsUrl(query, originCoords = null) {
   return url;
 }
 
+function resolveSpotRouteToken(spot) {
+  if (!spot || typeof spot !== 'object') return '';
+  const rawQuery = typeof spot.mapQuery === 'string' ? spot.mapQuery.trim() : '';
+  if (rawQuery && !/^https?:\/\//i.test(rawQuery)) {
+    return rawQuery;
+  }
+  if (isValidCoord(spot.coords)) {
+    return `${Number(spot.coords.lat).toFixed(6)},${Number(spot.coords.lng).toFixed(6)}`;
+  }
+  const addr = typeof spot.details?.address === 'string' ? spot.details.address.trim() : '';
+  if (addr) return addr;
+  return typeof spot.name === 'string' ? spot.name.trim() : '';
+}
+
+const VALID_ROUTE_TRAVEL_MODES = new Set(['walking', 'transit', 'driving', 'bicycling']);
+
+export function buildDayRouteUrl(
+  spots = [],
+  {
+    travelMode = 'walking',
+    originCoords = null,
+    includeSkipped = false,
+    includeCompleted = true,
+    maxWaypoints = 9,
+  } = {},
+) {
+  if (!Array.isArray(spots) || spots.length === 0) return '';
+
+  const stops = [];
+  let prevKey = '';
+  for (const spot of spots) {
+    if (!spot || typeof spot !== 'object') continue;
+    if (!includeSkipped && spot.skipped) continue;
+    if (!includeCompleted && spot.completed) continue;
+    const token = resolveSpotRouteToken(spot);
+    if (!token) continue;
+    const dedupeKey = token.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (dedupeKey === prevKey) continue;
+    prevKey = dedupeKey;
+    stops.push(token);
+  }
+
+  if (stops.length === 0) return '';
+  if (stops.length === 1) {
+    return buildGoogleMapsUrl(stops[0], originCoords);
+  }
+
+  const safeMode = VALID_ROUTE_TRAVEL_MODES.has(travelMode) ? travelMode : 'walking';
+  const waypointCap = Math.max(1, Math.min(9, Math.round(Number(maxWaypoints) || 9)));
+  const hasOriginCoords = isValidCoord(originCoords);
+  const origin = hasOriginCoords
+    ? `${Number(originCoords.lat).toFixed(6)},${Number(originCoords.lng).toFixed(6)}`
+    : stops[0];
+  const destination = stops[stops.length - 1];
+  const middle = hasOriginCoords ? stops.slice(0, -1) : stops.slice(1, -1);
+  const waypoints = middle.slice(0, waypointCap);
+
+  return `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}${
+    waypoints.length > 0 ? `&waypoints=${encodeURIComponent(waypoints.join('|'))}` : ''
+  }&travelmode=${encodeURIComponent(safeMode)}`;
+}
+
 export function calculateDistanceMeters(coordA, coordB) {
   if (!isValidCoord(coordA) || !isValidCoord(coordB)) return null;
   const toRad = (deg) => (deg * Math.PI) / 180;
@@ -913,8 +982,48 @@ export function getJstTimeParts(now = Date.now()) {
   };
 }
 
+const KO_WEEKDAY_TO_INDEX = {
+  일: 0,
+  월: 1,
+  화: 2,
+  수: 3,
+  목: 4,
+  금: 5,
+  토: 6,
+};
+
+function sanitizeClosedDays(rawDays) {
+  if (!Array.isArray(rawDays)) return [];
+  const days = new Set();
+  for (const item of rawDays) {
+    const num = Number(item);
+    if (Number.isInteger(num) && num >= 0 && num <= 6) {
+      days.add(num);
+    }
+  }
+  return [...days].sort((a, b) => a - b);
+}
+
+function parseClosedDaysFromText(text = '') {
+  const raw = typeof text === 'string' ? text.trim() : '';
+  if (!raw) return [];
+  const days = new Set();
+  const regex = /([일월화수목금토](?:요일)?(?:\s*[·,/]\s*[일월화수목금토](?:요일)?)*)\s*(?:정기\s*)?(?:휴무|휴관|휴장)/g;
+  let m;
+  while ((m = regex.exec(raw)) !== null) {
+    const tokens = m[1].match(/[일월화수목금토]/g) || [];
+    for (const ch of tokens) {
+      if (Object.prototype.hasOwnProperty.call(KO_WEEKDAY_TO_INDEX, ch)) {
+        days.add(KO_WEEKDAY_TO_INDEX[ch]);
+      }
+    }
+  }
+  return [...days].sort((a, b) => a - b);
+}
+
 export function sanitizeBusinessHours(raw) {
   if (!raw || typeof raw !== 'object') return null;
+  const closedDays = sanitizeClosedDays(raw.closedDays);
   if (raw.is24Hours) {
     return {
       is24Hours: true,
@@ -922,6 +1031,7 @@ export function sanitizeBusinessHours(raw) {
       open: null,
       close: null,
       breaks: [],
+      closedDays,
     };
   }
   const open = typeof raw.open === 'string' && parseTimeToMinutes(raw.open) !== null ? raw.open.trim().padStart(5, '0') : '';
@@ -938,28 +1048,32 @@ export function sanitizeBusinessHours(raw) {
     open,
     close,
     breaks,
+    closedDays,
   };
 }
 
 function resolveFallbackBusinessHours(target) {
   if (!target || typeof target !== 'object') return null;
   const openHours = typeof target.openHours === 'string' ? target.openHours.trim() : '';
+  const closedDays = parseClosedDaysFromText(
+    [target.holidayNote, target.openHours, target.details?.hours].filter(Boolean).join(' '),
+  );
   if (openHours) {
     if (/(진에어|체크인|예약\s*확정|출발\s*목표|진료\s*완료)/.test(openHours)) {
       return null;
     }
     const rangeMatch = openHours.match(/(\d{1,2}:\d{2})\s*[~-]\s*(\d{1,2}:\d{2})/);
     if (rangeMatch) {
-      return sanitizeBusinessHours({ open: rangeMatch[1], close: rangeMatch[2], breaks: [] });
+      return sanitizeBusinessHours({ open: rangeMatch[1], close: rangeMatch[2], breaks: [], closedDays });
     }
     if (openHours.includes('24시간') || openHours.includes('상시')) {
-      return sanitizeBusinessHours({ is24Hours: true, isAlwaysOpen: !openHours.includes('24시간') });
+      return sanitizeBusinessHours({ is24Hours: true, isAlwaysOpen: !openHours.includes('24시간'), closedDays });
     }
   }
   const openTime = typeof target.openTime === 'string' ? target.openTime.trim() : '';
   const closeTime = typeof target.closeTime === 'string' ? target.closeTime.trim() : '';
   if (openTime && closeTime) {
-    return sanitizeBusinessHours({ open: openTime, close: closeTime, breaks: [] });
+    return sanitizeBusinessHours({ open: openTime, close: closeTime, breaks: [], closedDays });
   }
   return null;
 }
@@ -970,6 +1084,18 @@ export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMi
 
   const jst = getJstTimeParts(now);
   const nowMin = jst.totalMinutes;
+
+  if (Array.isArray(bh.closedDays) && bh.closedDays.includes(jst.dayOfWeek)) {
+    const weekday = KO_WEEKDAYS[jst.dayOfWeek] || '';
+    return {
+      status: 'closed-day',
+      label: `🚫 정기휴무 (${weekday})`,
+      tone: 'closed',
+      detail: `${weekday}요일 정기휴무`,
+      jstTime: jst.hhmm,
+      dayOfWeek: jst.dayOfWeek,
+    };
+  }
 
   if (bh.is24Hours || (bh.open === '00:00' && bh.close === '24:00')) {
     const label = bh.isAlwaysOpen ? '🟢 상시 개방' : '🟢 24시간 영업';
@@ -1037,6 +1163,167 @@ export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMi
     tone: 'closed',
     detail: `영업시간 ${bh.open}~${bh.close}`,
     jstTime: jst.hhmm,
+  };
+}
+
+function getDayOfWeekFromIsoDate(isoDate = '') {
+  if (!isIsoDateString(isoDate)) return null;
+  const [year, month, day] = isoDate.trim().split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+}
+
+function resolveDayIsoDate(dayOrId, state = null, tripData = null) {
+  const dayId = typeof dayOrId === 'string' ? dayOrId : dayOrId?.id || '';
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const startDate = state?.tripPeriod?.startDate;
+  if (isIsoDateString(startDate)) {
+    let dayIndex = dayId ? days.findIndex((d) => d?.id === dayId) : -1;
+    if (dayIndex < 0 && dayId) {
+      const m = dayId.match(/(\d+)$/);
+      if (m) dayIndex = Math.max(0, Number(m[1]) - 1);
+    }
+    if (dayIndex < 0) dayIndex = 0;
+    return addDaysToIsoDate(startDate, dayIndex);
+  }
+  if (typeof dayOrId === 'object' && isIsoDateString(dayOrId?.isoDate)) {
+    return dayOrId.isoDate.trim();
+  }
+  const matchedDay = dayId ? days.find((d) => d?.id === dayId) : null;
+  if (isIsoDateString(matchedDay?.isoDate)) {
+    return matchedDay.isoDate.trim();
+  }
+  return '';
+}
+
+export function evaluateSpotBusinessSchedule(
+  target,
+  {
+    isoDate = '',
+    dayOfWeek = null,
+    scheduledTime = '',
+    scheduledMin = null,
+    closeTime = '',
+    skipCloseCheck = false,
+  } = {},
+) {
+  const dow =
+    Number.isInteger(dayOfWeek) && dayOfWeek >= 0 && dayOfWeek <= 6
+      ? dayOfWeek
+      : getDayOfWeekFromIsoDate(isoDate);
+  const weekdayLabel = dow !== null ? KO_WEEKDAYS[dow] || '' : '';
+  const bh = sanitizeBusinessHours(target?.businessHours) || resolveFallbackBusinessHours(target);
+  const textClosedDays = parseClosedDaysFromText(
+    [target?.holidayNote, target?.openHours, target?.details?.hours].filter(Boolean).join(' '),
+  );
+  const closedDays = sanitizeClosedDays([...(bh?.closedDays || []), ...textClosedDays]);
+
+  const parsedMin = Number.isFinite(scheduledMin) ? scheduledMin : parseTimeToMinutes(scheduledTime);
+  const effectiveMin = Number.isFinite(parsedMin) ? parsedMin : null;
+  const scheduledHhmm = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : scheduledTime || '';
+
+  const warnings = [];
+  const spotId = target?.id || '';
+  const spotName = target?.name || '';
+
+  let isClosedDay = false;
+  let isBeforeOpen = false;
+  let isBreakTime = false;
+  let isAfterClose = false;
+  let isCloseSoon = false;
+
+  if (dow !== null && closedDays.includes(dow)) {
+    isClosedDay = true;
+    warnings.push({
+      spotId,
+      spotName,
+      type: 'closed-day',
+      severity: 'danger',
+      label: `🚫 정기휴무 (${weekdayLabel})`,
+      detail: `${weekdayLabel}요일 정기휴무 · 방문 요일 변경 또는 Plan B 전환 권장`,
+    });
+  } else if (effectiveMin !== null) {
+    const openMin = bh && !bh.is24Hours ? parseTimeToMinutes(bh.open) : null;
+    const rawCloseStr = closeTime || (bh && !bh.is24Hours ? bh.close : '');
+    const closeMin = rawCloseStr ? parseTimeToMinutes(rawCloseStr) : null;
+
+    let activeMin = effectiveMin;
+    if (openMin !== null && closeMin !== null && closeMin > 1440 && activeMin < openMin && activeMin < closeMin - 1440) {
+      activeMin += 1440;
+    }
+
+    if (bh && !bh.is24Hours && openMin !== null && activeMin < openMin) {
+      isBeforeOpen = true;
+      warnings.push({
+        spotId,
+        spotName,
+        type: 'before-open',
+        severity: 'warn',
+        label: `🕒 영업 전 (${bh.open}~)`,
+        detail: `${scheduledHhmm} 도착 예상 (오픈 ${bh.open})`,
+      });
+    } else if (bh && !bh.is24Hours && Array.isArray(bh.breaks) && bh.breaks.length > 0) {
+      for (const brk of bh.breaks) {
+        const bStart = parseTimeToMinutes(brk.start);
+        const bEnd = parseTimeToMinutes(brk.end);
+        if (bStart !== null && bEnd !== null && activeMin >= bStart && activeMin < bEnd) {
+          isBreakTime = true;
+          warnings.push({
+            spotId,
+            spotName,
+            type: 'break-time',
+            severity: 'warn',
+            label: `☕ 브레이크타임 (${brk.start}~${brk.end})`,
+            detail: `${scheduledHhmm} 도착 예상 · ${brk.end} 재오픈`,
+          });
+          break;
+        }
+      }
+    }
+
+    if (!skipCloseCheck && closeMin !== null && !(bh && bh.is24Hours)) {
+      if (activeMin >= closeMin) {
+        isAfterClose = true;
+        warnings.push({
+          spotId,
+          spotName,
+          type: 'close-exceeded',
+          severity: 'danger',
+          label: '영업 마감 초과',
+          detail: `${scheduledHhmm} 도착 예상 (마감 ${rawCloseStr})`,
+        });
+      } else if (closeMin - activeMin <= 30) {
+        isCloseSoon = true;
+        warnings.push({
+          spotId,
+          spotName,
+          type: 'close-soon',
+          severity: 'warn',
+          label: '마감 임박 (30분 이내)',
+          detail: `${scheduledHhmm} 도착 예상 (마감 ${rawCloseStr})`,
+        });
+      }
+    }
+  }
+
+  const severity = warnings.some((w) => w.severity === 'danger')
+    ? 'danger'
+    : warnings.length > 0
+      ? 'warn'
+      : 'none';
+
+  return {
+    hasWarning: warnings.length > 0,
+    severity,
+    warnings,
+    isClosedDay,
+    isBreakTime,
+    isBeforeOpen,
+    isAfterClose,
+    isCloseSoon,
+    dayOfWeek: dow,
+    weekdayLabel,
+    scheduledTime: scheduledHhmm,
+    businessHours: bh,
   };
 }
 
@@ -1560,6 +1847,10 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time || '';
   const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== autoTime;
 
+  const resolvedBusinessHours = sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours);
+  const resolvedDayIsoDate = scheduleOverride?.dayIsoDate || resolveDayIsoDate(dayId, state, tripData);
+  let businessCheck = null;
+
   const warnings = [];
   if (!completed && !skipped && effectiveMin !== null) {
     if (activeDeadlineType === 'airport' && activeDeadlineTime) {
@@ -1597,6 +1888,34 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
             detail: `${effectiveTime} 도착 예상 (마감 ${c.activeCloseTime})`,
           });
         }
+      }
+    }
+    businessCheck = evaluateSpotBusinessSchedule(
+      {
+        id: spot.id,
+        name: c.activeName,
+        businessHours: resolvedBusinessHours,
+        holidayNote: c.holidayNote,
+        openHours: spot.openHours,
+        details,
+      },
+      {
+        isoDate: resolvedDayIsoDate,
+        scheduledMin: effectiveMin,
+        scheduledTime: effectiveTime,
+        skipCloseCheck: Boolean(c.activeCloseTime),
+      },
+    );
+    if (businessCheck.isClosedDay) {
+      for (let i = warnings.length - 1; i >= 0; i -= 1) {
+        if (warnings[i].type === 'close-exceeded' || warnings[i].type === 'close-soon') {
+          warnings.splice(i, 1);
+        }
+      }
+    }
+    for (const bw of businessCheck.warnings) {
+      if (!warnings.some((w) => w.type === bw.type)) {
+        warnings.push(bw);
       }
     }
   }
@@ -1640,7 +1959,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     coords: getSpotCoords(spot, tripData),
     isFixedTime: Boolean(spot.isFixedTime),
     closeTime: c.activeCloseTime,
-    businessHours: sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours),
+    businessHours: resolvedBusinessHours,
+    businessCheck,
     sourceRecoId: typeof spot.sourceRecoId === 'string' ? spot.sourceRecoId : '',
     media: c.activePlanB?.media || spot.media || null,
     deadlineTime: activeDeadlineTime,
@@ -1675,6 +1995,9 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     mapUrl: buildGoogleMapsUrl(c.activeMapQuery),
     isFoodSpot: Boolean(spot.isFoodSpot),
     isCustomAdded: Boolean(spot.isCustomAdded),
+    sourceRecoId: typeof spot.sourceRecoId === 'string' ? spot.sourceRecoId : '',
+    routeGapKey: typeof spot.routeGapKey === 'string' ? spot.routeGapKey : '',
+    routeGapMood: typeof spot.routeGapMood === 'string' ? spot.routeGapMood : '',
     spotType: spot.spotType || '',
     foodCategory: (c.activePlanB && c.activePlanB.foodCategory) || spot.foodCategory || '',
     nearbyCount: c.nearbyOptions.length,
@@ -2780,6 +3103,7 @@ export function getOrderedDaySpots(day, state) {
 
 export function evaluateDaySchedule(day, state, tripData = null) {
   const dayId = day?.id || 'day1';
+  const dayIsoDate = resolveDayIsoDate(day, state, tripData);
   const offsetMin = clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0);
   const defaultAllSpots = getDayAllSpots(day, state);
   const orderedSpots = getOrderedDaySpots(day, state);
@@ -2821,6 +3145,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         resolveSpotView(spot, state, dayId, tripData, {
           autoMin: baseMin,
           prevZone: prevActive?.zone || null,
+          dayIsoDate,
         }),
       );
       continue;
@@ -2849,6 +3174,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         autoMin: completedAutoMin,
         prevZone,
         completedAtMin: actualCompletedAt,
+        dayIsoDate,
       });
       resolvedSpots.push(view);
       prevActive = {
@@ -2907,6 +3233,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         autoMin: baseMin,
         transitFromPrev: nextTransit,
         prevZone,
+        dayIsoDate,
       });
       resolvedSpots.push(view);
       prevActive = {
@@ -2978,6 +3305,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       autoMin,
       transitFromPrev: nextTransit,
       prevZone,
+      dayIsoDate,
     });
     resolvedSpots.push(view);
 
@@ -3008,6 +3336,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
 
   return {
     dayId,
+    dayIsoDate,
     offsetMin,
     offsetLabel: formatOffsetLabel(offsetMin),
     hasSpotTimeShifts: resolvedSpots.some((r) => !r.completed && !r.skipped && Number(r.spotOffsetMin || 0) !== 0),
@@ -3018,6 +3347,9 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     hasAirportConflict: warnings.some((w) => w.type === 'airport-exceeded'),
     hasCloseConflict: warnings.some((w) => w.type === 'close-exceeded' || w.type === 'close-soon'),
     hasAnchorConflict: warnings.some((w) => w.type === 'fixed-anchor-conflict'),
+    hasHolidayConflict: warnings.some((w) => w.type === 'closed-day'),
+    hasBreakConflict: warnings.some((w) => w.type === 'break-time'),
+    hasBeforeOpenConflict: warnings.some((w) => w.type === 'before-open'),
     dangerCount: warnings.filter((w) => w.severity === 'danger').length,
     warnCount: warnings.filter((w) => w.severity === 'warn').length,
   };
@@ -3563,7 +3895,7 @@ export function parseDayQueryParam(search, days = null) {
 
 export function calculateTaxFreeShopping({ amountJpy = 0, taxRate = 10, exchangeRate = 9.2 } = {}) {
   const rate = Number(taxRate) === 8 ? 8 : 10;
-  const fx = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const fx = sanitizeExchangeRate(exchangeRate, 9.2);
   const parsedAmount = Number(amountJpy);
   const taxIncludedJpy = Number.isFinite(parsedAmount) && parsedAmount > 0 ? Math.round(parsedAmount) : 0;
 
@@ -3605,7 +3937,7 @@ export function evaluateShoppingTaxFreeExpense({ category = '', amountJpy = 0, t
   const isShopping = isShoppingExpenseCategory(category);
   const parsed = Number(amountJpy);
   const cleanAmount = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
-  const fx = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const fx = sanitizeExchangeRate(exchangeRate, 9.2);
   const rate = Number(taxRate) === 8 ? 8 : 10;
   const isEligible = isShopping && cleanAmount >= 5000;
   const estimatedRefundJpy = isEligible ? Math.max(0, Math.round(cleanAmount - cleanAmount / (1 + rate / 100))) : 0;
@@ -3623,14 +3955,15 @@ export function evaluateShoppingTaxFreeExpense({ category = '', amountJpy = 0, t
 }
 
 export function computeBudgetTaxFreeSummary(state, tripData = null) {
-  const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
+  const rate = sanitizeExchangeRate(state?.settings?.exchangeRate, 9.2);
   let eligibleCount = 0;
   let eligibleTotalJpy = 0;
   let shoppingTotalJpy = 0;
 
   for (const item of state?.extraExpenses || []) {
     if (!item || !isShoppingExpenseCategory(item.category)) continue;
-    const amt = Math.max(0, Math.round(Number(item.amountJpy || 0)));
+    const rawAmt = Number(item.amountJpy || 0);
+    const amt = Number.isFinite(rawAmt) ? Math.max(0, Math.round(rawAmt)) : 0;
     if (amt <= 0) continue;
     shoppingTotalJpy += amt;
     if (amt >= 5000) {
@@ -3648,7 +3981,8 @@ export function computeBudgetTaxFreeSummary(state, tripData = null) {
       checkedSpotIds.add(spot.id);
       const isShopSpot = spot.category === '쇼핑' || spot.spotType === 'shopping' || isShoppingExpenseCategory(spot.category);
       if (!isShopSpot) continue;
-      const amt = Math.max(0, Math.round(Number(spotExpenses[spot.id] || 0)));
+      const rawAmt = Number(spotExpenses[spot.id] || 0);
+      const amt = Number.isFinite(rawAmt) ? Math.max(0, Math.round(rawAmt)) : 0;
       if (amt <= 0) continue;
       shoppingTotalJpy += amt;
       if (amt >= 5000) {
@@ -4008,6 +4342,8 @@ function normalizeCustomSpot(rawSpot, dayId, fallbackIdx = 0) {
     planBs: [],
     isCustomAdded: true,
     sourceRecoId: typeof rawSpot.sourceRecoId === 'string' ? rawSpot.sourceRecoId.trim() : '',
+    routeGapKey: typeof rawSpot.routeGapKey === 'string' ? rawSpot.routeGapKey.trim() : '',
+    routeGapMood: typeof rawSpot.routeGapMood === 'string' ? rawSpot.routeGapMood.trim() : '',
     businessHours: sanitizeBusinessHours(rawSpot.businessHours),
     media: rawSpot.media && typeof rawSpot.media === 'object' ? { ...rawSpot.media } : null,
   };
@@ -4488,11 +4824,12 @@ export function validateSpotExpenseInput(raw, { maxJpy = 1000000 } = {}) {
 export function setSpotExpense(state, spotId, amountJpy) {
   if (!spotId) return state;
   const parsed = Number(amountJpy);
+  const rounded = Number.isFinite(parsed) ? Math.round(parsed) : 0;
   const next = { ...state.spotExpenses };
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  if (rounded <= 0) {
     delete next[spotId];
   } else {
-    next[spotId] = Math.round(parsed);
+    next[spotId] = rounded;
   }
   return {
     ...state,
@@ -4505,7 +4842,8 @@ export function addExtraExpense(
   { dayId = 'day1', label, amountJpy, category = '기타', payer = '', isPersonal = false },
 ) {
   const parsed = Number(amountJpy);
-  if (!Number.isFinite(parsed) || parsed <= 0) return state;
+  const rounded = Number.isFinite(parsed) ? Math.round(parsed) : 0;
+  if (rounded <= 0) return state;
   const cleanPayer = typeof payer === 'string' ? payer.trim() : '';
   const cleanLabel =
     typeof label === 'string' && label.trim()
@@ -4526,7 +4864,7 @@ export function addExtraExpense(
         label: cleanLabel,
         category: cleanCategory,
         payer: cleanPayer,
-        amountJpy: Math.round(parsed),
+        amountJpy: rounded,
         isPersonal: Boolean(isPersonal),
       },
     ],
@@ -4651,7 +4989,10 @@ export function updateSettings(
   return {
     ...state,
     settings: {
-      exchangeRate: Number.isFinite(nextRate) && nextRate > 0 ? Math.round(nextRate * 100) / 100 : state.settings.exchangeRate,
+      exchangeRate:
+        Number.isFinite(nextRate) && nextRate > 0
+          ? sanitizeExchangeRate(nextRate, state.settings.exchangeRate)
+          : state.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(nextBudget) && nextBudget >= 0 ? Math.round(nextBudget) : state.settings.totalBudgetJpy,
       totalBudgetKrw: nextBudgetKrw,
       travelerCount: nextCount,
@@ -6451,8 +6792,9 @@ export function computeClinicChecklistProgress(tripData, state) {
 }
 
 export function computeSummary(tripData, state) {
-  const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
-  const totalBudgetJpy = Number(state?.settings?.totalBudgetJpy) >= 0 ? Number(state.settings.totalBudgetJpy) : 0;
+  const rate = sanitizeExchangeRate(state?.settings?.exchangeRate, 9.2);
+  const rawBudgetJpy = Number(state?.settings?.totalBudgetJpy);
+  const totalBudgetJpy = Number.isFinite(rawBudgetJpy) && rawBudgetJpy >= 0 ? Math.round(rawBudgetJpy) : 0;
   const explicitTotalBudgetKrw = sanitizeOptionalBudgetKrw(state?.settings?.totalBudgetKrw, null);
   const hasExplicitBudgetKrw = explicitTotalBudgetKrw !== null;
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, clampTravelerCount(tripData?.meta?.travelerCount, 3));
@@ -6510,7 +6852,8 @@ export function computeSummary(tripData, state) {
   let namedTotalJpy = 0;
 
   for (const item of state?.extraExpenses || []) {
-    const amt = Number(item?.amountJpy || 0);
+    const rawAmt = Number(item?.amountJpy || 0);
+    const amt = Number.isFinite(rawAmt) && rawAmt > 0 ? Math.round(rawAmt) : 0;
     if (amt > 0) {
       extraSpentJpy += amt;
       extraByDay[item.dayId] = (extraByDay[item.dayId] || 0) + amt;
@@ -6813,13 +7156,14 @@ export function computeSummary(tripData, state) {
 
 export function computeSettlementTransfers(byPayer, exchangeRate = 9.2) {
   const list = Array.isArray(byPayer) ? byPayer : [];
-  const fx = Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const fx = sanitizeExchangeRate(exchangeRate, 9.2);
 
   const creditors = [];
   const debtors = [];
   for (const row of list) {
     if (!row || typeof row.payer !== 'string' || !row.payer.trim()) continue;
-    const diff = Math.round(Number(row.diffJpy || 0));
+    const rawDiff = Number(row.diffJpy);
+    const diff = Number.isFinite(rawDiff) ? Math.round(rawDiff) : 0;
     if (diff > 0) {
       creditors.push({ payer: row.payer.trim(), amount: diff });
     } else if (diff < 0) {
@@ -7214,7 +7558,10 @@ function normalizeState(raw, tripData) {
     checkedItems: toStringArray(raw.checkedItems),
     tripPeriod,
     settings: {
-      exchangeRate: Number.isFinite(settingsRate) && settingsRate > 0 ? Math.round(settingsRate * 100) / 100 : base.settings.exchangeRate,
+      exchangeRate:
+        Number.isFinite(settingsRate) && settingsRate > 0
+          ? sanitizeExchangeRate(settingsRate, base.settings.exchangeRate)
+          : base.settings.exchangeRate,
       totalBudgetJpy: Number.isFinite(settingsBudget) && settingsBudget >= 0 ? Math.round(settingsBudget) : base.settings.totalBudgetJpy,
       totalBudgetKrw: settingsBudgetKrw,
       travelerCount: settingsTravelers,
@@ -11922,4 +12269,414 @@ export function formatPhotoCounterLabel(currentIndex, totalLength) {
     ? Math.max(0, Math.min(total - 1, Math.floor(Number(currentIndex))))
     : 0;
   return `${cur + 1}/${total}`;
+}
+
+export const ROUTE_GAP_MOOD_OPTIONS = Object.freeze([
+  { id: 'all', label: '전체', icon: '✨' },
+  { id: 'snack', label: '간식·카페', icon: '🍡' },
+  { id: 'meal', label: '끼니', icon: '🍽️' },
+  { id: 'drink', label: '술·야식', icon: '🍺' },
+]);
+
+const ROUTE_GAP_MOOD_META = Object.freeze({
+  snack: { label: '간식·카페', icon: '🍡' },
+  meal: { label: '끼니', icon: '🍽️' },
+  drink: { label: '술·야식', icon: '🍺' },
+});
+
+export function classifyFoodStopMood(foodItem) {
+  const cat = String(foodItem?.foodCategory || '').toLowerCase();
+  const text = `${foodItem?.name || ''} ${foodItem?.signature || ''} ${foodItem?.tip || ''}`;
+
+  const isSnack =
+    cat === 'cafe' ||
+    /타코야키|커피|카페|라떼|주스|핫케이크|산도|치즈케이크|디저트|간식|부타만/i.test(text);
+  const isDrink =
+    cat === 'izakaya' ||
+    /이자카야|토리키조쿠|쿠시카츠|다루마|하이볼|생맥주|야키토리|네기야키/i.test(text);
+  const isMeal =
+    ['okonomi', 'ramen', 'meat', 'sushi'].includes(cat) ||
+    /라멘|츠케멘|규카츠|돈카츠|스시|초밥|오코노미|야키소바|부타동|버거|스테이크|우동/i.test(text);
+
+  let primaryMood = 'snack';
+  if (cat === 'cafe' || (isSnack && !isMeal && !isDrink)) {
+    primaryMood = 'snack';
+  } else if (cat === 'izakaya') {
+    primaryMood = 'drink';
+  } else if (isMeal) {
+    primaryMood = 'meal';
+  }
+
+  const moods = [];
+  if (isSnack) moods.push('snack');
+  if (isMeal) moods.push('meal');
+  if (isDrink) moods.push('drink');
+  if (!moods.includes(primaryMood)) {
+    moods.unshift(primaryMood);
+  }
+
+  const meta = ROUTE_GAP_MOOD_META[primaryMood] || ROUTE_GAP_MOOD_META.snack;
+  return {
+    mood: primaryMood,
+    moods,
+    moodLabel: meta.label,
+    moodIcon: meta.icon,
+  };
+}
+
+function isFoodOpenAtMinute(foodItem, targetMin) {
+  const min = Number(targetMin);
+  if (!Number.isFinite(min)) return true;
+  const bh = sanitizeBusinessHours(foodItem?.businessHours);
+  if (!bh) return true;
+  if (bh.is24Hours || bh.isAlwaysOpen) return true;
+  const openMin = parseTimeToMinutes(bh.open || '');
+  const closeMin = parseTimeToMinutes(bh.close || '');
+  if (openMin === null || closeMin === null) return true;
+  const adjustedClose = closeMin <= openMin ? closeMin + 1440 : closeMin;
+  const adjustedTarget = min < openMin && adjustedClose > 1440 ? min + 1440 : min;
+  if (adjustedTarget < openMin || adjustedTarget >= adjustedClose) return false;
+  if (Array.isArray(bh.breaks)) {
+    for (const br of bh.breaks) {
+      const bStart = parseTimeToMinutes(br?.start || '');
+      const bEnd = parseTimeToMinutes(br?.end || '');
+      if (bStart !== null && bEnd !== null && adjustedTarget >= bStart && adjustedTarget < bEnd) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function formatRouteDistanceLabel(meters) {
+  if (!Number.isFinite(meters)) return '인근';
+  if (meters < 1000) return `${Math.max(10, Math.round(meters / 10) * 10)}m`;
+  return `${(meters / 1000).toFixed(1)}km`;
+}
+
+export function getRouteGapFoodRecommendations(
+  tripData,
+  state,
+  dayId,
+  { mood = 'all', limitPerGap = 4 } = {},
+) {
+  const safeData = tripData || {};
+  const validMood = new Set(['all', 'snack', 'meal', 'drink']).has(mood) ? mood : 'all';
+  const day = (Array.isArray(safeData.days) ? safeData.days : []).find((d) => d.id === dayId);
+  const dest = resolveTripDestination(state);
+
+  if (!day || !dest.isOsaka) {
+    return {
+      dayId: dayId || '',
+      dayShortLabel: day?.shortLabel || dayId || '',
+      mood: validMood,
+      slots: [],
+      appliedCount: 0,
+      totalRecommendations: 0,
+    };
+  }
+
+  const dayEval = evaluateDaySchedule(day, state, safeData);
+  const allNonSkipped = (dayEval.spots || []).filter((s) => s && !s.skipped);
+  const backboneSpots = allNonSkipped.filter((s) => !s.routeGapKey);
+  const appliedByGapKey = new Map();
+  for (const s of allNonSkipped) {
+    if (s.routeGapKey) {
+      appliedByGapKey.set(s.routeGapKey, s);
+    }
+  }
+
+  const poolEntries = [];
+  const rawPool = safeData.nearbyFoodPool || {};
+  for (const [zoneKey, list] of Object.entries(rawPool)) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || !item.id || !item.name) continue;
+      poolEntries.push({
+        ...item,
+        zone: item.zone || zoneKey,
+      });
+    }
+  }
+
+  const rawSegments = [];
+  for (let i = 0; i < backboneSpots.length - 1; i += 1) {
+    const prev = backboneSpots[i];
+    const next = backboneSpots[i + 1];
+    if ((prev.zone === 'airport' && next.zone === 'airport') || next.id === 'd3-departure') {
+      continue;
+    }
+    const zones = Array.from(
+      new Set([prev.zone, next.zone].filter((z) => z && z !== 'airport' && z !== 'custom')),
+    );
+    if (zones.length === 0) continue;
+
+    const prevStart = Number.isFinite(prev.effectiveMin)
+      ? prev.effectiveMin
+      : parseTimeToMinutes(prev.time) ?? 10 * 60;
+    const prevEndMin = prevStart + Number(prev.durationMin || 45);
+    const nextStartMin = Number.isFinite(next.effectiveMin)
+      ? next.effectiveMin
+      : parseTimeToMinutes(next.time) ?? prevEndMin + 30;
+    const gapMin = Math.max(0, nextStartMin - prevEndMin);
+    const suggestedTimeMin = Math.min(23 * 60 + 30, prevEndMin + Math.min(10, Math.floor(gapMin / 2)));
+
+    let defaultMood = 'snack';
+    if (suggestedTimeMin >= 20 * 60) {
+      defaultMood = 'drink';
+    } else if (prev.isFoodSpot || next.isFoodSpot) {
+      defaultMood = 'snack';
+    } else if (
+      (suggestedTimeMin >= 11 * 60 && suggestedTimeMin < 14 * 60) ||
+      (suggestedTimeMin >= 17 * 60 + 30 && suggestedTimeMin < 20 * 60)
+    ) {
+      defaultMood = 'meal';
+    }
+
+    const prevCoords = getSpotCoords(prev, safeData) || DEFAULT_ZONE_COORDS[prev.zone] || null;
+    const nextCoords = getSpotCoords(next, safeData) || DEFAULT_ZONE_COORDS[next.zone] || null;
+    const anchorCoords =
+      prevCoords && nextCoords
+        ? { lat: (prevCoords.lat + nextCoords.lat) / 2, lng: (prevCoords.lng + nextCoords.lng) / 2 }
+        : prevCoords || nextCoords || DEFAULT_ZONE_COORDS[zones[0]] || null;
+
+    rawSegments.push({
+      gapKey: `${day.id}:${prev.id}->${next.id}`,
+      afterSpotId: prev.id,
+      fromName: prev.name,
+      toName: next.name,
+      isNightCap: false,
+      label: `${prev.name} → ${next.name}`,
+      zones,
+      anchorCoords,
+      suggestedTimeMin,
+      suggestedTime: formatMinutesToTime(suggestedTimeMin),
+      defaultMood,
+    });
+  }
+
+  if (backboneSpots.length > 0) {
+    const lastSpot = backboneSpots[backboneSpots.length - 1];
+    const lastStart = Number.isFinite(lastSpot.effectiveMin)
+      ? lastSpot.effectiveMin
+      : parseTimeToMinutes(lastSpot.time) ?? 18 * 60;
+    const lastEndMin = lastStart + Number(lastSpot.durationMin || 45);
+    if (lastSpot.zone && lastSpot.zone !== 'airport' && lastSpot.zone !== 'custom' && lastEndMin >= 19 * 60) {
+      const suggestedTimeMin = Math.min(23 * 60 + 30, lastEndMin + 10);
+      const anchorCoords = getSpotCoords(lastSpot, safeData) || DEFAULT_ZONE_COORDS[lastSpot.zone] || null;
+      rawSegments.push({
+        gapKey: `${day.id}:${lastSpot.id}->night`,
+        afterSpotId: lastSpot.id,
+        fromName: lastSpot.name,
+        toName: '저녁 마무리 · 술/야식',
+        isNightCap: true,
+        label: `${lastSpot.name} 이후 마무리 · 술/야식`,
+        zones: [lastSpot.zone],
+        anchorCoords,
+        suggestedTimeMin,
+        suggestedTime: formatMinutesToTime(suggestedTimeMin),
+        defaultMood: 'drink',
+      });
+    }
+  }
+
+  const maxPerGap = Math.max(1, Math.min(8, Math.round(Number(limitPerGap || 4))));
+  const slots = [];
+  let appliedCount = 0;
+  let totalRecommendations = 0;
+
+  for (const seg of rawSegments) {
+    const zoneSet = new Set(seg.zones);
+    let zonePool = poolEntries.filter((f) => zoneSet.has(f.zone));
+    if (zonePool.length < 3) {
+      const seenIds = new Set(zonePool.map((f) => f.id));
+      for (const fallbackItem of poolEntries) {
+        if (
+          !seenIds.has(fallbackItem.id) &&
+          (fallbackItem.zone === 'dotonbori-namba' || fallbackItem.zone === 'shinsaibashi-horie')
+        ) {
+          seenIds.add(fallbackItem.id);
+          zonePool.push(fallbackItem);
+        }
+      }
+    }
+
+    const appliedSpot = appliedByGapKey.get(seg.gapKey) || null;
+    if (appliedSpot) appliedCount += 1;
+
+    const candidates = [];
+    const seenNames = new Set();
+    for (const food of zonePool) {
+      if (food.name === seg.fromName || food.name === seg.toName) continue;
+      if (seenNames.has(food.name)) continue;
+      const moodInfo = classifyFoodStopMood(food);
+      if (validMood !== 'all' && !moodInfo.moods.includes(validMood)) continue;
+      seenNames.add(food.name);
+
+      const foodCoords = getSpotCoords(food, safeData) || DEFAULT_ZONE_COORDS[food.zone] || null;
+      const distanceMeters =
+        seg.anchorCoords && foodCoords
+          ? Math.round(calculateDistanceMeters(seg.anchorCoords, foodCoords))
+          : null;
+      const isOpenAtTime = isFoodOpenAtMinute(food, seg.suggestedTimeMin);
+      const isMoodMatch =
+        validMood === 'all' ? moodInfo.moods.includes(seg.defaultMood) : moodInfo.mood === validMood;
+
+      candidates.push({
+        id: food.id,
+        name: food.name,
+        area: food.area || '',
+        zone: food.zone || '',
+        foodCategory: food.foodCategory || '',
+        signature: food.signature || '',
+        walkHint: food.walkHint || '',
+        tip: food.tip || '',
+        estimatedJpy: Number(food.estimatedJpy || 0),
+        durationMin: Number(food.durationMin || (moodInfo.mood === 'snack' ? 35 : 55)),
+        mapQuery: food.mapQuery || food.name,
+        mapUrl: buildGoogleMapsUrl(food.mapQuery || food.name),
+        businessHours: food.businessHours || null,
+        holidayNote: food.holidayNote || '',
+        media: food.media || null,
+        mood: moodInfo.mood,
+        moods: moodInfo.moods,
+        moodLabel: moodInfo.moodLabel,
+        moodIcon: moodInfo.moodIcon,
+        distanceMeters,
+        distanceLabel: formatRouteDistanceLabel(distanceMeters),
+        isOpenAtTime,
+        isMoodMatch,
+        isApplied: Boolean(appliedSpot && appliedSpot.sourceRecoId === food.id),
+      });
+    }
+
+    candidates.sort((a, b) => {
+      if (a.isApplied !== b.isApplied) return a.isApplied ? -1 : 1;
+      if (a.isOpenAtTime !== b.isOpenAtTime) return a.isOpenAtTime ? -1 : 1;
+      if (a.isMoodMatch !== b.isMoodMatch) return a.isMoodMatch ? -1 : 1;
+      const da = Number.isFinite(a.distanceMeters) ? a.distanceMeters : 99999;
+      const db = Number.isFinite(b.distanceMeters) ? b.distanceMeters : 99999;
+      return da - db;
+    });
+
+    const recommendations = candidates.slice(0, maxPerGap);
+    if (recommendations.length === 0 && !appliedSpot) continue;
+    totalRecommendations += recommendations.length;
+
+    const defaultMeta = ROUTE_GAP_MOOD_META[seg.defaultMood] || ROUTE_GAP_MOOD_META.snack;
+    slots.push({
+      gapKey: seg.gapKey,
+      gapSpotId: `rg-${day.id}-${seg.afterSpotId}`,
+      afterSpotId: seg.afterSpotId,
+      fromName: seg.fromName,
+      toName: seg.toName,
+      isNightCap: seg.isNightCap,
+      label: seg.label,
+      zones: seg.zones,
+      suggestedTime: seg.suggestedTime,
+      suggestedTimeMin: seg.suggestedTimeMin,
+      defaultMood: seg.defaultMood,
+      defaultMoodLabel: defaultMeta.label,
+      defaultMoodIcon: defaultMeta.icon,
+      appliedSpot: appliedSpot
+        ? {
+            id: appliedSpot.id,
+            name: appliedSpot.name,
+            sourceRecoId: appliedSpot.sourceRecoId || '',
+            routeGapMood: appliedSpot.routeGapMood || seg.defaultMood,
+          }
+        : null,
+      recommendations,
+    });
+  }
+
+  return {
+    dayId: day.id,
+    dayShortLabel: day.shortLabel || day.id,
+    mood: validMood,
+    slots,
+    appliedCount,
+    totalRecommendations,
+  };
+}
+
+export function applyRouteGapFoodRecommendation(
+  state,
+  dayId,
+  { gapKey = '', afterSpotId = '', suggestedTime = '', mood = 'snack', foodItem = null, baseDaySpots = [] } = {},
+) {
+  const cleanDayId = typeof dayId === 'string' ? dayId.trim() : '';
+  const cleanAfterId = typeof afterSpotId === 'string' ? afterSpotId.trim() : '';
+  const cleanGapKey = typeof gapKey === 'string' ? gapKey.trim() : '';
+  if (!cleanDayId || !cleanAfterId || !cleanGapKey || !foodItem || typeof foodItem !== 'object' || !foodItem.name) {
+    return state;
+  }
+
+  const gapSpotId = `rg-${cleanDayId}-${cleanAfterId}`;
+  const moodInfo = classifyFoodStopMood(foodItem);
+  const resolvedMood = mood && mood !== 'all' ? mood : moodInfo.mood;
+  const spotType = resolvedMood === 'snack' && foodItem.foodCategory === 'cafe' ? 'cafe' : 'restaurant';
+  const durationMin = Number(foodItem.durationMin || (resolvedMood === 'snack' ? 35 : 55));
+
+  const customSpot = normalizeCustomSpot(
+    {
+      id: gapSpotId,
+      name: foodItem.name,
+      spotType,
+      time: suggestedTime,
+      durationMin,
+      estimatedJpy: Number(foodItem.estimatedJpy || 0),
+      mapQuery: foodItem.mapQuery || foodItem.name,
+      area: foodItem.area || '',
+      zone: foodItem.zone || 'custom',
+      signature: foodItem.signature || '',
+      tip: foodItem.tip || '',
+      sourceRecoId: foodItem.id || '',
+      businessHours: foodItem.businessHours || null,
+      media: foodItem.media || null,
+      routeGapKey: cleanGapKey,
+      routeGapMood: resolvedMood,
+    },
+    cleanDayId,
+    0,
+  );
+  if (!customSpot) return state;
+
+  const prevCustom =
+    state?.customAddedSpots && typeof state.customAddedSpots === 'object' ? state.customAddedSpots : {};
+  const prevList = Array.isArray(prevCustom[cleanDayId]) ? prevCustom[cleanDayId] : [];
+  const existsIdx = prevList.findIndex((item) => item && item.id === gapSpotId);
+  const nextList =
+    existsIdx >= 0
+      ? prevList.map((item, idx) => (idx === existsIdx ? customSpot : item))
+      : [...prevList, customSpot];
+
+  const nextState = {
+    ...state,
+    customAddedSpots: {
+      day1: [],
+      day2: [],
+      day3: [],
+      ...prevCustom,
+      [cleanDayId]: nextList,
+    },
+  };
+
+  const allSpots = [...(Array.isArray(baseDaySpots) ? baseDaySpots : []), ...nextList];
+  const syntheticDay = { id: cleanDayId, spots: Array.isArray(baseDaySpots) ? baseDaySpots : [] };
+  const currentOrderIds = getOrderedDaySpots(syntheticDay, nextState)
+    .map((s) => s.id)
+    .filter((id) => id !== gapSpotId);
+  const afterIdx = currentOrderIds.indexOf(cleanAfterId);
+  if (afterIdx >= 0) {
+    currentOrderIds.splice(afterIdx + 1, 0, gapSpotId);
+  } else {
+    currentOrderIds.push(gapSpotId);
+  }
+
+  return reorderDaySpots(nextState, cleanDayId, currentOrderIds, allSpots);
+}
+
+export function removeRouteGapFoodRecommendation(state, dayId, gapSpotId, baseDaySpots = null) {
+  return removeCustomAddedSpot(state, dayId, gapSpotId, baseDaySpots);
 }

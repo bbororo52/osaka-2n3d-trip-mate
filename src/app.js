@@ -26,8 +26,10 @@ import {
   applyParsedFlightBooking,
   applyRecommendedAccommodation,
   applyRecommendedClinic,
+  applyRouteGapFoodRecommendation,
   applyYenPaymentToWallet,
   applyAllIndoorAlternatives,
+  buildDayRouteUrl,
   buildExternalTranslateLinks,
   buildFoodStampRally,
   buildGoogleMapsUrl,
@@ -37,6 +39,7 @@ import {
   buildTripSummaryReport,
   calculateDistanceMeters,
   calculateTaxFreeShopping,
+  classifyFoodStopMood,
   classifyOfflineSyncChanges,
   clearAccommodationInfo,
   clearBookingAttachmentMeta,
@@ -80,6 +83,7 @@ import {
   escapeHtml,
   evaluateDaySchedule,
   evaluateShoppingTaxFreeExpense,
+  evaluateSpotBusinessSchedule,
   exportStateJson,
   extractSafeBackupJson,
   filterAllDaysRemainingSpots,
@@ -116,6 +120,7 @@ import {
   getOpenOverlayLayerCount,
   getOrderedDaySpots,
   getResetImpactSummary,
+  getRouteGapFoodRecommendations,
   getSafeBrowserStorage,
   getSpotCoords,
   getSpotTimingStatus,
@@ -152,9 +157,11 @@ import {
   removeFlightAttachmentMeta,
   removeFlightTicket,
   removeLockerMemo,
+  removeRouteGapFoodRecommendation,
   removeShoppingItem,
   reorderDaySpots,
   replaceFlightAttachmentMeta,
+  ROUTE_GAP_MOOD_OPTIONS,
   resetBookingsOnly,
   resetDaySpotOrder,
   resetDayTimeOffset,
@@ -316,6 +323,7 @@ let activeSpeechRecognizer = null;
 let editingExpenseId = null;
 let isCompactView = true;
 let nowDetailsExpanded = false;
+let routeGapMoodFilter = 'all';
 const openNearbyItemDetails = new Set();
 const expandedPastDays = new Set();
 const expandedCompletedChecklists = new Set();
@@ -2741,6 +2749,16 @@ function renderTrainTimetableDetailsHtml(timetables, detailsKey, summaryTitle = 
   `;
 }
 
+function renderScheduleBizWarningBadgesHtml(warnings = []) {
+  if (!Array.isArray(warnings) || warnings.length === 0) return '';
+  return warnings
+    .map(
+      (w) =>
+        `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'} schedule-biz-warning-badge is-${escapeHtml(w.type)}" data-biz-warning="${escapeHtml(w.type)}" title="${escapeHtml(w.detail || w.label)}">${escapeHtml(w.label)}</span>`,
+    )
+    .join('');
+}
+
 function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   const travelerCount = summary.travelerCount;
   const storageBadgeHtml = renderStorageBadge();
@@ -2895,8 +2913,13 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       ${nowMediaHtml}
       <div class="now-top">
         <span class="now-pill">지금 · ${escapeHtml(dayShortLabel)}</span>
-        <div class="input-row" style="gap:6px;">
+        <div class="input-row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end;">
           ${nowTiming.isOverdue ? '<span class="badge badge-danger now-overdue-badge">⏰ 지연</span>' : ''}
+          ${renderScheduleBizWarningBadgesHtml(
+            (resolved.warnings || []).filter(
+              (w) => w.type === 'closed-day' || w.type === 'break-time' || w.type === 'before-open',
+            ),
+          )}
           <span class="badge ${resolved.conflictLevel === 'danger' ? 'badge-danger' : resolved.conflictLevel === 'warn' ? 'badge-amber' : ''}">${escapeHtml(timeText)}</span>
         </div>
       </div>
@@ -3218,11 +3241,11 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
     <details class="card card-accordion info-card-accordion nearby-reco-card" id="nearby-reco-section" data-section-key="nearby-reco" data-details-key="sched-nearby-reco" aria-label="숙소·목적지 근처 맛집 및 구경거리 추천">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🍽️ 근처 맛집 & 볼거리</div>
+          <div class="info-card-summary-title">🍽️ 근처 맛집 · 볼거리</div>
           <div class="info-card-summary-sub">${escapeHtml(ctx.title || '오사카 주변 추천')}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-accent">맛집 ${reco.totalFoodCount} · 볼거리 ${reco.totalSightCount}</span>
+          <span class="badge badge-accent">${reco.totalFoodCount + reco.totalSightCount}곳</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -3323,10 +3346,15 @@ function renderWeatherGuideCard(activeData) {
         : `${advice.label}${weatherUpdatedLabel ? ` (${weatherUpdatedLabel})` : ''}`;
 
   return `
-    <details class="card card-accordion weather-guide-card" data-details-key="sched-weather" aria-label="12월 오사카 날씨·옷차림 및 실내 대체 코스">
-      <summary class="card-accordion-summary">
-        <span>${advice.isRainy ? '☔' : '🧥'} 12월 오사카 날씨 · 옷차림 · 실내 코스</span>
-        <span class="badge ${advice.isRainy ? 'badge-amber' : 'badge-accent'}">${escapeHtml(badgeText)}</span>
+    <details class="card card-accordion info-card-accordion weather-guide-card" data-details-key="sched-weather" aria-label="12월 오사카 날씨·옷차림 및 실내 대체 코스">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">${advice.isRainy ? '☔' : '🧥'} 오사카 날씨 · 옷차림</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge ${advice.isRainy ? 'badge-amber' : 'badge-accent'}">${escapeHtml(badgeText)}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
       </summary>
       <div class="card-accordion-body">
         <div class="async-status-bar ${weatherStatusClass}" style="margin-bottom:8px;" role="status" aria-live="polite">
@@ -3412,7 +3440,7 @@ function renderFoodStampRallyCard(activeData, detailsKey = 'sched-food-stamps') 
           <div class="info-card-summary-sub">${escapeHtml(subtitleText)}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge ${rally.isAllComplete ? 'badge-matcha' : 'badge-accent'}">${rally.completedCount}/${rally.totalCount} (${rally.percent}%)</span>
+          <span class="badge ${rally.isAllComplete ? 'badge-matcha' : 'badge-accent'}">${rally.completedCount}/${rally.totalCount}</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -3514,7 +3542,7 @@ function renderDay3ReturnCountdownCard(
       <details class="card card-accordion info-card-accordion day3-return-accordion" data-details-key="${escapeHtml(detailsKey)}" aria-label="Day 3 귀국편 공항·난바역 출발 마감 자동 역산">
         <summary class="card-accordion-summary info-card-summary">
           <div class="info-card-summary-main">
-            <div class="info-card-summary-title">🛫 Day 3 귀국 역산 · ${escapeHtml(countdown.stationDeadlineLabel)} ${escapeHtml(countdown.cityDepartDeadline)}</div>
+            <div class="info-card-summary-title">🛫 Day 3 귀국 역산</div>
             <div class="info-card-summary-sub">귀국편 ${escapeHtml(countdown.flightDepTime)} → 공항 도착 권장 ${escapeHtml(countdown.airportArriveTime)} · ${escapeHtml(countdown.hubLabel)}</div>
           </div>
           <div class="info-card-summary-right">
@@ -3534,6 +3562,128 @@ function renderDay3ReturnCountdownCard(
       <strong>⏰ Day 3 출국 시간 역산 · ${escapeHtml(countdown.cityDepartDeadline)} ${escapeHtml(countdown.stationDeadlineLabel)}</strong>
       ${coreBodyHtml}
     </section>
+  `;
+}
+
+function renderRouteGapFoodCard(activeData, currentDay) {
+  const gapResult = getRouteGapFoodRecommendations(activeData, state, currentDay.id, {
+    mood: routeGapMoodFilter,
+    limitPerGap: 4,
+  });
+  if (!gapResult || gapResult.slots.length === 0) return '';
+
+  const days = Array.isArray(activeData?.days) ? activeData.days : [];
+  const daySwitchHtml = days
+    .map((d) => {
+      const isActive = d.id === currentDay.id;
+      return `<button type="button" class="btn btn-sm ${isActive ? 'btn-primary' : 'btn-ghost'}" data-action="select-day" data-day-id="${escapeHtml(d.id)}" aria-pressed="${String(isActive)}">${escapeHtml(d.shortLabel || d.id)}</button>`;
+    })
+    .join('');
+
+  const moodChipsHtml = ROUTE_GAP_MOOD_OPTIONS.map((opt) => {
+    const active = routeGapMoodFilter === opt.id;
+    return `<button type="button" class="btn btn-sm ${active ? 'btn-primary' : 'btn-soft'} route-gap-mood-btn" data-action="set-route-gap-mood" data-mood="${escapeHtml(opt.id)}" aria-pressed="${String(active)}">${escapeHtml(opt.icon)} ${escapeHtml(opt.label)}</button>`;
+  }).join('');
+
+  const travelerCount = Math.max(1, Number(state.settings?.travelerCount || 3));
+  const slotsHtml = gapResult.slots
+    .map((slot) => {
+      const appliedBarHtml = slot.appliedSpot
+        ? `
+          <div class="route-gap-applied-bar">
+            <span class="small">✓ 일정 반영 중: <strong>${escapeHtml(slot.appliedSpot.name)}</strong></span>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              data-action="remove-route-gap-food"
+              data-day-id="${escapeHtml(currentDay.id)}"
+              data-spot-id="${escapeHtml(slot.appliedSpot.id)}"
+            >✕ 빼기</button>
+          </div>
+        `
+        : '';
+
+      const recosHtml = slot.recommendations
+        .map((reco) => {
+          const btnLabel = reco.isApplied
+            ? '✓ 일정 적용 중 (누르면 해제)'
+            : slot.appliedSpot
+              ? '⇄ 이 맛집으로 변경'
+              : '➕ 이 사이에 추가';
+          const gapBizCheck = evaluateSpotBusinessSchedule(reco, {
+            isoDate: currentDay.isoDate || '',
+            scheduledTime: slot.suggestedTime || '',
+            skipCloseCheck: true,
+          });
+          const gapBizBadgesHtml = renderScheduleBizWarningBadgesHtml(
+            gapBizCheck.warnings.filter(
+              (w) => w.type === 'closed-day' || w.type === 'break-time' || w.type === 'before-open',
+            ),
+          );
+          return `
+            <article class="route-gap-reco-item ${reco.isApplied ? 'is-applied' : ''}" data-food-id="${escapeHtml(reco.id)}">
+              <div class="route-gap-reco-meta">
+                <span class="badge">${escapeHtml(reco.moodIcon)} ${escapeHtml(reco.moodLabel)}</span>
+                <span class="badge ${reco.isOpenAtTime && !gapBizCheck.isClosedDay ? 'badge-matcha' : 'badge-amber'}">${reco.isOpenAtTime && !gapBizCheck.isClosedDay ? '영업시간 맞춤' : '영업시간 확인'}</span>
+                ${gapBizBadgesHtml}
+                <span class="small muted">${escapeHtml(reco.distanceLabel)} · ${travelerCount}인 ${escapeHtml(formatJpy(reco.estimatedJpy))}</span>
+              </div>
+              <strong class="route-gap-reco-name">${escapeHtml(reco.name)}</strong>
+              ${reco.signature ? `<div class="small muted route-gap-reco-sub">${escapeHtml(reco.signature)}</div>` : ''}
+              ${reco.walkHint || reco.area ? `<div class="small muted">📍 ${escapeHtml(reco.walkHint || reco.area)}</div>` : ''}
+              <div class="route-gap-reco-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm ${reco.isApplied ? 'btn-matcha' : 'btn-primary'} route-gap-apply-btn"
+                  data-action="apply-route-gap-food"
+                  data-day-id="${escapeHtml(currentDay.id)}"
+                  data-gap-key="${escapeHtml(slot.gapKey)}"
+                  data-after-spot-id="${escapeHtml(slot.afterSpotId)}"
+                  data-suggested-time="${escapeHtml(slot.suggestedTime)}"
+                  data-mood="${escapeHtml(reco.mood)}"
+                  data-food-id="${escapeHtml(reco.id)}"
+                >${btnLabel}</button>
+                <a class="btn btn-sm btn-ghost" href="${escapeHtml(reco.mapUrl)}" ${renderMapLinkAttributes({ name: reco.name, address: reco.area || '', mapQuery: reco.mapQuery, area: reco.area || '' })} target="_blank" rel="noopener noreferrer">🗺️ 지도</a>
+              </div>
+            </article>
+          `;
+        })
+        .join('');
+
+      return `
+        <section class="route-gap-slot" data-gap-key="${escapeHtml(slot.gapKey)}">
+          <div class="route-gap-slot-head">
+            <div class="route-gap-slot-title-wrap">
+              <strong class="route-gap-slot-title">${escapeHtml(slot.label)}</strong>
+              <span class="small muted">추천 시각 약 ${escapeHtml(slot.suggestedTime)}</span>
+            </div>
+            <span class="badge badge-accent">${escapeHtml(slot.defaultMoodIcon)} ${escapeHtml(slot.defaultMoodLabel)} 추천</span>
+          </div>
+          ${appliedBarHtml}
+          <div class="route-gap-reco-grid">${recosHtml}</div>
+        </section>
+      `;
+    })
+    .join('');
+
+  return `
+    <details class="card card-accordion info-card-accordion route-gap-food-card" data-details-key="sched-route-gap-food" aria-label="동선 사이사이 간식·끼니·술 맛집 추천">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🍢 동선 맛집 추천 (${escapeHtml(currentDay.shortLabel)})</div>
+          <div class="info-card-summary-sub">확정된 이동 동선 사이 구간별 맛집을 골라 눌러서 바로 추가·변경하세요</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge ${gapResult.appliedCount > 0 ? 'badge-matcha' : 'badge-accent'}">${gapResult.appliedCount > 0 ? `${gapResult.appliedCount}곳 반영` : `${gapResult.slots.length}구간`}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="route-gap-day-bar" role="group" aria-label="동선 추천 일차 선택">${daySwitchHtml}</div>
+        <div class="route-gap-mood-bar" role="group" aria-label="맛집 유형 필터">${moodChipsHtml}</div>
+        <div class="route-gap-slots-list">${slotsHtml}</div>
+      </div>
+    </details>
   `;
 }
 
@@ -3808,9 +3958,7 @@ function renderScheduleTab(summary) {
         ? `<span class="time-shifted-old">${escapeHtml(r.originalTime)}</span><span class="spot-time">${escapeHtml(r.autoTime)}</span>`
         : `<span class="spot-time">${escapeHtml(r.effectiveTime)}</span>`;
 
-    const conflictBadgesHtml = r.warnings
-      .map((w) => `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'}">${escapeHtml(w.label)}</span>`)
-      .join('');
+    const conflictBadgesHtml = renderScheduleBizWarningBadgesHtml(r.warnings);
 
     const compactSummaryLine = r.note ? `${r.area} · 📝` : r.area;
     const expandedMetaChipsHtml = `
@@ -3858,7 +4006,7 @@ function renderScheduleTab(summary) {
         </div>
         <div class="spot-summary-top">
           <h3 class="spot-name">${escapeHtml(r.name)}</h3>
-          <span class="spot-expand-hint">${showRichSections ? '접기 ▲' : '자세히 ▾'}</span>
+          <span class="spot-expand-hint" aria-hidden="true">${showRichSections ? '▲' : '▾'}</span>
         </div>
         <p class="spot-summary-line">${escapeHtml(compactSummaryLine)}</p>
       </button>
@@ -4334,12 +4482,17 @@ function renderQuickOnboardingCard(summaryData) {
   if (!hasConfiguredClinic(state)) setupSummaryStatus.push('병원');
   const setupSummarySectionHtml = setupInnerHtml.trim()
     ? `
-      <details class="card card-accordion" data-details-key="sched-setup-guide" aria-label="여행 시작 설정 및 빠른 입력">
-        <summary class="card-accordion-summary">
-          <span>🧭 여행 시작 설정 · 빠른 입력</span>
-          <span class="badge ${setupSummaryStatus.length > 0 ? 'badge-amber' : 'badge-matcha'}">${
-            setupSummaryStatus.length > 0 ? `${escapeHtml(setupSummaryStatus.join('·'))} 미입력 · 펼쳐서 입력` : '초기 설정 확인'
-          }</span>
+      <details class="card card-accordion info-card-accordion" data-details-key="sched-setup-guide" aria-label="여행 시작 설정 및 빠른 입력">
+        <summary class="card-accordion-summary info-card-summary">
+          <div class="info-card-summary-main">
+            <div class="info-card-summary-title">🧭 여행 기본 설정</div>
+          </div>
+          <div class="info-card-summary-right">
+            <span class="badge ${setupSummaryStatus.length > 0 ? 'badge-amber' : 'badge-matcha'}">${
+              setupSummaryStatus.length > 0 ? `${setupSummaryStatus.length}개 미입력` : '완료'
+            }</span>
+            <span class="info-card-chevron" aria-hidden="true">▾</span>
+          </div>
         </summary>
         <div class="card-accordion-body">${setupInnerHtml}</div>
       </details>
@@ -4586,10 +4739,15 @@ function renderQuickOnboardingCard(summaryData) {
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
-    <details class="card card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
-      <summary class="card-accordion-summary">
-        <span>🗓️ 전체 일정 보기 (${escapeHtml(currentDay.shortLabel)} · ${escapeHtml(currentDay.dateLabel)})</span>
-        <span class="badge badge-accent">${summary.completedCount}/${summary.totalSpots} 완료 · 펼쳐서 확인</span>
+    <details class="card card-accordion info-card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🗓️ 전체 일정 (${escapeHtml(currentDay.shortLabel)})</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge badge-accent">${summary.completedCount}/${summary.totalSpots}</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
       </summary>
       <div class="card-accordion-body">
         <div class="schedule-top-toolbar" role="toolbar" aria-label="전체 일정 공유 및 남은 일정 필터">
@@ -4603,13 +4761,49 @@ function renderQuickOnboardingCard(summaryData) {
         </div>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
         ${day3DeadlineBanner}
-        <section class="day-overview">
-          <div class="input-row" style="justify-content:space-between;margin-bottom:4px;">
-            <h2 style="margin:0;">${escapeHtml(currentDay.shortLabel)} (${escapeHtml(currentDay.dateLabel)}) · ${escapeHtml(currentDay.title)}</h2>
-            <span class="badge badge-accent">관광+먹방</span>
-          </div>
-          <p>📍 ${escapeHtml(currentDay.areaSummary)} — ${escapeHtml(currentDay.theme)}</p>
-        </section>
+        ${(() => {
+          const remainingDaySpots = dayEval.spots.filter((sp) => !sp.skipped && !sp.completed);
+          const activeDaySpots = dayEval.spots.filter((sp) => !sp.skipped);
+          const dayRouteTargetSpots =
+            hideCompletedSpots && remainingDaySpots.length > 0 ? remainingDaySpots : activeDaySpots;
+          const dayRouteUrl = buildDayRouteUrl(dayRouteTargetSpots, {
+            originCoords: gpsState.coords || null,
+          });
+          const dayRouteSpotNames = dayRouteTargetSpots
+            .map((sp) => sp.name || sp.mapQuery || '')
+            .filter(Boolean)
+            .join(' → ');
+          return `
+            <section class="day-overview">
+              <div class="input-row" style="justify-content:space-between;margin-bottom:4px;">
+                <h2 style="margin:0;">${escapeHtml(currentDay.shortLabel)} (${escapeHtml(currentDay.dateLabel)}) · ${escapeHtml(currentDay.title)}</h2>
+                <span class="badge badge-accent">관광+먹방</span>
+              </div>
+              <p>📍 ${escapeHtml(currentDay.areaSummary)} — ${escapeHtml(currentDay.theme)}</p>
+              ${
+                dayRouteUrl
+                  ? `
+                    <div class="day-overview-actions">
+                      <a
+                        class="btn btn-sm btn-soft day-route-map-btn"
+                        href="${escapeHtml(dayRouteUrl)}"
+                        ${renderMapLinkAttributes({
+                          name: `${currentDay.shortLabel} 하루 동선 (${dayRouteTargetSpots.length}곳)`,
+                          address: dayRouteSpotNames,
+                          mapQuery: dayRouteSpotNames,
+                          area: currentDay.areaSummary || '',
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-day-route-count="${dayRouteTargetSpots.length}"
+                      >🗺️ ${escapeHtml(currentDay.shortLabel)} 하루 동선 한 번에 보기 (${dayRouteTargetSpots.length}곳)</a>
+                    </div>
+                  `
+                  : ''
+              }
+            </section>
+          `;
+        })()}
         ${dayCompleteBannerHtml}
         ${conflictBannerHtml}
         ${scheduleViewBarHtml}
@@ -4655,6 +4849,7 @@ function renderQuickOnboardingCard(summaryData) {
         </section>
       </div>
     </details>
+    ${renderRouteGapFoodCard(activeData, currentDay)}
     ${renderNearbyRecommendationsCard(activeData, currentDay, nowMs)}
     ${renderFoodStampRallyCard(activeData, 'sched-food-stamps')}
     ${renderDay3ReturnCountdownCard(activeData, { variant: 'accordion', detailsKey: 'sched-day3-return-card' })}
@@ -4662,8 +4857,11 @@ function renderQuickOnboardingCard(summaryData) {
     ${setupSummarySectionHtml}
     <details class="schedule-tools-accordion" data-details-key="schedule-tools">
       <summary class="schedule-tools-summary">
-        <span>🛠️ 보조 도구 (GPS 거리 · 시각 조정 · 카톡 공지)</span>
-        <span class="small muted">${activeToolBadges.length > 0 ? escapeHtml(activeToolBadges.join(' · ')) : '열어보기 ▼'}</span>
+        <span>🛠️ 보조 도구</span>
+        <span class="info-card-summary-right">
+          ${activeToolBadges.length > 0 ? `<span class="badge badge-accent">${escapeHtml(activeToolBadges.join(' · '))}</span>` : ''}
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </span>
       </summary>
       <div class="schedule-tools-body">
         ${gpsToolbarHtml}
@@ -4789,7 +4987,7 @@ function renderShoppingSection(rate) {
     <details class="card card-accordion info-card-accordion shopping-card" id="shopping-taxfree-section" data-section-key="shopping-taxfree" data-details-key="budget-shopping" aria-label="돈키호테·드럭스토어 쇼핑 목록 및 면세 합산">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🛒 돈키호테·드럭스토어 쇼핑 & 면세 합산</div>
+          <div class="info-card-summary-title">🛒 쇼핑 · 면세 목록</div>
           <div class="info-card-summary-sub">${escapeHtml(
             items.length > 0
               ? `${items.length}종 · 총 ${formatJpy(summary.grandTotalJpy)}${summary.eligibleStoresCount > 0 ? ` · 세금 ${formatJpy(summary.totalSavedTaxJpy)} 절약` : ''}`
@@ -4797,7 +4995,7 @@ function renderShoppingSection(rate) {
           )}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge ${items.length > 0 ? 'badge-matcha' : ''}">${items.length > 0 ? `총 ${formatJpy(summary.grandTotalJpy)}` : '0건'}</span>
+          <span class="badge ${items.length > 0 ? 'badge-matcha' : ''}">${items.length > 0 ? formatJpy(summary.grandTotalJpy) : '0건'}</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -4915,11 +5113,11 @@ function renderYenWalletSection() {
     <details class="card card-accordion info-card-accordion yen-wallet-card" id="yen-wallet-section" data-section-key="yen-wallet" data-details-key="budget-yen-wallet" aria-label="엔화 지폐·동전 최소 거스름돈 계산기">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🪙 엔화 잔돈 털기 & 최소 거스름돈 계산기</div>
+          <div class="info-card-summary-title">🪙 엔화 잔돈 계산기</div>
           <div class="info-card-summary-sub">🔒 내 폰 전용 지갑 · 보유 권종 기준 동전 최소화 지불 조합 계산</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-accent" id="yen-wallet-total-badge">보유 ${formatJpy(totalHeldJpy)} (동전 ${totalCoinCount}개)</span>
+          <span class="badge badge-accent" id="yen-wallet-total-badge">${formatJpy(totalHeldJpy)}</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -5241,7 +5439,7 @@ function renderBudgetTab(summary) {
     <details class="card card-accordion info-card-accordion budget-diagnosis-card" data-details-key="budget-diagnosis" aria-label="남은 예산 진단 및 일차별 권장 한도">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">📊 남은 일정 예상비 vs 잔액 진단</div>
+          <div class="info-card-summary-title">📊 예산 진단</div>
           <div class="info-card-summary-sub">${escapeHtml(
             `남은 예상 ${summary.hasExplicitBudgetKrw ? formatKrw(summary.remainingEstimatedKrw) : formatJpy(summary.remainingEstimatedJpy)} · 잔액 ${
               isBudgetUnconfigured
@@ -5254,7 +5452,7 @@ function renderBudgetTab(summary) {
         </div>
         <div class="info-card-summary-right">
           <span class="badge ${isBudgetUnconfigured ? 'badge-amber' : summary.isProjectedShortfall ? 'badge-danger' : 'badge-matcha'}">
-            ${isBudgetUnconfigured ? '예산 미입력' : summary.isProjectedShortfall ? '예산 부족 예상' : '예산 여유'}
+            ${isBudgetUnconfigured ? '예산 미입력' : summary.isProjectedShortfall ? '예산 부족' : '예산 여유'}
           </span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
@@ -5310,11 +5508,11 @@ function renderBudgetTab(summary) {
     <details class="card card-accordion info-card-accordion taxfree-card" data-details-key="budget-taxfree" aria-label="돈키호테·드럭스토어 미니 면세 계산기">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🧾 미니 면세 계산기 (돈키호테·쇼핑)</div>
+          <div class="info-card-summary-title">🧾 면세 계산기</div>
           <div class="info-card-summary-sub">소비세율(${taxFreeRate}%) 기준 세전·환급액 및 원화 환산 즉시 계산</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-accent">100엔 ≈ ${ratePer100.toLocaleString('ko-KR')}원</span>
+          <span class="badge badge-accent">${taxFreeRate}% 면세</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -5514,7 +5712,7 @@ function renderBudgetTab(summary) {
     <details class="card card-accordion info-card-accordion" data-details-key="budget-expenses" aria-label="지출 입력 및 더치페이 정산">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">💳 지출 입력 · 더치페이 정산</div>
+          <div class="info-card-summary-title">💳 지출 · 정산</div>
           <div class="info-card-summary-sub">${escapeHtml(
             `추가 지출 ${(state.extraExpenses || []).length}건 · 결제자 합계 ${formatJpy(summary.payerSummary.totalNamedJpy)} · ${count}명 평균 ${formatJpy(summary.payerSummary.avgShareJpy)}`,
           )}</div>
@@ -5587,7 +5785,7 @@ function renderBudgetTab(summary) {
     <details class="card card-accordion info-card-accordion" data-details-key="budget-categories" aria-label="카테고리별 비용">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🗂️ 카테고리별 비용 (항공권 · 식비 · 숙소 · 병원 · 교통)</div>
+          <div class="info-card-summary-title">🗂️ 카테고리별 비용</div>
           <div class="info-card-summary-sub">${escapeHtml(`${summary.byCategory.length}개 항목 · 실지출 합계 ${formatJpy(summary.totalSpentJpy)}`)}</div>
         </div>
         <div class="info-card-summary-right">
@@ -5602,7 +5800,7 @@ function renderBudgetTab(summary) {
     <details class="card card-accordion info-card-accordion" data-details-key="budget-daily-summary" aria-label="일자별 지출 요약">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">📅 일자별 지출 요약</div>
+          <div class="info-card-summary-title">📅 일자별 지출</div>
           <div class="info-card-summary-sub">${escapeHtml(`${summary.days.length}일 일정별 실제 지출 및 예상 비교`)}</div>
         </div>
         <div class="info-card-summary-right">
@@ -6120,7 +6318,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     <details class="card card-accordion info-card-accordion transit-pass-card" data-details-key="flight-section-transit" aria-label="공항 및 시내 교통 패스 비교 계산기">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🚆 공항·시내 교통 패스 비교 계산 (${travelerCount}인 기준)</div>
+          <div class="info-card-summary-title">🚆 교통 패스 비교</div>
           <div class="info-card-summary-sub">${escapeHtml(
             `최적안 1인 ${formatJpy(combined.bestValuePerPersonJpy)} · ${travelerCount}인 ${formatJpy(combined.bestValueTotalJpy)} (${formatKrw(combined.bestValueTotalKrw)})`,
           )}</div>
@@ -6285,7 +6483,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
 
   const flightSummaryTitle = flightConfigured
     ? `✈️ ${fb.airline || dest.cityLabel} (${flights.outbound.depCode}↔${flights.outbound.arrCode})`
-    : '✈️ 항공편 정보 (미입력)';
+    : '✈️ 항공편 정보';
   const flightSummarySub = flightConfigured
     ? `출국 ${flights.outbound.date} ${flights.outbound.depTime}→${flights.outbound.arrTime} · 귀국 ${flights.inbound.date} ${flights.inbound.depTime}→${flights.inbound.arrTime}`
     : '항공편·출도착 공항·시각을 입력하면 3일 동선이 자동 구성됩니다.';
@@ -6488,7 +6686,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     <details class="card card-accordion info-card-accordion" data-details-key="flight-section-secrets" aria-label="예약번호 및 동행인 항공권" ${secretsOpen ? 'open' : ''}>
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🎫 예약번호 · 동행인 항공권 · 첨부</div>
+          <div class="info-card-summary-title">🎫 예약번호 · 항공권</div>
           <div class="info-card-summary-sub">${escapeHtml(secretSummarySub)}</div>
         </div>
         <div class="info-card-summary-right">
@@ -6613,7 +6811,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     <details class="card card-accordion info-card-accordion" data-section-key="accommodation-booking" data-details-key="flight-section-accommodation" aria-label="숙소 예약 정보" ${accOpen ? 'open' : ''}>
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🏨 ${escapeHtml(accConfigured ? acc.name || '숙소 예약' : '숙소 예약 (미입력)')}</div>
+          <div class="info-card-summary-title">🏨 ${escapeHtml(accConfigured ? acc.name || '숙소 예약' : '숙소 예약')}</div>
           <div class="info-card-summary-sub">${escapeHtml(accSummarySub)}</div>
         </div>
         <div class="info-card-summary-right">
@@ -6714,7 +6912,7 @@ function renderTransitPassComparisonCard(tripData, currentState) {
     <details class="card card-accordion info-card-accordion" data-section-key="clinic-booking" data-details-key="flight-section-clinic" aria-label="병원 예약 정보" ${clinicOpen ? 'open' : ''}>
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🏥 ${escapeHtml(clinicConfigured ? clinic.name || '병원 예약' : '병원·클리닉 예약 (미입력)')}</div>
+          <div class="info-card-summary-title">🏥 ${escapeHtml(clinicConfigured ? clinic.name || '병원 예약' : '병원·클리닉 예약')}</div>
           <div class="info-card-summary-sub">${escapeHtml(clinicSummarySub)}</div>
         </div>
         <div class="info-card-summary-right">
@@ -6840,11 +7038,11 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
         <div class="info-card-summary-main">
           <div class="info-card-summary-title">${escapeHtml(title)}</div>
           <div class="info-card-summary-sub">${escapeHtml(
-            part.activeCount > 0 ? `미완료 ${part.activeCount}건 남음 · 펼쳐서 체크` : '모든 준비물 완료됨',
+            part.activeCount > 0 ? `미완료 ${part.activeCount}개 · 내 폰 전용` : '완료 · 내 폰 전용',
           )}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-matcha">${doneCount}/${totalCount} (${percent}%)</span>
+          <span class="badge badge-matcha">${doneCount}/${totalCount}</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -6973,7 +7171,7 @@ function renderLockerMemosSection() {
     <details class="card card-accordion info-card-accordion locker-card" id="locker-memos-section" data-section-key="locker-memos" data-details-key="cl-locker" aria-label="동행자 공유 코인라커 메모">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🔐 코인라커 위치 · 번호 · 비밀번호 (동행 공유)</div>
+          <div class="info-card-summary-title">🔐 코인라커 메모</div>
           <div class="info-card-summary-sub">${escapeHtml(
             memos.length > 0
               ? `${memos.length}건 저장됨 · 펼쳐서 위치·PIN 확인 또는 추가`
@@ -7118,31 +7316,26 @@ function renderChecklistTab() {
   return `
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 class="section-title" style="margin:0;">🧳 출국·귀국 준비물 전체 완료율</h2>
-          <p class="small muted" style="margin:2px 0 0;">출국 전 ${clProgress.groups.preTrip.completed}/${clProgress.groups.preTrip.total} (${clProgress.groups.preTrip.percent}%) · 현지/귀국 ${clProgress.groups.inTrip.completed}/${clProgress.groups.inTrip.total} (${clProgress.groups.inTrip.percent}%)</p>
-        </div>
+        <h2 class="section-title" style="margin:0;">🧳 준비물 완료율</h2>
         <span class="badge badge-matcha" style="font-size:0.9rem;">${clProgress.completed}/${clProgress.total} (${clProgress.percent}%)</span>
       </div>
       <div class="progress-track">
         <div class="progress-fill matcha" style="${renderProgressFillStyle(clProgress.percent)}"></div>
       </div>
-      <p class="small muted" style="margin:8px 0 0;">${clProgress.remaining === 0 ? '모든 출국·귀국 필수 준비물을 완료했습니다!' : `남은 준비물 ${clProgress.remaining}개 (여권·eSIM·돼지코·위탁 15kg 확인)`}</p>
-      <p class="small muted" style="margin:4px 0 0;">🔒 출국·귀국 준비물 체크는 내 폰 전용 보관(동행 비공유)이며, 예약·일정·지출·병원 체크는 동행과 함께 공유됩니다.</p>
+      <p class="small muted" style="margin:8px 0 0;">${clProgress.remaining === 0 ? '모든 준비물을 완료했습니다!' : `남은 ${clProgress.remaining}개 · 🔒 내 폰 전용 보관`}</p>
     </section>
 
-    ${renderChecklistGroup('preTrip', '출발 전 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
-    ${renderChecklistGroup('inTrip', '현지 · 냉장 · 귀국 개인 준비물 (🔒 내 폰 전용 · 동행 비공유)', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
-    ${renderFoodStampRallyCard(getActiveTripData(), 'cl-food-stamps')}
+    ${renderChecklistGroup('preTrip', '🧳 출발 전 준비물', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
+    ${renderChecklistGroup('inTrip', '🎒 현지 · 귀국 준비물', TRIP_DATA.checklist.inTrip, clProgress.groups.inTrip)}
 
     <details class="card card-accordion info-card-accordion phrase-card-section" id="phrase-translator-section" data-section-key="phrase-translator" data-details-key="cl-phrase" aria-label="자주 쓰는 일본어 회화 및 번역 바로가기">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🗣️ 일본어 회화 (${allFormattedPhrases.length}종) & 번역 바로가기</div>
+          <div class="info-card-summary-title">🗣️ 일본어 회화 · 번역</div>
           <div class="info-card-summary-sub">🔊 음성 읽기 · 큰 글씨 카드 · 파파고/구글 번역 바로가기</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-accent">${travelerCount}명 기준</span>
+          <span class="badge badge-accent">${allFormattedPhrases.length}종</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -7162,10 +7355,15 @@ function renderChecklistTab() {
 
     ${renderLockerMemosSection()}
 
-    <details class="card card-accordion sos-card" data-details-key="cl-sos" aria-label="현지 긴급 SOS 및 오사카 핵심 정보">
-      <summary class="card-accordion-summary">
-        <span>🚨 현지 긴급 SOS · 오사카 핵심 정보</span>
-        <span class="badge badge-accent">110 · 119 · 영사관 · 교통 · 면세</span>
+    <details class="card card-accordion info-card-accordion sos-card" data-details-key="cl-sos" aria-label="현지 긴급 SOS 및 오사카 핵심 정보">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🚨 긴급 SOS · 핵심 정보</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge badge-accent">110 · 119</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
       </summary>
       <div class="card-accordion-body">
         <p class="small muted" style="margin:0 0 10px;">긴급 통화(110·119·영사관·호텔) 및 택시 기사님용 일본어 주소 1탭 복사</p>
@@ -7189,10 +7387,15 @@ function renderChecklistTab() {
             : '미입력';
       const flightText = Number(state.settings.flightCostKrw || 0) > 0 ? formatKrw(state.settings.flightCostKrw) : '미입력';
       return `
-        <details class="card card-accordion trip-settings-card" data-details-key="cl-settings" aria-label="여행 기본 설정 요약">
-          <summary class="card-accordion-summary">
-            <span>⚙️ 여행 설정 · 동행자 프리셋 (${travelerCount}명 · 100엔=${ratePer100}원${Number(state.settings.flightCostKrw || 0) > 0 ? ` · 항공 ${formatKrw(state.settings.flightCostKrw)}` : ''})</span>
-            ${renderStorageBadge()}
+        <details class="card card-accordion info-card-accordion trip-settings-card" data-details-key="cl-settings" aria-label="여행 기본 설정 요약">
+          <summary class="card-accordion-summary info-card-summary">
+            <div class="info-card-summary-main">
+              <div class="info-card-summary-title">⚙️ 여행 기본 설정</div>
+            </div>
+            <div class="info-card-summary-right">
+              ${renderStorageBadge()}
+              <span class="info-card-chevron" aria-hidden="true">▾</span>
+            </div>
           </summary>
           <div class="card-accordion-body">
             <div class="info-summary-kv">
@@ -7217,10 +7420,15 @@ function renderChecklistTab() {
       const currentFontMeta =
         FONT_SCALE_OPTIONS.find((opt) => opt.id === activeFontScale) || FONT_SCALE_OPTIONS[1];
       return `
-        <details class="card card-accordion font-scale-card" data-details-key="cl-font-scale" aria-label="화면 글씨 크기 조절">
-          <summary class="card-accordion-summary">
-            <span>🔤 화면 글씨 크기</span>
-            <span class="badge badge-accent">${escapeHtml(currentFontMeta.label)} (${escapeHtml(currentFontMeta.percentLabel)})</span>
+        <details class="card card-accordion info-card-accordion font-scale-card" data-details-key="cl-font-scale" aria-label="화면 글씨 크기 조절">
+          <summary class="card-accordion-summary info-card-summary">
+            <div class="info-card-summary-main">
+              <div class="info-card-summary-title">🔤 글씨 크기</div>
+            </div>
+            <div class="info-card-summary-right">
+              <span class="badge badge-accent">${escapeHtml(currentFontMeta.label)} (${escapeHtml(currentFontMeta.percentLabel)})</span>
+              <span class="info-card-chevron" aria-hidden="true">▾</span>
+            </div>
           </summary>
           <div class="card-accordion-body">
             <p class="small muted" style="margin:0 0 8px;">이 기기에서만 저장되며 동행자 화면에는 영향을 주지 않습니다.</p>
@@ -7251,10 +7459,15 @@ function renderChecklistTab() {
       const nc = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
       const ncSummary = buildNearbyCriteriaSummaryParts(nc);
       return `
-        <details class="card card-accordion nearby-criteria-settings-card" id="nearby-criteria-settings-card" data-details-key="cl-nearby-criteria" aria-label="근처 맛집 및 볼거리 추천 기준 설정">
-          <summary class="card-accordion-summary">
-            <span>🍽️ 근처 맛집·볼거리 기준 설정</span>
-            <span class="badge badge-accent">${escapeHtml(ncSummary.cardSummary)}</span>
+        <details class="card card-accordion info-card-accordion nearby-criteria-settings-card" id="nearby-criteria-settings-card" data-details-key="cl-nearby-criteria" aria-label="근처 맛집 및 볼거리 추천 기준 설정">
+          <summary class="card-accordion-summary info-card-summary">
+            <div class="info-card-summary-main">
+              <div class="info-card-summary-title">🍽️ 추천 기준 설정</div>
+            </div>
+            <div class="info-card-summary-right">
+              <span class="badge badge-accent">${escapeHtml(ncSummary.cardSummary)}</span>
+              <span class="info-card-chevron" aria-hidden="true">▾</span>
+            </div>
           </summary>
           <div class="card-accordion-body">
             <p class="small muted" style="margin:0 0 10px;">현재 적용 기준: <strong>${escapeHtml(ncSummary.fullSummary)}</strong> (오사카 7대 권역 좌표·영업시간·1인 예상가 기반)</p>
@@ -7316,10 +7529,14 @@ function renderChecklistTab() {
       `;
     })()}
 
-    <details class="card card-accordion" data-details-key="cl-backup">
-      <summary class="card-accordion-summary">
-        <span>💾 데이터 백업 · 복원 · 초기화</span>
-        <span class="small muted">JSON 내보내기 / 초기화 ▼</span>
+    <details class="card card-accordion info-card-accordion" data-details-key="cl-backup">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">💾 백업 · 복원 · 초기화</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
       </summary>
       <div class="card-accordion-body">
         <p class="small muted" style="margin:0 0 10px;">모든 체크·지출·Plan B·숙소·병원 기록은 이 브라우저에 자동 저장됩니다. 동행자와 일정·정산을 나눌 때 JSON으로 내보낼 수 있습니다.</p>
@@ -7547,6 +7764,18 @@ function renderPlanBSheet() {
           const isSelected = resolved.activePlanBId === pb.id && !resolved.isCustomEdited;
           const catMeta = pb.foodCategory ? categoryMetaMap.get(pb.foodCategory) : null;
           const cautionTags = [];
+          const pbBizCheck = evaluateSpotBusinessSchedule(pb, {
+            isoDate: dayEval.dayIsoDate || day.isoDate || '',
+            scheduledMin: resolved.effectiveMin,
+            scheduledTime: resolved.effectiveTime || '',
+          });
+          for (const bw of pbBizCheck.warnings) {
+            if (bw.type === 'closed-day' || bw.type === 'break-time' || bw.type === 'before-open') {
+              cautionTags.push(
+                `<span class="badge ${bw.severity === 'danger' ? 'badge-danger' : 'badge-amber'} schedule-biz-warning-badge is-${escapeHtml(bw.type)}" data-biz-warning="${escapeHtml(bw.type)}" title="${escapeHtml(bw.detail || bw.label)}">${escapeHtml(bw.label)}</span>`,
+              );
+            }
+          }
           if (pb.peakNote) cautionTags.push(`<span class="caution-badge is-peak">⏳ ${escapeHtml(pb.peakNote)}</span>`);
           if (pb.holidayNote) cautionTags.push(`<span class="caution-badge is-holiday">🗓️ ${escapeHtml(pb.holidayNote)}</span>`);
           const pbMediaHtml = renderMagazinePhotoHtml({
@@ -9899,6 +10128,60 @@ document.addEventListener('click', (event) => {
         : '📋 완료한 스팟을 포함해 전체 일정을 표시합니다.',
     );
     render();
+    return;
+  }
+
+  if (action === 'set-route-gap-mood') {
+    routeGapMoodFilter = actionEl.dataset.mood || 'all';
+    pendingOpenDetailsKeys.add('sched-route-gap-food');
+    render();
+    return;
+  }
+
+  if (action === 'apply-route-gap-food') {
+    const { dayId, gapKey, afterSpotId, suggestedTime, mood, foodId } = actionEl.dataset;
+    const activeData = getActiveTripData();
+    const dayObj = (activeData.days || []).find((d) => d.id === dayId);
+    let foundFood = null;
+    for (const [zoneKey, list] of Object.entries(activeData.nearbyFoodPool || {})) {
+      const hit = Array.isArray(list) ? list.find((it) => it && it.id === foodId) : null;
+      if (hit) {
+        foundFood = { ...hit, zone: hit.zone || zoneKey };
+        break;
+      }
+    }
+    if (!foundFood) return;
+    const gapSpotId = `rg-${dayId}-${afterSpotId}`;
+    const existingSpot = (state?.customAddedSpots?.[dayId] || []).find((it) => it && it.id === gapSpotId);
+    pendingOpenDetailsKeys.add('sched-route-gap-food');
+    if (existingSpot && existingSpot.sourceRecoId === foundFood.id) {
+      const nextState = removeRouteGapFoodRecommendation(state, dayId, gapSpotId, dayObj?.spots || []);
+      commitState(nextState, `일정에서 ${foundFood.name}을(를) 뺐습니다.`, { undoable: true });
+      return;
+    }
+    const nextState = applyRouteGapFoodRecommendation(state, dayId, {
+      gapKey,
+      afterSpotId,
+      suggestedTime,
+      mood,
+      foodItem: foundFood,
+      baseDaySpots: dayObj?.spots || [],
+    });
+    const verbMsg = existingSpot
+      ? `⇄ ${foundFood.name}(으)로 맛집을 변경해 일정에 반영했습니다!`
+      : `➕ ${foundFood.name}을(를) 이동 동선 사이 일정에 추가했습니다!`;
+    commitState(nextState, verbMsg, { undoable: true });
+    return;
+  }
+
+  if (action === 'remove-route-gap-food') {
+    const { dayId, spotId } = actionEl.dataset;
+    const activeData = getActiveTripData();
+    const dayObj = (activeData.days || []).find((d) => d.id === dayId);
+    const existingSpot = (state?.customAddedSpots?.[dayId] || []).find((it) => it && it.id === spotId);
+    const nextState = removeRouteGapFoodRecommendation(state, dayId, spotId, dayObj?.spots || []);
+    pendingOpenDetailsKeys.add('sched-route-gap-food');
+    commitState(nextState, `일정에서 ${existingSpot?.name || '추천 맛집'}을(를) 뺐습니다.`, { undoable: true });
     return;
   }
 
@@ -12405,7 +12688,7 @@ document.addEventListener('input', (event) => {
           if (d < 1000) coins += c;
         }
       }
-      badgeEl.textContent = `보유 ${formatJpy(total)} (동전 ${coins}개)`;
+      badgeEl.textContent = formatJpy(total);
     }
     return;
   }
