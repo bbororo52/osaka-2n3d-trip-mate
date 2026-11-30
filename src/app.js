@@ -133,6 +133,7 @@ import {
   hasSharedBookingData,
   hasSharedSyncChanges,
   importStateJson,
+  importTripJson,
   isIgnorableBrowserError,
   isShoppingExpenseCategory,
   isSpeechRecognitionSupported,
@@ -280,6 +281,7 @@ const ocrUiState = {
   clinic: { status: 'idle', progress: 0, message: '', parsed: null, rawText: '' },
 };
 let activeFoodCategory = 'all';
+let planBFoodSearchQuery = '';
 const openSpotDrawers = new Set();
 const openSpotDetails = new Set();
 const collapsedSpotDetails = new Set();
@@ -324,6 +326,7 @@ let editingExpenseId = null;
 let isCompactView = true;
 let nowDetailsExpanded = false;
 let routeGapMoodFilter = 'all';
+let pendingJsonImport = null;
 const openNearbyItemDetails = new Set();
 const expandedPastDays = new Set();
 const expandedCompletedChecklists = new Set();
@@ -412,6 +415,7 @@ let nearbyRecoUiState = {
   anchor: null,
   kind: 'all',
   foodCategory: 'all',
+  query: '',
   sortBy: null,
   spotId: null,
   zone: null,
@@ -3116,17 +3120,12 @@ function buildNearbyCriteriaSummaryParts(criteria) {
   };
 }
 
-function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.now()) {
-  const dest = activeData?.destination || resolveTripDestination(state);
-  if (dest && dest.isOsaka === false) {
-    return '';
-  }
-  const nearbyCriteria = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
-  const criteriaSummary = buildNearbyCriteriaSummaryParts(nearbyCriteria);
+function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now()) {
   const reco = getNearbyRecommendations(activeData, state, {
     anchor: nearbyRecoUiState.anchor || undefined,
     kind: nearbyRecoUiState.kind,
     foodCategory: nearbyRecoUiState.foodCategory,
+    query: nearbyRecoUiState.query,
     userCoords: gpsState.coords,
     spotId: nearbyRecoUiState.spotId,
     zone: nearbyRecoUiState.zone,
@@ -3134,7 +3133,6 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
     now: nowMs,
   });
   const ctx = reco.context || {};
-  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const activeDayLabel = currentDay?.shortLabel || '현재 일차';
   const foodCategories = Array.isArray(activeData?.foodCategories) && activeData.foodCategories.length > 0
     ? activeData.foodCategories
@@ -3142,12 +3140,6 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
   const foodCategoryLabelMap = Object.fromEntries(foodCategories.map((c) => [c.id, `${c.icon} ${c.label}`]));
   const sightCategoryLabelMap = Object.fromEntries(SIGHTSEEING_CATEGORIES.map((c) => [c.id, `${c.icon} ${c.label}`]));
   const zoneLabelsMap = activeData?.zoneLabels || ZONE_LABELS;
-  const zoneOptionsHtml = Object.entries(zoneLabelsMap)
-    .map(
-      ([zKey, zLabel]) =>
-        `<option value="${escapeHtml(zKey)}" ${ctx.zone === zKey ? 'selected' : ''}>${escapeHtml(zLabel)}</option>`,
-    )
-    .join('');
 
   const cardsHtml =
     reco.items.length > 0
@@ -3170,6 +3162,10 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
             const bizBadgeHtml = item.businessStatus
               ? `<span class="badge biz-status-badge is-${escapeHtml(item.businessStatus.tone)}" data-biz-status="${escapeHtml(item.businessStatus.status)}" title="현지(JST) ${escapeHtml(item.businessStatus.jstTime)} · ${escapeHtml(item.businessStatus.detail)}">${escapeHtml(item.businessStatus.label)}</span>`
               : '';
+            const zoneBadgeHtml =
+              reco.isSearchActive && item.zone && item.zone !== ctx.zone
+                ? `<span class="badge">${escapeHtml(zoneLabelsMap[item.zone] || item.zone)}</span>`
+                : '';
             const addedBadgeHtml = item.isAdded
               ? `<span class="badge badge-matcha nearby-added-badge">✓ 추가됨${
                   item.addedDayLabels?.length ? ` (${escapeHtml(item.addedDayLabels.join('·'))})` : ''
@@ -3218,6 +3214,7 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
                   <div class="nearby-reco-head" style="flex:1;min-width:0;flex-direction:column;align-items:flex-start;gap:4px;">
                     <div class="nearby-reco-title-wrap">
                       <strong>${escapeHtml(item.name)}</strong>
+                      ${zoneBadgeHtml}
                       ${bizBadgeHtml}
                       ${addedBadgeHtml}
                     </div>
@@ -3235,7 +3232,62 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
             `;
           })
           .join('')
-      : '<p class="small muted" style="margin:6px 0;">선택한 조건·기준에 맞는 추천이 없습니다. 메뉴 필터나 ⚙️ 기준 변경에서 거리·영업 조건을 조정해 보세요.</p>';
+      : reco.isSearchActive
+        ? `<p class="small muted" style="margin:6px 0;">"${escapeHtml(reco.query)}"에 해당하는 맛집·장소가 없습니다. 다른 이름이나 메뉴명으로 검색해 보세요.</p>`
+        : '<p class="small muted" style="margin:6px 0;">선택한 조건·기준에 맞는 추천이 없습니다. 메뉴 필터나 ⚙️ 기준 변경에서 거리·영업 조건을 조정해 보세요.</p>';
+
+  const resultsHtml = `
+    <div class="nearby-filter-sort-row">
+      <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
+        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
+        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집 (${reco.totalFoodCount})</button>
+        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경 (${reco.totalSightCount})</button>
+      </div>
+      <div class="nearby-sort-bar" role="group" aria-label="주변 추천 정렬">
+        <button type="button" class="btn btn-sm ${reco.sortBy === 'distance' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="distance" aria-pressed="${String(reco.sortBy === 'distance')}">📏 거리순</button>
+        <button type="button" class="btn btn-sm ${reco.sortBy === 'default' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="default" aria-pressed="${String(reco.sortBy === 'default')}">✨ 추천순</button>
+      </div>
+    </div>
+    ${
+      nearbyRecoUiState.kind !== 'sight'
+        ? `
+          <details class="nearby-menu-filter-details" data-details-key="nearby-food-filter">
+            <summary class="small muted">🍽️ 메뉴 종류 필터${nearbyRecoUiState.foodCategory !== 'all' ? ' (적용 중)' : ''} ▾</summary>
+            <div class="phrase-filter-bar" role="group" aria-label="맛집 메뉴 필터" style="margin-top:6px;">
+              ${foodCategories
+                .map(
+                  (cat) => `
+                    <button type="button" class="btn btn-sm ${nearbyRecoUiState.foodCategory === cat.id ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-food-category" data-food-category="${escapeHtml(cat.id)}" aria-pressed="${String(nearbyRecoUiState.foodCategory === cat.id)}">${escapeHtml(cat.icon)} ${escapeHtml(cat.label)}</button>
+                  `,
+                )
+                .join('')}
+            </div>
+          </details>
+        `
+        : ''
+    }
+    <div class="nearby-reco-grid">${cardsHtml}</div>
+  `;
+
+  return { ctx, reco, resultsHtml };
+}
+
+function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.now()) {
+  const dest = activeData?.destination || resolveTripDestination(state);
+  if (dest && dest.isOsaka === false) {
+    return '';
+  }
+  const nearbyCriteria = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
+  const criteriaSummary = buildNearbyCriteriaSummaryParts(nearbyCriteria);
+  const { ctx, reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, nowMs);
+  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
+  const zoneLabelsMap = activeData?.zoneLabels || ZONE_LABELS;
+  const zoneOptionsHtml = Object.entries(zoneLabelsMap)
+    .map(
+      ([zKey, zLabel]) =>
+        `<option value="${escapeHtml(zKey)}" ${ctx.zone === zKey ? 'selected' : ''}>${escapeHtml(zLabel)}</option>`,
+    )
+    .join('');
 
   return `
     <details class="card card-accordion info-card-accordion nearby-reco-card" id="nearby-reco-section" data-section-key="nearby-reco" data-details-key="sched-nearby-reco" aria-label="숙소·목적지 근처 맛집 및 구경거리 추천">
@@ -3261,36 +3313,26 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
           <span class="nearby-criteria-strip-text">적용 기준: <strong>${escapeHtml(criteriaSummary.cardSummary)}</strong></span>
           <button type="button" class="btn btn-sm btn-ghost" data-action="open-nearby-criteria-settings">⚙️ 기준 변경</button>
         </div>
-        <div class="nearby-filter-sort-row">
-          <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
-            <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
-            <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집 (${reco.totalFoodCount})</button>
-            <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경 (${reco.totalSightCount})</button>
-          </div>
-          <div class="nearby-sort-bar" role="group" aria-label="주변 추천 정렬">
-            <button type="button" class="btn btn-sm ${reco.sortBy === 'distance' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="distance" aria-pressed="${String(reco.sortBy === 'distance')}">📏 거리순</button>
-            <button type="button" class="btn btn-sm ${reco.sortBy === 'default' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="default" aria-pressed="${String(reco.sortBy === 'default')}">✨ 추천순</button>
-          </div>
+        <div class="nearby-search-row">
+          <input
+            type="search"
+            class="input nearby-search-input"
+            id="nearby-reco-search-input"
+            data-action="search-nearby-reco"
+            placeholder="🔍 맛집·장소 이름 검색 (예: 이치란, 키지, 규카츠)"
+            value="${escapeHtml(nearbyRecoUiState.query || '')}"
+            aria-label="맛집 및 장소 이름 검색"
+            autocomplete="off"
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost nearby-search-clear-btn ${nearbyRecoUiState.query ? '' : 'hidden'}"
+            id="nearby-reco-search-clear"
+            data-action="clear-nearby-search"
+            aria-label="검색어 지우기"
+          >✕</button>
         </div>
-        ${
-          nearbyRecoUiState.kind !== 'sight'
-            ? `
-              <details class="nearby-menu-filter-details" data-details-key="nearby-food-filter">
-                <summary class="small muted">🍽️ 메뉴 종류 필터${nearbyRecoUiState.foodCategory !== 'all' ? ' (적용 중)' : ''} ▾</summary>
-                <div class="phrase-filter-bar" role="group" aria-label="맛집 메뉴 필터" style="margin-top:6px;">
-                  ${foodCategories
-                    .map(
-                      (cat) => `
-                        <button type="button" class="btn btn-sm ${nearbyRecoUiState.foodCategory === cat.id ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-food-category" data-food-category="${escapeHtml(cat.id)}" aria-pressed="${String(nearbyRecoUiState.foodCategory === cat.id)}">${escapeHtml(cat.icon)} ${escapeHtml(cat.label)}</button>
-                      `,
-                    )
-                    .join('')}
-                </div>
-              </details>
-            `
-            : ''
-        }
-        <div class="nearby-reco-grid">${cardsHtml}</div>
+        <div id="nearby-reco-results-body">${resultsHtml}</div>
       </div>
     </details>
   `;
@@ -7550,10 +7592,39 @@ function renderChecklistTab() {
             JSON 파일 불러오기 또는 붙여넣기 복원
             <input type="file" accept="application/json,.json" id="import-file-input" class="input" />
           </label>
-          <textarea name="jsonText" id="import-json-text" class="textarea" placeholder='여기에 백업 JSON을 붙여넣고 "복원 적용"을 누르세요.'></textarea>
+          <textarea name="jsonText" id="import-json-text" class="textarea" placeholder='여기에 백업 JSON을 붙여넣고 "복원 미리보기"를 누르세요.'>${escapeHtml(pendingJsonImport?.rawText || '')}</textarea>
           <div class="input-row" style="justify-content:flex-start;">
-            <button type="submit" class="btn btn-matcha">복원 적용</button>
+            <button type="submit" class="btn btn-matcha">🔍 복원 미리보기</button>
           </div>
+          ${
+            pendingJsonImport
+              ? pendingJsonImport.ok && pendingJsonImport.preview
+                ? `
+                  <div class="import-preview-box is-ready" role="region" aria-label="복원 JSON 미리보기">
+                    <div class="import-preview-title">📋 복원 미리보기 (${escapeHtml(pendingJsonImport.sourceLabel || '붙여넣기 JSON')})</div>
+                    <div class="import-preview-metrics">
+                      <div>🗓️ 일정 <strong>${pendingJsonImport.preview.totalScheduleSpots}곳</strong> · 완료 ${pendingJsonImport.preview.completedSpotCount}곳${pendingJsonImport.preview.customAddedSpotCount > 0 ? ` · 추가 ${pendingJsonImport.preview.customAddedSpotCount}곳` : ''}</div>
+                      <div>💳 지출 <strong>${pendingJsonImport.preview.totalExpenseCount}건</strong> (스팟 ${pendingJsonImport.preview.spotExpenseCount} · 추가 ${pendingJsonImport.preview.extraExpenseCount} · 총 ${formatJpy(pendingJsonImport.preview.totalSpentJpy)})</div>
+                      <div>📅 기간 ${escapeHtml(pendingJsonImport.preview.tripPeriodLabel)} · 체크 ${pendingJsonImport.preview.checkedItemCount}개</div>
+                    </div>
+                    <p class="small muted" style="margin:6px 0 0;">확정을 누르기 전까지는 기존 데이터가 그대로 유지됩니다.</p>
+                    <div class="import-preview-actions">
+                      <button type="button" class="btn btn-matcha" data-action="confirm-import-json">✓ 이 내용으로 복원 확정</button>
+                      <button type="button" class="btn btn-soft" data-action="cancel-import-json">취소 (기존 유지)</button>
+                    </div>
+                  </div>
+                `
+                : `
+                  <div class="import-preview-box is-error" role="alert">
+                    <div class="import-preview-title">⚠️ ${escapeHtml(pendingJsonImport.error || 'JSON 형식이 올바르지 않습니다.')}</div>
+                    <p class="small muted" style="margin:4px 0 0;">형식 오류가 있어 기존 데이터는 안전하게 보호되었습니다.</p>
+                    <div class="import-preview-actions">
+                      <button type="button" class="btn btn-soft" data-action="cancel-import-json">닫기</button>
+                    </div>
+                  </div>
+                `
+              : ''
+          }
           <div class="reset-actions-grid" aria-label="기록 선택 초기화">
             <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="visits">방문 기록만 초기화</button>
             <button type="button" class="btn btn-soft" data-action="open-reset-modal" data-reset-scope="expenses">지출 내역만 초기화</button>
@@ -7661,6 +7732,85 @@ function restoreOverlayFocus(overlayKey) {
   }
 }
 
+function renderPlanBOptionCardsHtml({
+  spot,
+  day,
+  dayEval,
+  resolved,
+  activeData,
+  isFoodSpot,
+  count,
+  categoryMetaMap,
+}) {
+  const candidateList = isFoodSpot
+    ? getNearbyFoodOptions(spot, activeData, activeFoodCategory, planBFoodSearchQuery)
+    : spot.planBs || [];
+  const cleanSearch = String(planBFoodSearchQuery || '').trim();
+
+  if (!candidateList.length) {
+    return isFoodSpot
+      ? cleanSearch
+        ? `<p class="small muted">"${escapeHtml(cleanSearch)}"에 해당하는 맛집이 없습니다. 다른 이름이나 카테고리로 찾아보세요.</p>`
+        : '<p class="small muted">해당 카테고리의 근처 맛집이 없습니다. 상단 "전체"를 눌러 확인하세요.</p>'
+      : '<p class="small muted">이 일정은 고정 대안이 없으며 아래에서 직접 수정하거나 빼기를 선택할 수 있습니다.</p>';
+  }
+
+  return candidateList
+    .map((pb) => {
+      const isSelected = resolved.activePlanBId === pb.id && !resolved.isCustomEdited;
+      const catMeta = pb.foodCategory ? categoryMetaMap.get(pb.foodCategory) : null;
+      const cautionTags = [];
+      const pbBizCheck = evaluateSpotBusinessSchedule(pb, {
+        isoDate: dayEval.dayIsoDate || day.isoDate || '',
+        scheduledMin: resolved.effectiveMin,
+        scheduledTime: resolved.effectiveTime || '',
+      });
+      for (const bw of pbBizCheck.warnings) {
+        if (bw.type === 'closed-day' || bw.type === 'break-time' || bw.type === 'before-open') {
+          cautionTags.push(
+            `<span class="badge ${bw.severity === 'danger' ? 'badge-danger' : 'badge-amber'} schedule-biz-warning-badge is-${escapeHtml(bw.type)}" data-biz-warning="${escapeHtml(bw.type)}" title="${escapeHtml(bw.detail || bw.label)}">${escapeHtml(bw.label)}</span>`,
+          );
+        }
+      }
+      if (pb.peakNote) cautionTags.push(`<span class="caution-badge is-peak">⏳ ${escapeHtml(pb.peakNote)}</span>`);
+      if (pb.holidayNote) cautionTags.push(`<span class="caution-badge is-holiday">🗓️ ${escapeHtml(pb.holidayNote)}</span>`);
+      const pbMediaHtml = renderMagazinePhotoHtml({
+        media: pb.media || resolvePlaceMedia(pb),
+        title: pb.name,
+        category: catMeta?.label || pb.area || '대체 추천',
+        variant: 'planb-thumb',
+        topBadgeHtml: `<span class="media-float-pill ${isSelected ? 'is-indigo' : 'is-mint'}">${isSelected ? '적용 중' : isFoodSpot ? '대체 맛집' : '대체 추천'}</span>`,
+      });
+
+      return `
+        <div class="planb-card is-planb-split ${isSelected ? 'is-selected' : ''}">
+          <div class="planb-split-row">
+            ${pbMediaHtml}
+            <div class="planb-split-info">
+              <strong>${escapeHtml(pb.name)}</strong>
+              <div class="small muted">${escapeHtml([catMeta ? `${catMeta.icon} ${catMeta.label}` : '', pb.walkHint || pb.area || '근처'].filter(Boolean).join(' · '))}</div>
+              <div class="input-row" style="gap:5px;flex-wrap:wrap;">
+                ${pb.durationMin ? `<span class="badge">약 ${Number(pb.durationMin)}분</span>` : ''}
+                ${pb.estimatedJpy ? `<span class="badge badge-accent">1인 ${formatJpy(Math.round(Number(pb.estimatedJpy) / count))}</span>` : ''}
+                ${pb.closeTime ? `<span class="badge">~${escapeHtml(pb.closeTime)}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="small">🍽️ ${escapeHtml(pb.signature)}</div>
+          ${cautionTags.length ? `<div class="spot-caution-row">${cautionTags.join('')}</div>` : ''}
+          <div class="small muted">💡 ${escapeHtml(pb.tip)}</div>
+          <div class="input-row" style="margin-top:4px;">
+            <button type="button" class="btn btn-sm ${isSelected ? 'btn-matcha' : 'btn-primary'}" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="${escapeHtml(pb.id)}">
+              ${isSelected ? '✓ 현재 적용 중' : isFoodSpot ? '⇄ Plan B로 변경하기' : '⇄ 이 대안으로 교체'}
+            </button>
+            <a class="btn btn-sm btn-soft" href="${escapeHtml(buildGoogleMapsUrl(pb.mapQuery))}" ${renderMapLinkAttributes({ name: pb.name, address: pb.address || '', mapQuery: pb.mapQuery, area: pb.area || '' })} target="_blank" rel="noopener noreferrer">📍 지도</a>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function renderPlanBSheet() {
   if (!planBSheetSpotId) {
     planBSheetEl.classList.add('hidden');
@@ -7727,8 +7877,30 @@ function renderPlanBSheet() {
     </div>
   `;
 
+  let searchBarHtml = '';
   let categoryBarHtml = '';
   if (isFoodSpot) {
+    searchBarHtml = `
+      <div class="nearby-search-row planb-search-row">
+        <input
+          type="search"
+          class="input nearby-search-input"
+          id="planb-food-search-input"
+          data-action="search-planb-food"
+          placeholder="🔍 바꿀 맛집 이름 검색 (예: 이치란, 키지, 후쿠타로)"
+          value="${escapeHtml(planBFoodSearchQuery || '')}"
+          aria-label="대체 맛집 이름 검색"
+          autocomplete="off"
+        />
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost nearby-search-clear-btn ${planBFoodSearchQuery ? '' : 'hidden'}"
+          id="planb-food-search-clear"
+          data-action="clear-planb-search"
+          aria-label="검색어 지우기"
+        >✕</button>
+      </div>
+    `;
     const categories = getNearbyFoodCategories(spot, activeData).filter((c) => c.count > 0);
     if (categories.length > 0) {
       categoryBarHtml = `
@@ -7754,68 +7926,16 @@ function renderPlanBSheet() {
     }
   }
 
-  const candidateList = isFoodSpot
-    ? getNearbyFoodOptions(spot, activeData, activeFoodCategory)
-    : spot.planBs || [];
-
-  const optionCards = candidateList.length
-    ? candidateList
-        .map((pb) => {
-          const isSelected = resolved.activePlanBId === pb.id && !resolved.isCustomEdited;
-          const catMeta = pb.foodCategory ? categoryMetaMap.get(pb.foodCategory) : null;
-          const cautionTags = [];
-          const pbBizCheck = evaluateSpotBusinessSchedule(pb, {
-            isoDate: dayEval.dayIsoDate || day.isoDate || '',
-            scheduledMin: resolved.effectiveMin,
-            scheduledTime: resolved.effectiveTime || '',
-          });
-          for (const bw of pbBizCheck.warnings) {
-            if (bw.type === 'closed-day' || bw.type === 'break-time' || bw.type === 'before-open') {
-              cautionTags.push(
-                `<span class="badge ${bw.severity === 'danger' ? 'badge-danger' : 'badge-amber'} schedule-biz-warning-badge is-${escapeHtml(bw.type)}" data-biz-warning="${escapeHtml(bw.type)}" title="${escapeHtml(bw.detail || bw.label)}">${escapeHtml(bw.label)}</span>`,
-              );
-            }
-          }
-          if (pb.peakNote) cautionTags.push(`<span class="caution-badge is-peak">⏳ ${escapeHtml(pb.peakNote)}</span>`);
-          if (pb.holidayNote) cautionTags.push(`<span class="caution-badge is-holiday">🗓️ ${escapeHtml(pb.holidayNote)}</span>`);
-          const pbMediaHtml = renderMagazinePhotoHtml({
-            media: pb.media || resolvePlaceMedia(pb),
-            title: pb.name,
-            category: catMeta?.label || pb.area || '대체 추천',
-            variant: 'planb-thumb',
-            topBadgeHtml: `<span class="media-float-pill ${isSelected ? 'is-indigo' : 'is-mint'}">${isSelected ? '적용 중' : isFoodSpot ? '대체 맛집' : '대체 추천'}</span>`,
-          });
-
-          return `
-            <div class="planb-card is-planb-split ${isSelected ? 'is-selected' : ''}">
-              <div class="planb-split-row">
-                ${pbMediaHtml}
-                <div class="planb-split-info">
-                  <strong>${escapeHtml(pb.name)}</strong>
-                  <div class="small muted">${escapeHtml([catMeta ? `${catMeta.icon} ${catMeta.label}` : '', pb.walkHint || pb.area || '근처'].filter(Boolean).join(' · '))}</div>
-                  <div class="input-row" style="gap:5px;flex-wrap:wrap;">
-                    ${pb.durationMin ? `<span class="badge">약 ${Number(pb.durationMin)}분</span>` : ''}
-                    ${pb.estimatedJpy ? `<span class="badge badge-accent">1인 ${formatJpy(Math.round(Number(pb.estimatedJpy) / count))}</span>` : ''}
-                    ${pb.closeTime ? `<span class="badge">~${escapeHtml(pb.closeTime)}</span>` : ''}
-                  </div>
-                </div>
-              </div>
-              <div class="small">🍽️ ${escapeHtml(pb.signature)}</div>
-              ${cautionTags.length ? `<div class="spot-caution-row">${cautionTags.join('')}</div>` : ''}
-              <div class="small muted">💡 ${escapeHtml(pb.tip)}</div>
-              <div class="input-row" style="margin-top:4px;">
-                <button type="button" class="btn btn-sm ${isSelected ? 'btn-matcha' : 'btn-primary'}" data-action="pick-planb" data-spot-id="${escapeHtml(spot.id)}" data-planb-id="${escapeHtml(pb.id)}">
-                  ${isSelected ? '✓ 현재 적용 중' : isFoodSpot ? '⇄ Plan B로 변경하기' : '⇄ 이 대안으로 교체'}
-                </button>
-                <a class="btn btn-sm btn-soft" href="${escapeHtml(buildGoogleMapsUrl(pb.mapQuery))}" ${renderMapLinkAttributes({ name: pb.name, address: pb.address || '', mapQuery: pb.mapQuery, area: pb.area || '' })} target="_blank" rel="noopener noreferrer">📍 지도</a>
-              </div>
-            </div>
-          `;
-        })
-        .join('')
-    : isFoodSpot
-      ? '<p class="small muted">해당 카테고리의 근처 맛집이 없습니다. 상단 "전체"를 눌러 확인하세요.</p>'
-      : '<p class="small muted">이 일정은 고정 대안이 없으며 아래에서 직접 수정하거나 빼기를 선택할 수 있습니다.</p>';
+  const optionCards = renderPlanBOptionCardsHtml({
+    spot,
+    day,
+    dayEval,
+    resolved,
+    activeData,
+    isFoodSpot,
+    count,
+    categoryMetaMap,
+  });
 
   const savedCustomMapQuery = state.customSpotOverrides?.[spot.id]?.mapQuery || '';
   const customEditSectionHtml = `
@@ -7860,7 +7980,13 @@ function renderPlanBSheet() {
   `;
 
   planBSheetBodyEl.innerHTML =
-    currentHeroCard + calloutBoxHtml + categoryBarHtml + optionCards + customEditSectionHtml + skipSectionHtml;
+    currentHeroCard +
+    calloutBoxHtml +
+    searchBarHtml +
+    categoryBarHtml +
+    `<div id="planb-options-list">${optionCards}</div>` +
+    customEditSectionHtml +
+    skipSectionHtml;
   planBSheetEl.classList.remove('hidden');
   planBSheetEl.setAttribute('aria-hidden', 'false');
   hydrateOfficialOgPhotosInDom(planBSheetBodyEl);
@@ -10599,16 +10725,39 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'clear-nearby-search') {
+    nearbyRecoUiState = { ...nearbyRecoUiState, query: '' };
+    const inputEl = document.getElementById('nearby-reco-search-input');
+    const clearBtn = document.getElementById('nearby-reco-search-clear');
+    const resultsBody = document.getElementById('nearby-reco-results-body');
+    if (inputEl) inputEl.value = '';
+    if (clearBtn) clearBtn.classList.add('hidden');
+    if (resultsBody) {
+      const activeData = getActiveTripData();
+      const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
+      const { resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
+      resultsBody.innerHTML = resultsHtml;
+      hydrateOfficialOgPhotosInDom(resultsBody);
+    } else {
+      render();
+    }
+    inputEl?.focus?.();
+    return;
+  }
+
   if (action === 'add-nearby-reco-to-day') {
     const itemType = actionEl.dataset.itemType === 'sight' ? 'sight' : 'food';
     const itemId = actionEl.dataset.itemId || '';
     const zone = actionEl.dataset.zone || '';
     const activeData = getActiveTripData();
-    const pool =
-      itemType === 'sight'
-        ? activeData?.nearbySightseeingPool?.[zone] || []
-        : activeData?.nearbyFoodPool?.[zone] || [];
-    const item = pool.find((entry) => entry && entry.id === itemId);
+    const poolByZone =
+      itemType === 'sight' ? activeData?.nearbySightseeingPool || {} : activeData?.nearbyFoodPool || {};
+    const primaryPool = Array.isArray(poolByZone[zone]) ? poolByZone[zone] : [];
+    const item =
+      primaryPool.find((entry) => entry && entry.id === itemId) ||
+      Object.values(poolByZone)
+        .flat()
+        .find((entry) => entry && entry.id === itemId);
     if (!item) return;
 
     const spotType =
@@ -10979,10 +11128,44 @@ document.addEventListener('click', (event) => {
 
   if (action === 'open-planb') {
     activeFoodCategory = 'all';
+    planBFoodSearchQuery = '';
     if (!planBSheetSpotId) captureOverlayOpener('planb', actionEl);
     planBSheetSpotId = actionEl.dataset.spotId;
     renderPlanBSheet();
     syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'clear-planb-search') {
+    planBFoodSearchQuery = '';
+    const inputEl = document.getElementById('planb-food-search-input');
+    const clearBtn = document.getElementById('planb-food-search-clear');
+    const listEl = document.getElementById('planb-options-list');
+    const found = planBSheetSpotId ? findSpotById(planBSheetSpotId) : null;
+    if (inputEl) inputEl.value = '';
+    if (clearBtn) clearBtn.classList.add('hidden');
+    if (listEl && found) {
+      const activeData = getActiveTripData();
+      const { day, spot } = found;
+      const dayEval = evaluateDaySchedule(day, state, activeData);
+      const resolved = dayEval.spots.find((item) => item.id === spot.id) || resolveSpotView(spot, state, day.id, activeData);
+      const count = state.settings.travelerCount || 3;
+      const categoryMetaMap = new Map(FOOD_CATEGORIES.map((c) => [c.id, c]));
+      listEl.innerHTML = renderPlanBOptionCardsHtml({
+        spot,
+        day,
+        dayEval,
+        resolved,
+        activeData,
+        isFoodSpot: Boolean(spot.isFoodSpot),
+        count,
+        categoryMetaMap,
+      });
+      hydrateOfficialOgPhotosInDom(listEl);
+    } else {
+      renderPlanBSheet();
+    }
+    inputEl?.focus?.();
     return;
   }
 
@@ -11426,6 +11609,43 @@ document.addEventListener('click', (event) => {
   if (action === 'export-copy') {
     const json = exportStateJson(state);
     copyWithFeedback(json, '백업 JSON을 클립보드에 복사했습니다.', '아래 백업 JSON을 복사해 보관하세요.');
+    return;
+  }
+
+  if (action === 'confirm-import-json') {
+    if (!pendingJsonImport?.rawText) {
+      pendingJsonImport = null;
+      render();
+      showToast('먼저 복원할 JSON을 불러오거나 입력해 주세요.');
+      return;
+    }
+    const res = importTripJson(pendingJsonImport.rawText, TRIP_DATA, {
+      currentState: state,
+      confirmed: true,
+    });
+    if (!res.ok || !res.applied) {
+      pendingJsonImport = {
+        ...pendingJsonImport,
+        ok: false,
+        error: res.error || 'JSON 복원에 실패했습니다.',
+        preview: null,
+      };
+      pendingOpenDetailsKeys.add('cl-backup');
+      render();
+      showToast(`${res.error || 'JSON 복원에 실패했습니다.'} 기존 데이터는 유지됩니다.`);
+      return;
+    }
+    pendingJsonImport = null;
+    pendingOpenDetailsKeys.add('cl-backup');
+    commitState(res.state, '백업 데이터 복원을 완료했습니다!');
+    return;
+  }
+
+  if (action === 'cancel-import-json') {
+    pendingJsonImport = null;
+    pendingOpenDetailsKeys.add('cl-backup');
+    render();
+    showToast('복원을 취소했습니다. 기존 데이터를 유지합니다.');
     return;
   }
 
@@ -12337,12 +12557,21 @@ document.addEventListener('submit', (event) => {
 
   if (formType === 'import-json') {
     const text = String(formData.get('jsonText') || '');
-    try {
-      const restored = importStateJson(text, TRIP_DATA);
-      commitState(restored, '백업 데이터 복원을 완료했습니다!');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'JSON 복원에 실패했습니다.');
-    }
+    const res = importTripJson(text, TRIP_DATA, { currentState: state, confirmed: false });
+    pendingJsonImport = {
+      rawText: text,
+      sourceLabel: '붙여넣기 JSON',
+      ok: res.ok,
+      error: res.error,
+      preview: res.preview,
+    };
+    pendingOpenDetailsKeys.add('cl-backup');
+    render();
+    showToast(
+      res.ok
+        ? '복원 미리보기를 확인한 뒤 확정해 주세요.'
+        : `${res.error} 기존 데이터는 유지됩니다.`,
+    );
   }
 });
 
@@ -12591,13 +12820,26 @@ document.addEventListener('change', (event) => {
   if (event.target && event.target.id === 'import-file-input') {
     const file = event.target.files?.[0];
     if (!file) return;
+    const fileName = file.name || '백업 파일';
+    event.target.value = '';
     file
       .text()
       .then((content) => {
-        const textArea = document.getElementById('import-json-text');
-        if (textArea) textArea.value = content;
-        const restored = importStateJson(content, TRIP_DATA);
-        commitState(restored, '백업 파일에서 데이터를 복원했습니다!');
+        const res = importTripJson(content, TRIP_DATA, { currentState: state, confirmed: false });
+        pendingJsonImport = {
+          rawText: content,
+          sourceLabel: fileName,
+          ok: res.ok,
+          error: res.error,
+          preview: res.preview,
+        };
+        pendingOpenDetailsKeys.add('cl-backup');
+        render();
+        showToast(
+          res.ok
+            ? '파일 미리보기를 확인한 뒤 복원 확정해 주세요.'
+            : `${res.error} 기존 데이터는 유지됩니다.`,
+        );
       })
       .catch((err) => {
         showToast(err instanceof Error ? err.message : '백업 파일을 읽지 못했습니다.');
@@ -12614,6 +12856,52 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  if (event.target?.id === 'nearby-reco-search-input') {
+    nearbyRecoUiState = {
+      ...nearbyRecoUiState,
+      query: String(event.target.value || ''),
+    };
+    const clearBtn = document.getElementById('nearby-reco-search-clear');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !nearbyRecoUiState.query);
+    const resultsBody = document.getElementById('nearby-reco-results-body');
+    if (resultsBody) {
+      const activeData = getActiveTripData();
+      const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
+      const { resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
+      resultsBody.innerHTML = resultsHtml;
+      hydrateOfficialOgPhotosInDom(resultsBody);
+    }
+    return;
+  }
+
+  if (event.target?.id === 'planb-food-search-input') {
+    planBFoodSearchQuery = String(event.target.value || '');
+    const clearBtn = document.getElementById('planb-food-search-clear');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !planBFoodSearchQuery);
+    const listEl = document.getElementById('planb-options-list');
+    const found = planBSheetSpotId ? findSpotById(planBSheetSpotId) : null;
+    if (listEl && found) {
+      const activeData = getActiveTripData();
+      const { day, spot } = found;
+      const dayEval = evaluateDaySchedule(day, state, activeData);
+      const resolved = dayEval.spots.find((item) => item.id === spot.id) || resolveSpotView(spot, state, day.id, activeData);
+      const count = state.settings.travelerCount || 3;
+      const categoryMetaMap = new Map(FOOD_CATEGORIES.map((c) => [c.id, c]));
+      listEl.innerHTML = renderPlanBOptionCardsHtml({
+        spot,
+        day,
+        dayEval,
+        resolved,
+        activeData,
+        isFoodSpot: Boolean(spot.isFoodSpot),
+        count,
+        categoryMetaMap,
+      });
+      hydrateOfficialOgPhotosInDom(listEl);
+    }
+    return;
+  }
+
   const expenseForm = event.target?.closest?.('form[data-form="spot-expense"]');
   if (expenseForm && event.target.name === 'amountJpy') {
     const { spotId } = expenseForm.dataset;

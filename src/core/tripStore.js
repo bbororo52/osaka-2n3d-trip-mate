@@ -1568,14 +1568,44 @@ function buildSpotDetails(spot, content, travelerCount = 3) {
   };
 }
 
-export function getNearbyFoodOptions(spot, tripData = null, categoryId = 'all') {
+function matchesPlaceSearchQuery(item, rawQuery = '') {
+  const cleanQuery = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
+  if (!cleanQuery) return true;
+  if (!item || typeof item !== 'object') return false;
+  const haystack = [
+    item.name,
+    item.signature,
+    item.highlight,
+    item.area,
+    item.mapQuery,
+    item.tip,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  if (!haystack) return false;
+  const haystackCompact = haystack.replace(/\s+/g, '');
+  const tokens = cleanQuery.split(/\s+/).filter(Boolean);
+  return tokens.every((tok) => {
+    const compactTok = tok.replace(/\s+/g, '');
+    return haystack.includes(tok) || (compactTok && haystackCompact.includes(compactTok));
+  });
+}
+
+export function getNearbyFoodOptions(spot, tripData = null, categoryId = 'all', query = '') {
   if (!spot || typeof spot !== 'object') return [];
+  const cleanQuery = typeof query === 'string' ? query.trim() : '';
   const planBs = Array.isArray(spot.planBs) ? spot.planBs : [];
   const zonePool =
     spot.zone && tripData?.nearbyFoodPool && Array.isArray(tripData.nearbyFoodPool[spot.zone])
       ? tripData.nearbyFoodPool[spot.zone]
       : [];
   const spotNearby = Array.isArray(spot.nearbyOptions) ? spot.nearbyOptions : [];
+  const otherZoneFoods = cleanQuery
+    ? Object.entries(tripData?.nearbyFoodPool || {})
+        .filter(([z]) => z !== spot.zone)
+        .flatMap(([, items]) => (Array.isArray(items) ? items : []))
+    : [];
 
   const merged = [];
   const seenIds = new Set();
@@ -1583,7 +1613,7 @@ export function getNearbyFoodOptions(spot, tripData = null, categoryId = 'all') 
   const baseKey = normalizePlaceName(spot.name);
   if (baseKey) seenNames.add(baseKey);
 
-  for (const item of [...planBs, ...zonePool, ...spotNearby]) {
+  for (const item of [...planBs, ...zonePool, ...spotNearby, ...otherZoneFoods]) {
     if (!item || typeof item !== 'object' || !item.id) continue;
     const itemName = typeof item.name === 'string' ? item.name.trim() : '';
     const nameKey = normalizePlaceName(itemName);
@@ -1599,10 +1629,13 @@ export function getNearbyFoodOptions(spot, tripData = null, categoryId = 'all') 
     });
   }
 
-  if (!categoryId || categoryId === 'all') {
-    return merged;
+  let filtered = !categoryId || categoryId === 'all'
+    ? merged
+    : merged.filter((opt) => opt.foodCategory === categoryId);
+  if (cleanQuery) {
+    filtered = filtered.filter((opt) => matchesPlaceSearchQuery(opt, cleanQuery));
   }
-  return merged.filter((opt) => opt.foodCategory === categoryId);
+  return filtered;
 }
 
 export function getNearbyFoodCategories(spot, tripData = null) {
@@ -1629,6 +1662,9 @@ function extractSpotContent(spot, state, tripData = null) {
     !customOverride && selectedPlanBId
       ? planBs.find((item) => item.id === selectedPlanBId) ||
         nearbyOptions.find((item) => item.id === selectedPlanBId) ||
+        Object.values(tripData?.nearbyFoodPool || {})
+          .flat()
+          .find((item) => item && item.id === selectedPlanBId) ||
         null
       : null;
 
@@ -7646,6 +7682,107 @@ export function importStateJson(jsonString, tripData) {
   return normalizeState(parsed, tripData);
 }
 
+export function previewTripJsonImport(jsonString, tripData, currentState = null) {
+  let restored;
+  try {
+    restored = importStateJson(jsonString, tripData);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error && err.message ? err.message : 'JSON 백업 파일 형식이 올바르지 않습니다.',
+      state: currentState,
+      preview: null,
+      protectedExisting: true,
+    };
+  }
+
+  const effectiveTrip = resolveEffectiveTripData(tripData, restored);
+  const summary = computeSummary(effectiveTrip, restored);
+  const totalScheduleSpots = Math.max(0, Number(summary.totalSpots || 0) - Number(summary.skippedCount || 0));
+  const completedSpotCount = Array.isArray(restored.completedSpotIds) ? restored.completedSpotIds.length : 0;
+  const customAddedSpotCount = Object.values(restored.customAddedSpots || {}).reduce(
+    (acc, list) => acc + (Array.isArray(list) ? list.length : 0),
+    0,
+  );
+  const spotExpenseCount = Object.values(restored.spotExpenses || {}).filter(
+    (v) => Number.isFinite(Number(v)) && Number(v) > 0,
+  ).length;
+  const extraExpenseCount = (restored.extraExpenses || []).filter(
+    (it) => Number.isFinite(Number(it?.amountJpy)) && Number(it.amountJpy) > 0,
+  ).length;
+  const totalExpenseCount = spotExpenseCount + extraExpenseCount;
+  const checkedItemCount = Array.isArray(restored.checkedItems) ? restored.checkedItems.length : 0;
+  const hasFlightBooking = hasConfiguredFlightBooking(restored);
+  const hasAccommodation = hasConfiguredAccommodation(restored);
+  const hasClinic = hasConfiguredClinic(restored);
+  const tripPeriodLabel = hasConfiguredTripPeriod(restored) ? formatHeaderPeriodLabel(restored.tripPeriod) : '미설정';
+
+  const preview = {
+    totalScheduleSpots,
+    completedSpotCount,
+    customAddedSpotCount,
+    spotExpenseCount,
+    extraExpenseCount,
+    totalExpenseCount,
+    totalSpentJpy: summary.totalSpentJpy,
+    totalSpentKrw: summary.totalSpentKrw,
+    checkedItemCount,
+    hasFlightBooking,
+    hasAccommodation,
+    hasClinic,
+    tripPeriodLabel,
+    summaryText: `일정 ${totalScheduleSpots}곳 (완료 ${completedSpotCount}곳${
+      customAddedSpotCount > 0 ? ` · 추가 ${customAddedSpotCount}곳` : ''
+    }) · 지출 ${totalExpenseCount}건`,
+  };
+
+  return {
+    ok: true,
+    error: '',
+    state: restored,
+    preview,
+    protectedExisting: false,
+  };
+}
+
+export function importTripJson(jsonString, tripData, { currentState = null, confirmed = true } = {}) {
+  const res = previewTripJsonImport(jsonString, tripData, currentState);
+  if (!res.ok) {
+    return {
+      ok: false,
+      applied: false,
+      needsConfirmation: false,
+      error: res.error,
+      state: currentState,
+      candidateState: null,
+      preview: null,
+      protectedExisting: true,
+    };
+  }
+  if (!confirmed) {
+    return {
+      ok: true,
+      applied: false,
+      needsConfirmation: true,
+      error: '',
+      state: currentState,
+      candidateState: res.state,
+      preview: res.preview,
+      protectedExisting: true,
+    };
+  }
+  return {
+    ok: true,
+    applied: true,
+    needsConfirmation: false,
+    error: '',
+    state: res.state,
+    candidateState: res.state,
+    preview: res.preview,
+    protectedExisting: false,
+  };
+}
+
 export function resetTripState(tripData) {
   return createInitialState(tripData);
 }
@@ -11098,6 +11235,7 @@ export function getNearbyRecommendations(
     anchor = undefined,
     kind = 'all',
     foodCategory = 'all',
+    query = '',
     userCoords = null,
     spotId = null,
     zone = null,
@@ -11109,6 +11247,8 @@ export function getNearbyRecommendations(
   } = {},
 ) {
   const effectiveNow = now !== null && now !== undefined ? now : Date.now();
+  const searchQuery = typeof query === 'string' ? query.trim() : '';
+  const isSearchActive = Boolean(searchQuery);
   const criteria = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
   const effectiveAnchor = anchor || criteria.defaultAnchor || 'destination';
   const effectiveSort = (sortBy || criteria.defaultSort) === 'default' ? 'default' : 'distance';
@@ -11134,8 +11274,32 @@ export function getNearbyRecommendations(
       ? tripData.nearbySightseeingPool
       : {};
 
-  const rawFoods = Array.isArray(foodPool[context.zone]) ? foodPool[context.zone] : [];
-  const rawSights = Array.isArray(sightPool[context.zone]) ? sightPool[context.zone] : [];
+  const collectPoolItems = (pool) => {
+    const primary = Array.isArray(pool[context.zone]) ? pool[context.zone] : [];
+    if (!isSearchActive) return primary;
+    const collected = [];
+    const seenIds = new Set();
+    const seenNames = new Set();
+    const pushList = (list) => {
+      for (const item of list) {
+        if (!item || typeof item !== 'object' || !item.id) continue;
+        const nameKey = normalizePlaceMatchKey(item.name || '');
+        if (seenIds.has(item.id) || (nameKey && seenNames.has(nameKey))) continue;
+        seenIds.add(item.id);
+        if (nameKey) seenNames.add(nameKey);
+        collected.push(item);
+      }
+    };
+    pushList(primary);
+    for (const [zKey, items] of Object.entries(pool)) {
+      if (zKey === context.zone || !Array.isArray(items)) continue;
+      pushList(items);
+    }
+    return collected;
+  };
+
+  const rawFoods = collectPoolItems(foodPool);
+  const rawSights = collectPoolItems(sightPool);
   const scheduledIndex = collectScheduledPlaceIndex(tripData, state);
   const activeDayId = state?.activeDayId || 'day1';
 
@@ -11184,12 +11348,36 @@ export function getNearbyRecommendations(
     };
   };
 
+  const getSearchNameScore = (item) => {
+    if (!isSearchActive) return 0;
+    const cleanQ = searchQuery.toLowerCase();
+    const compactQ = cleanQ.replace(/\s+/g, '');
+    const lowerName = String(item.name || '').toLowerCase();
+    const compactName = lowerName.replace(/\s+/g, '');
+    if (compactName === compactQ) return 3;
+    const tokens = cleanQ.split(/\s+/).filter(Boolean);
+    if (tokens.some((tok) => lowerName.includes(tok) || compactName.includes(tok.replace(/\s+/g, '')))) {
+      return 2;
+    }
+    return 1;
+  };
+
   const sortByDistanceIfNeeded = (list) => {
-    if (effectiveSort !== 'distance') return list;
+    if (!isSearchActive && effectiveSort !== 'distance') return list;
     return [...list].sort((a, b) => {
-      const da = a.distanceMeters !== null ? a.distanceMeters : Infinity;
-      const db = b.distanceMeters !== null ? b.distanceMeters : Infinity;
-      if (da !== db) return da - db;
+      if (isSearchActive) {
+        const sa = getSearchNameScore(a);
+        const sb = getSearchNameScore(b);
+        if (sa !== sb) return sb - sa;
+        const za = a.zone === context.zone ? 1 : 0;
+        const zb = b.zone === context.zone ? 1 : 0;
+        if (za !== zb) return zb - za;
+      }
+      if (effectiveSort === 'distance') {
+        const da = a.distanceMeters !== null ? a.distanceMeters : Infinity;
+        const db = b.distanceMeters !== null ? b.distanceMeters : Infinity;
+        if (da !== db) return da - db;
+      }
       return a._sourceIndex - b._sourceIndex;
     });
   };
@@ -11199,7 +11387,10 @@ export function getNearbyRecommendations(
 
   const mappedFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => mapItem(item, 'food', idx)));
   const allFoods = mappedFoods.filter((item) => {
-    if (effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) return false;
+    if (isSearchActive && !matchesPlaceSearchQuery(item, searchQuery)) return false;
+    if (!isSearchActive && effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
+      return false;
+    }
     if (effectiveOpenOnly && !isOpenItem(item)) return false;
     if (effectiveMaxPerPersonJpy > 0 && item.perPersonJpy > effectiveMaxPerPersonJpy) return false;
     return true;
@@ -11211,7 +11402,10 @@ export function getNearbyRecommendations(
 
   const mappedSights = sortByDistanceIfNeeded(rawSights.map((item, idx) => mapItem(item, 'sight', idx)));
   const sights = mappedSights.filter((item) => {
-    if (effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) return false;
+    if (isSearchActive && !matchesPlaceSearchQuery(item, searchQuery)) return false;
+    if (!isSearchActive && effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
+      return false;
+    }
     if (effectiveOpenOnly && !isOpenItem(item)) return false;
     return true;
   });
@@ -11227,6 +11421,8 @@ export function getNearbyRecommendations(
     context,
     foods,
     sights,
+    query: searchQuery,
+    isSearchActive,
     totalFoodCount: allFoods.length,
     totalSightCount: sights.length,
     rawFoodCount: mappedFoods.length,
