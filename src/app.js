@@ -3163,7 +3163,7 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
               ? `<span class="badge biz-status-badge is-${escapeHtml(item.businessStatus.tone)}" data-biz-status="${escapeHtml(item.businessStatus.status)}" title="현지(JST) ${escapeHtml(item.businessStatus.jstTime)} · ${escapeHtml(item.businessStatus.detail)}">${escapeHtml(item.businessStatus.label)}</span>`
               : '';
             const zoneBadgeHtml =
-              reco.isSearchActive && item.zone && item.zone !== ctx.zone
+              item.zone && item.zone !== ctx.zone
                 ? `<span class="badge">${escapeHtml(zoneLabelsMap[item.zone] || item.zone)}</span>`
                 : '';
             const addedBadgeHtml = item.isAdded
@@ -3297,7 +3297,7 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
           <div class="info-card-summary-sub">${escapeHtml(ctx.title || '오사카 주변 추천')}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-accent">${reco.totalFoodCount + reco.totalSightCount}곳</span>
+          <span class="badge badge-accent" id="nearby-reco-count-badge">${reco.totalFoodCount + reco.totalSightCount}곳</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
@@ -7532,11 +7532,14 @@ function renderChecklistTab() {
               <label class="field-label">
                 추천 거리 범위
                 <select name="maxDistanceMeters" class="select">
-                  <option value="0" ${nc.maxDistanceMeters === 0 ? 'selected' : ''}>권역 전체 (제한 없음)</option>
+                  <option value="0" ${nc.maxDistanceMeters === 0 ? 'selected' : ''}>현재 권역 전체 (제한 없음)</option>
                   <option value="300" ${nc.maxDistanceMeters === 300 ? 'selected' : ''}>300m 이내 (도보 4분)</option>
                   <option value="500" ${nc.maxDistanceMeters === 500 ? 'selected' : ''}>500m 이내 (도보 6분)</option>
                   <option value="800" ${nc.maxDistanceMeters === 800 ? 'selected' : ''}>800m 이내 (도보 10분)</option>
                   <option value="1200" ${nc.maxDistanceMeters === 1200 ? 'selected' : ''}>1.2km 이내 (도보 15분)</option>
+                  <option value="2000" ${nc.maxDistanceMeters === 2000 ? 'selected' : ''}>2km 이내 (인접 권역 포함)</option>
+                  <option value="3000" ${nc.maxDistanceMeters === 3000 ? 'selected' : ''}>3km 이내 (넓은 권역 포함)</option>
+                  <option value="5000" ${nc.maxDistanceMeters === 5000 ? 'selected' : ''}>5km 이내 (오사카 전역)</option>
                 </select>
               </label>
               <label class="field-label">
@@ -8970,6 +8973,7 @@ function openNearbyRecoSection({ anchor = 'destination', spotId = null, zone = n
     ...nearbyRecoUiState,
     anchor,
     kind: nextKind,
+    query: '',
     ...(itemId ? { foodCategory: 'all' } : {}),
     spotId: spotId || null,
     zone: zone || null,
@@ -10611,6 +10615,7 @@ document.addEventListener('click', (event) => {
     nearbyRecoUiState = {
       ...nearbyRecoUiState,
       anchor,
+      query: '',
       ...(anchor !== 'zone' ? { zone: null } : {}),
     };
     if (anchor === 'gps' && !gpsState.coords && navigator?.geolocation?.getCurrentPosition) {
@@ -10702,6 +10707,7 @@ document.addEventListener('click', (event) => {
       ...nearbyRecoUiState,
       anchor: null,
       sortBy: null,
+      query: '',
       spotId: null,
       zone: null,
     };
@@ -10735,8 +10741,10 @@ document.addEventListener('click', (event) => {
     if (resultsBody) {
       const activeData = getActiveTripData();
       const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
-      const { resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
+      const { reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
       resultsBody.innerHTML = resultsHtml;
+      const countBadge = document.getElementById('nearby-reco-count-badge');
+      if (countBadge) countBadge.textContent = `${reco.totalFoodCount + reco.totalSightCount}곳`;
       hydrateOfficialOgPhotosInDom(resultsBody);
     } else {
       render();
@@ -12237,6 +12245,7 @@ document.addEventListener('submit', (event) => {
       ...nearbyRecoUiState,
       anchor: null,
       sortBy: null,
+      query: '',
       spotId: null,
       zone: null,
     };
@@ -12811,6 +12820,7 @@ document.addEventListener('change', (event) => {
         ...nearbyRecoUiState,
         anchor: 'zone',
         zone: nextZone,
+        query: '',
       };
       render();
     }
@@ -12867,8 +12877,10 @@ document.addEventListener('input', (event) => {
     if (resultsBody) {
       const activeData = getActiveTripData();
       const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
-      const { resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
+      const { reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
       resultsBody.innerHTML = resultsHtml;
+      const countBadge = document.getElementById('nearby-reco-count-badge');
+      if (countBadge) countBadge.textContent = `${reco.totalFoodCount + reco.totalSightCount}곳`;
       hydrateOfficialOgPhotosInDom(resultsBody);
     }
     return;

@@ -1992,7 +1992,10 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     timeOffsetMin: isShifted ? effectiveOffset : 0,
     durationMin: effectiveDurationMin,
     zone: c.activeZone,
-    coords: getSpotCoords(spot, tripData),
+    coords:
+      !c.isCustomEdited && isValidCoord(c.activePlanB?.coords)
+        ? c.activePlanB.coords
+        : getSpotCoords({ ...spot, zone: c.activeZone }, tripData),
     isFixedTime: Boolean(spot.isFixedTime),
     closeTime: c.activeCloseTime,
     businessHours: resolvedBusinessHours,
@@ -11274,26 +11277,31 @@ export function getNearbyRecommendations(
       ? tripData.nearbySightseeingPool
       : {};
 
+  const shouldExpandAllZones = isSearchActive || (effectiveMaxDist > 0 && isValidCoord(context.originCoords));
+
   const collectPoolItems = (pool) => {
     const primary = Array.isArray(pool[context.zone]) ? pool[context.zone] : [];
-    if (!isSearchActive) return primary;
+    if (!shouldExpandAllZones) return primary;
     const collected = [];
     const seenIds = new Set();
     const seenNames = new Set();
-    const pushList = (list) => {
+    const pushList = (list, sourceZoneKey) => {
       for (const item of list) {
         if (!item || typeof item !== 'object' || !item.id) continue;
         const nameKey = normalizePlaceMatchKey(item.name || '');
         if (seenIds.has(item.id) || (nameKey && seenNames.has(nameKey))) continue;
         seenIds.add(item.id);
         if (nameKey) seenNames.add(nameKey);
-        collected.push(item);
+        collected.push({
+          ...item,
+          zone: item.zone || sourceZoneKey,
+        });
       }
     };
-    pushList(primary);
+    pushList(primary, context.zone);
     for (const [zKey, items] of Object.entries(pool)) {
       if (zKey === context.zone || !Array.isArray(items)) continue;
-      pushList(items);
+      pushList(items, zKey);
     }
     return collected;
   };
