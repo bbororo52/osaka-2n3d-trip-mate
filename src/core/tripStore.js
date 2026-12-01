@@ -685,6 +685,15 @@ export function sanitizeFontScale(raw, fallback = 'normal') {
   return typeof fallback === 'string' && valid.has(fallback) ? fallback : 'normal';
 }
 
+export const UI_MODE_OPTIONS = Object.freeze([
+  { id: 'simple', label: '간편모드', hint: '꼭 필요한 정보만 보기' },
+  { id: 'advanced', label: '고급모드', hint: '모든 기능 보기' },
+]);
+
+export function sanitizeUiMode(raw) {
+  return raw === 'advanced' ? 'advanced' : 'simple';
+}
+
 export const SPEECH_VOICE_GENDER_OPTIONS = Object.freeze([
   { id: 'female', label: '여자 목소리', shortLabel: '👩 여자' },
   { id: 'male', label: '남자 목소리', shortLabel: '👨 남자' },

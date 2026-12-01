@@ -156,6 +156,8 @@ import {
   removeCustomAddedSpot,
   renderQrCodeSvg,
   sanitizeFontScale,
+  sanitizeUiMode,
+  UI_MODE_OPTIONS,
   sanitizeNearbyCriteria,
   sanitizeSpeechVoiceGender,
   SPEECH_VOICE_GENDER_OPTIONS,
@@ -364,6 +366,7 @@ const ARRIVAL_COOLDOWN_MS = 15 * 60 * 1000;
 const GPS_AUTO_PREF_KEY = 'osaka-trip-mate:gps-auto-v1';
 const NEARBY_ALERTS_PREF_KEY = 'osaka-trip-mate:nearby-alerts-v1';
 const FONT_SCALE_PREF_KEY = 'osaka-trip-mate:font-scale-v1';
+const UI_MODE_PREF_KEY = 'osaka-trip-mate:ui-mode-v1';
 const SPEECH_VOICE_GENDER_PREF_KEY = 'osaka-trip-mate:speech-voice-gender-v1';
 const NEARBY_RECO_COOLDOWN_MS = 30 * 60 * 1000;
 const HIDE_COMPLETED_SPOTS_PREF_KEY = 'osaka-trip-mate:hide-completed-spots-v1';
@@ -399,6 +402,31 @@ function saveFontScalePref(scale) {
   }
 }
 applyFontScale(activeFontScale);
+// 간편/고급 모드는 글씨 크기처럼 이 기기에만 저장한다(동기화 대상 아님)
+let activeUiMode = (() => {
+  try {
+    return sanitizeUiMode(safeLocalStorage ? safeLocalStorage.getItem(UI_MODE_PREF_KEY) : null);
+  } catch {
+    return 'simple';
+  }
+})();
+function isSimpleMode() {
+  return activeUiMode === 'simple';
+}
+function applyUiMode(mode) {
+  activeUiMode = sanitizeUiMode(mode);
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.uiMode = activeUiMode;
+  }
+}
+function saveUiModePref() {
+  try {
+    if (safeLocalStorage) safeLocalStorage.setItem(UI_MODE_PREF_KEY, activeUiMode);
+  } catch {
+    // ignore storage restriction
+  }
+}
+applyUiMode(activeUiMode);
 let activeSpeechVoiceGender = (() => {
   try {
     return sanitizeSpeechVoiceGender(
@@ -4090,6 +4118,38 @@ function renderRainyModeBarAndPanelHtml(activeData, currentDay, summary = null) 
   `;
 }
 
+// 간편모드 일정 한 줄: 시각, 이름, 핵심 시각 한 줄. 누르면 이동수단과 단계가 펼쳐진다
+function renderSimpleSpotRow(r, day, isNow) {
+  const isOpen = openSpotDetails.has(r.id);
+  const lastStep = !r.completed && !r.skipped ? r.travelSteps?.at(-1) : null;
+  // 괄호 설명과 '→ 숙소' 꼬리는 고급모드에서만 보여 준다
+  const line = lastStep ? `${lastStep.time} ${lastStep.label.split(' (')[0]}` : r.legSummary || r.area || '';
+  const name = r.travelSteps?.length ? r.name.split(' → ')[0] : r.name;
+  const transitHtml =
+    !r.skipped && r.transitOptions?.length
+      ? `<div class="transit-option-bar" role="group" aria-label="이동 수단 선택">${r.transitOptions
+          .map(
+            (opt) =>
+              `<button type="button" class="transit-chip ${r.activeTransitId === opt.id ? 'is-active' : ''}" data-action="select-transit" data-spot-id="${escapeHtml(r.id)}" data-transit-id="${escapeHtml(opt.id)}" aria-pressed="${String(r.activeTransitId === opt.id)}">${escapeHtml(opt.icon || '🚶')} ${escapeHtml(opt.label)}</button>`,
+          )
+          .join('')}</div>`
+      : '';
+  return `
+    <div class="timeline-item simple-row ${isNow ? 'is-now' : ''} ${r.completed ? 'is-done' : ''} ${r.skipped ? 'is-skipped' : ''}" id="spot-card-${escapeHtml(r.id)}" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(day.id)}" data-row-name="${escapeHtml(r.name)}" data-row-custom="${r.isCustomAdded ? '1' : ''}" data-row-skipped="${r.skipped ? '1' : ''}">
+      <div class="simple-row-main">
+        <button type="button" class="spot-summary-trigger" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${String(isOpen)}">
+          <span class="simple-row-title"><strong class="spot-time">${escapeHtml(r.effectiveTime)}</strong> <span>${escapeHtml(name)}</span></span>
+          ${line ? `<span class="small muted">${escapeHtml(line)}</span>` : ''}
+        </button>
+        <a class="btn btn-sm btn-soft" href="${escapeHtml(r.mapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">지도</a>
+        ${r.skipped ? '<span class="small muted">뺌</span>' : `<button type="button" class="btn btn-sm ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}" aria-label="${escapeHtml(r.name)} 완료" aria-pressed="${String(r.completed)}">✓</button>`}
+      </div>
+      ${r.warnings.length > 0 && !r.completed ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => w.label).join(' · '))}</div>` : ''}
+      ${isOpen ? `<div class="simple-row-more">${transitHtml}${renderTravelStepsHtml(r)}${r.note ? `<div class="small">📝 ${escapeHtml(r.note)}</div>` : ''}</div>` : ''}
+    </div>
+  `;
+}
+
 function renderScheduleTab(summary) {
   const nowMs = Date.now();
   const activeData = getActiveTripData();
@@ -5040,6 +5100,63 @@ function renderQuickOnboardingCard(summaryData) {
       `
       : '';
 
+  const customSpotAddHtml = `
+        <section class="custom-spot-add-card" aria-label="이 일차에 새 스팟 추가">
+          <details class="custom-spot-add-details" data-details-key="custom-spot-add-${escapeHtml(currentDay.id)}">
+            <summary class="custom-spot-add-summary">➕ ${escapeHtml(currentDay.shortLabel)}에 카페·식당·쇼핑 직접 추가</summary>
+            <form class="custom-spot-form-grid" data-form="add-custom-spot" data-day-id="${escapeHtml(currentDay.id)}">
+              <label class="field-label">
+                장소명 (필수)
+                <input type="text" name="name" class="input" placeholder="예: 블루보틀 우메다" required />
+              </label>
+              <label class="field-label">
+                유형
+                <select name="spotType" class="input">
+                  <option value="cafe">☕ 카페</option>
+                  <option value="restaurant">🍽️ 식당</option>
+                  <option value="shopping">🛍️ 쇼핑</option>
+                </select>
+              </label>
+              <label class="field-label">
+                방문 시각 (선택)
+                <input type="text" name="time" class="input" placeholder="예: 15:30 (비우면 자동 배치)" />
+              </label>
+              <label class="field-label">
+                소요 시간 (분)
+                <input type="number" name="durationMin" class="input" min="15" max="360" step="5" value="45" />
+              </label>
+              <label class="field-label">
+                ${count}인 예상 비용 (JPY)
+                <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="0" />
+              </label>
+              <label class="field-label">
+                구글맵 검색어 또는 링크 (선택)
+                <input type="text" name="mapQuery" class="input" placeholder="검색어 또는 https://maps.app.goo.gl/..." />
+              </label>
+              <div class="custom-spot-form-submit">
+                <button type="submit" class="btn btn-primary" style="width:100%;">➕ 이 일차에 스팟 추가</button>
+              </div>
+            </form>
+          </details>
+        </section>
+  `;
+
+  if (isSimpleMode()) {
+    return `
+      ${renderScheduleTopSummaryHtml(summary)}
+      ${renderNearbyZoneAlertBannerHtml()}
+      ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
+      ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
+      <details class="card simple-day" data-details-key="sched-full-timeline" open>
+        <summary>🗓️ 전체 일정</summary>
+        <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
+        ${dayEval.spots.map((r) => renderSimpleSpotRow(r, currentDay, nowInfo?.spot.id === r.id)).join('')}
+        ${customSpotAddHtml}
+      </details>
+      ${renderNearbyRecommendationsCard(activeData, currentDay, nowMs)}
+    `;
+  }
+
   return `
     ${renderScheduleTopSummaryHtml(summary)}
     ${quickIntroHtml}
@@ -5119,44 +5236,7 @@ function renderQuickOnboardingCard(summaryData) {
         ${scheduleViewBarHtml}
         ${pastSpotsSectionHtml}
         <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${timelineHtml}</section>
-        <section class="custom-spot-add-card" aria-label="이 일차에 새 스팟 추가">
-          <details class="custom-spot-add-details" data-details-key="custom-spot-add-${escapeHtml(currentDay.id)}">
-            <summary class="custom-spot-add-summary">➕ ${escapeHtml(currentDay.shortLabel)}에 카페·식당·쇼핑 직접 추가</summary>
-            <form class="custom-spot-form-grid" data-form="add-custom-spot" data-day-id="${escapeHtml(currentDay.id)}">
-              <label class="field-label">
-                장소명 (필수)
-                <input type="text" name="name" class="input" placeholder="예: 블루보틀 우메다" required />
-              </label>
-              <label class="field-label">
-                유형
-                <select name="spotType" class="input">
-                  <option value="cafe">☕ 카페</option>
-                  <option value="restaurant">🍽️ 식당</option>
-                  <option value="shopping">🛍️ 쇼핑</option>
-                </select>
-              </label>
-              <label class="field-label">
-                방문 시각 (선택)
-                <input type="text" name="time" class="input" placeholder="예: 15:30 (비우면 자동 배치)" />
-              </label>
-              <label class="field-label">
-                소요 시간 (분)
-                <input type="number" name="durationMin" class="input" min="15" max="360" step="5" value="45" />
-              </label>
-              <label class="field-label">
-                ${count}인 예상 비용 (JPY)
-                <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="0" />
-              </label>
-              <label class="field-label">
-                구글맵 검색어 또는 링크 (선택)
-                <input type="text" name="mapQuery" class="input" placeholder="검색어 또는 https://maps.app.goo.gl/..." />
-              </label>
-              <div class="custom-spot-form-submit">
-                <button type="submit" class="btn btn-primary" style="width:100%;">➕ 이 일차에 스팟 추가</button>
-              </div>
-            </form>
-          </details>
-        </section>
+        ${customSpotAddHtml}
       </div>
     </details>
     ${renderRouteGapFoodCard(activeData, currentDay)}
@@ -7725,6 +7805,16 @@ function renderChecklistTab() {
     .join('');
 
   return `
+    <section class="card ui-mode-card" aria-label="화면 모드 선택">
+      <h2 class="section-title" style="margin:0 0 8px;">🪄 화면 모드</h2>
+      <div class="ui-mode-group" role="group" aria-label="간편모드 고급모드 선택">
+        ${UI_MODE_OPTIONS.map(
+          (opt) => `<button type="button" class="btn ${activeUiMode === opt.id ? 'btn-primary' : 'btn-soft'}" data-action="set-ui-mode" data-ui-mode="${opt.id}" aria-pressed="${String(activeUiMode === opt.id)}">${escapeHtml(opt.label)}<span class="small">${escapeHtml(opt.hint)}</span></button>`,
+        ).join('')}
+      </div>
+      <p class="small muted" style="margin:8px 0 0;">이 폰에만 저장됩니다. 숨긴 내용은 지워지지 않습니다.</p>
+    </section>
+
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
         <h2 class="section-title" style="margin:0;">🧳 준비물 완료율</h2>
@@ -11344,6 +11434,17 @@ document.addEventListener('click', (event) => {
     };
     nearbyZoneCooldownMap.clear();
     commitState(nextState, '근처 맛집·볼거리 기준을 기본값으로 되돌렸습니다.');
+    return;
+  }
+
+  if (action === 'set-ui-mode') {
+    applyUiMode(actionEl.dataset.uiMode);
+    saveUiModePref();
+    isCompactView = true;
+    openSpotDetails.clear();
+    collapsedSpotDetails.clear();
+    render();
+    showToast(isSimpleMode() ? '간편모드로 바꿨습니다.' : '고급모드로 바꿨습니다. 모든 기능이 보입니다.');
     return;
   }
 

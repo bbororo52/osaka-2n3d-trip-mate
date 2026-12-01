@@ -6498,3 +6498,92 @@ textarea {
   gap: 10px;
   padding: 16px;
 }
+
+/* 간편모드: 이 기기 설정(html[data-ui-mode])에 따라 부가 정보를 숨긴다 */
+.ui-mode-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ui-mode-group .btn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 8px;
+}
+.simple-day > summary {
+  display: none;
+}
+.simple-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+.simple-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.simple-row-main > .btn {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+}
+.simple-row .spot-summary-trigger {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+.simple-row-title {
+  overflow-wrap: anywhere;
+}
+.simple-row.is-now .simple-row-title {
+  font-weight: 700;
+}
+.simple-row.is-done,
+.simple-row.is-skipped {
+  opacity: 0.55;
+}
+.simple-row-more {
+  margin-top: 8px;
+}
+html[data-ui-mode='simple'] :is(
+  .now-card .magazine-card-media,
+  .now-card .now-progress-wrap,
+  .now-card .now-departure-sub,
+  .now-card .now-transit-box,
+  .now-card [data-action='toggle-now-details'],
+  #now-more-panel,
+  .nearby-reco-item .magazine-card-media,
+  .nearby-reco-item [data-action='toggle-nearby-item-detail'],
+  .nearby-menu-filter-details,
+  .metric-box:not(:last-child),
+  .budget-flight-summary,
+  .budget-taxfree-summary,
+  .check-hint,
+  [data-action='open-locker-memos'],
+  [data-details-key='budget-diagnosis'],
+  [data-details-key='budget-taxfree'],
+  [data-details-key='budget-categories'],
+  [data-details-key='budget-daily-summary'],
+  [data-details-key='budget-shopping'],
+  [data-details-key='budget-yen-wallet'],
+  [data-details-key='flight-section-transit'],
+  [data-details-key='flight-section-cost'],
+  [data-details-key='flight-day3-return-card'],
+  [data-details-key='cl-locker']
+) {
+  display: none !important;
+}
+html[data-ui-mode='simple'] :is([data-action='reopen-quick-intro'], [data-action='reopen-quick-guide']) {
+  display: none;
+}
+html[data-ui-mode='simple'] .schedule-top-summary {
+  min-height: 110px;
+  height: auto;
+}
+html[data-ui-mode='simple'] .summary-grid {
+  grid-template-columns: 1fr;
+}
