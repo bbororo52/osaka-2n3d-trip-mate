@@ -6542,20 +6542,29 @@ textarea {
 .simple-row.is-now .simple-row-title {
   font-weight: 700;
 }
-.simple-row.is-done,
-.simple-row.is-skipped {
+.simple-row.is-done {
   opacity: 0.55;
+}
+.simple-skipped {
+  margin-top: 12px;
+}
+.simple-skipped-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
 }
 .simple-row-more {
   margin-top: 8px;
 }
 html[data-ui-mode='simple'] :is(
-  .now-card .magazine-card-media,
+  .now-card .magazine-card-media [class*='media-float'],
+  .now-card .magazine-card-media .now-pill,
+  .now-card .magazine-card-media .badge,
   .now-card .now-progress-wrap,
   .now-card .now-departure-sub,
   .now-card .now-transit-box,
-  .now-card [data-action='toggle-now-details'],
-  #now-more-panel,
   .nearby-reco-item .magazine-card-media,
   .nearby-reco-item [data-action='toggle-nearby-item-detail'],
   .nearby-menu-filter-details,
@@ -6579,10 +6588,6 @@ html[data-ui-mode='simple'] :is(
 }
 html[data-ui-mode='simple'] :is([data-action='reopen-quick-intro'], [data-action='reopen-quick-guide']) {
   display: none;
-}
-html[data-ui-mode='simple'] .schedule-top-summary {
-  min-height: 110px;
-  height: auto;
 }
 html[data-ui-mode='simple'] .summary-grid {
   grid-template-columns: 1fr;

@@ -4121,12 +4121,12 @@ function renderRainyModeBarAndPanelHtml(activeData, currentDay, summary = null) 
 // 간편모드 일정 한 줄: 시각, 이름, 핵심 시각 한 줄. 누르면 이동수단과 단계가 펼쳐진다
 function renderSimpleSpotRow(r, day, isNow) {
   const isOpen = openSpotDetails.has(r.id);
-  const lastStep = !r.completed && !r.skipped ? r.travelSteps?.at(-1) : null;
+  const lastStep = !r.completed ? r.travelSteps?.at(-1) : null;
   // 괄호 설명과 '→ 숙소' 꼬리는 고급모드에서만 보여 준다
   const line = lastStep ? `${lastStep.time} ${lastStep.label.split(' (')[0]}` : r.legSummary || r.area || '';
   const name = r.travelSteps?.length ? r.name.split(' → ')[0] : r.name;
   const transitHtml =
-    !r.skipped && r.transitOptions?.length
+    r.transitOptions?.length
       ? `<div class="transit-option-bar" role="group" aria-label="이동 수단 선택">${r.transitOptions
           .map(
             (opt) =>
@@ -4135,14 +4135,14 @@ function renderSimpleSpotRow(r, day, isNow) {
           .join('')}</div>`
       : '';
   return `
-    <div class="timeline-item simple-row ${isNow ? 'is-now' : ''} ${r.completed ? 'is-done' : ''} ${r.skipped ? 'is-skipped' : ''}" id="spot-card-${escapeHtml(r.id)}" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(day.id)}" data-row-name="${escapeHtml(r.name)}" data-row-custom="${r.isCustomAdded ? '1' : ''}" data-row-skipped="${r.skipped ? '1' : ''}">
+    <div class="timeline-item simple-row ${isNow ? 'is-now' : ''} ${r.completed ? 'is-done' : ''}" id="spot-card-${escapeHtml(r.id)}" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(day.id)}" data-row-name="${escapeHtml(r.name)}" data-row-custom="${r.isCustomAdded ? '1' : ''}" data-row-skipped="${r.skipped ? '1' : ''}">
       <div class="simple-row-main">
         <button type="button" class="spot-summary-trigger" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${String(isOpen)}">
           <span class="simple-row-title"><strong class="spot-time">${escapeHtml(r.effectiveTime)}</strong> <span>${escapeHtml(name)}</span></span>
           ${line ? `<span class="small muted">${escapeHtml(line)}</span>` : ''}
         </button>
         <a class="btn btn-sm btn-soft" href="${escapeHtml(r.mapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">지도</a>
-        ${r.skipped ? '<span class="small muted">뺌</span>' : `<button type="button" class="btn btn-sm ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}" aria-label="${escapeHtml(r.name)} 완료" aria-pressed="${String(r.completed)}">✓</button>`}
+        <button type="button" class="btn btn-sm ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}" aria-label="${escapeHtml(r.name)} 완료" aria-pressed="${String(r.completed)}">✓</button>
       </div>
       ${r.warnings.length > 0 && !r.completed ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => w.label).join(' · '))}</div>` : ''}
       ${isOpen ? `<div class="simple-row-more">${transitHtml}${renderTravelStepsHtml(r)}${r.note ? `<div class="small">📝 ${escapeHtml(r.note)}</div>` : ''}</div>` : ''}
@@ -4166,7 +4166,7 @@ function renderScheduleTab(summary) {
       return `
         <button type="button" class="day-tab ${isActive ? 'active' : ''}" data-action="select-day" data-day-id="${escapeHtml(day.id)}">
           <span class="day-tab-title">${escapeHtml(day.shortLabel)} · ${escapeHtml(day.dateLabel)}</span>
-          <span class="day-tab-sub">${ds ? `${ds.completedCount}/${ds.totalSpots} 완료` : ''}</span>
+          <span class="day-tab-sub">${ds ? `${ds.completedCount}/${ds.totalSpots - ds.skippedCount} 완료` : ''}</span>
         </button>
       `;
     })
@@ -5142,6 +5142,19 @@ function renderQuickOnboardingCard(summaryData) {
   `;
 
   if (isSimpleMode()) {
+    // 뺀 일정은 목록에서 감추고 복구할 수 있게만 접어 둔다
+    const skippedRows = dayEval.spots.filter((r) => r.skipped);
+    const skippedRowsHtml = skippedRows.length
+      ? `<details class="simple-skipped" data-details-key="simple-skipped-${escapeHtml(currentDay.id)}">
+          <summary class="small muted">뺀 일정 ${skippedRows.length}개</summary>
+          ${skippedRows
+            .map(
+              (r) =>
+                `<div class="simple-skipped-row"><span>${escapeHtml(r.name.split(' → ')[0])}</span><button type="button" class="btn btn-sm btn-ghost" data-action="toggle-skip" data-spot-id="${escapeHtml(r.id)}">복구</button></div>`,
+            )
+            .join('')}
+        </details>`
+      : '';
     return `
       ${renderScheduleTopSummaryHtml(summary)}
       ${renderNearbyZoneAlertBannerHtml()}
@@ -5150,8 +5163,9 @@ function renderQuickOnboardingCard(summaryData) {
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
         <summary>🗓️ 전체 일정</summary>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
-        ${dayEval.spots.map((r) => renderSimpleSpotRow(r, currentDay, nowInfo?.spot.id === r.id)).join('')}
+        ${dayEval.spots.filter((r) => !r.skipped).map((r) => renderSimpleSpotRow(r, currentDay, nowInfo?.spot.id === r.id)).join('')}
         ${customSpotAddHtml}
+        ${skippedRowsHtml}
       </details>
       ${renderNearbyRecommendationsCard(activeData, currentDay, nowMs)}
     `;
@@ -11802,7 +11816,7 @@ document.addEventListener('click', (event) => {
     commitScheduleChangeWithDiff(
       spotId,
       nextState,
-      wasSkipped ? '일정을 다시 활성화했습니다.' : '이 일정을 건너뛰기로 표시해 접었습니다.',
+      wasSkipped ? '일정을 다시 활성화했습니다.' : '일정에서 뺐습니다. 목록 아래 또는 지난 일정에서 복구할 수 있습니다.',
       { undoable: true },
     );
     return;
