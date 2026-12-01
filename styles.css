@@ -6574,3 +6574,11 @@ html[data-ui-mode='simple'] :is([data-action='reopen-quick-intro'], [data-action
 html[data-ui-mode='simple'] .summary-grid {
   grid-template-columns: 1fr;
 }
+
+/* 지금 진행 중인 일정 카드 구분. is-magazine 규칙보다 우선하도록 선택자를 더 구체적으로 쓴다. */
+.timeline .spot-card.is-now.is-magazine,
+.spot-card.is-now.is-magazine {
+  background: linear-gradient(180deg, #eef0ff 0%, #ffffff 70%);
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 4px rgba(94, 92, 230, 0.14), 0 8px 22px rgba(94, 92, 230, 0.22);
+}
