@@ -1416,6 +1416,8 @@ const DEFAULT_FOOD_CATEGORIES = [
   { id: 'meat', label: '야키니쿠·규카츠', icon: '🥩' },
   { id: 'sushi', label: '스시·해산물', icon: '🍣' },
   { id: 'izakaya', label: '이자카야·꼬치', icon: '🍢' },
+  { id: 'curry', label: '카레·양식·식당', icon: '🍛' },
+  { id: 'asian', label: '중식·아시안', icon: '🥟' },
   { id: 'cafe', label: '카페·간식', icon: '☕' },
 ];
 
@@ -1659,6 +1661,7 @@ export function getNearbyFoodOptions(spot, tripData = null, categoryId = 'all', 
     ? Object.entries(tripData?.nearbyFoodPool || {})
         .filter(([z]) => z !== spot.zone)
         .flatMap(([, items]) => (Array.isArray(items) ? items : []))
+        .concat(Object.values(tripData?.nearbyExtraFoodPool || {}).flat())
     : [];
 
   const merged = [];
@@ -1719,6 +1722,9 @@ function extractSpotContent(spot, state, tripData = null) {
         Object.values(tripData?.nearbyFoodPool || {})
           .flat()
           .find((item) => item && item.id === selectedPlanBId) ||
+        Object.values(tripData?.nearbyExtraFoodPool || {})
+          .flat()
+          .find((item) => item && item.id === selectedPlanBId) ||
         null
       : null;
 
@@ -1739,7 +1745,7 @@ function extractSpotContent(spot, state, tripData = null) {
   const activeEstimatedJpy = customOverride
     ? Number(customOverride.estimatedJpy ?? spot.estimatedJpy ?? 0)
     : activePlanB
-      ? Number(activePlanB.estimatedJpy || 0)
+      ? Number((activePlanB.priceUnknown ? spot.estimatedJpy : activePlanB.estimatedJpy) || 0)
       : Number(spot.estimatedJpy || 0);
   const activeTip = customOverride
     ? customOverride.tip || '사용자 직접 수정 일정입니다.'
@@ -11410,6 +11416,21 @@ export function resolveNearbyContext(
     };
   }
 
+  const point = anchor === 'point' && typeof zone === 'string' ? tripData?.nearbyPoints?.[zone] : null;
+  if (point && isValidCoord(point)) {
+    return {
+      anchor: 'point',
+      pointId: zone,
+      zone: point.zone,
+      zoneLabel: zoneLabels[point.zone] || point.zone,
+      configured: true,
+      hasGps: isValidCoord(userCoords),
+      title: `${point.label} 근처`,
+      subtitle: `${point.label}에서 가까운 순 추천`,
+      originCoords: { lat: point.lat, lng: point.lng },
+    };
+  }
+
   if (anchor === 'accommodation') {
     const acc = state?.accommodation && typeof state.accommodation === 'object' ? state.accommodation : {};
     const configured = hasConfiguredAccommodation(state);
@@ -11695,7 +11716,8 @@ export function getNearbyRecommendations(
     return collected;
   };
 
-  const rawFoods = collectPoolItems(foodPool);
+  // 손으로 고른 목록을 먼저, 지도에서 모은 추가 목록을 뒤에 둔다
+  const rawFoods = [...collectPoolItems(foodPool), ...collectPoolItems(tripData?.nearbyExtraFoodPool || {})];
   const rawSights = collectPoolItems(sightPool);
   const scheduledIndex = collectScheduledPlaceIndex(tripData, state);
   const activeDayId = state?.activeDayId || 'day1';
@@ -11705,7 +11727,8 @@ export function getNearbyRecommendations(
     const exactMeters = hasExactCoords ? calculateDistanceMeters(context.originCoords, item.coords) : null;
     const estimatedMeters = exactMeters === null ? estimateDistanceMetersFromWalkHint(item.walkHint) : null;
     const distanceMeters = exactMeters !== null ? exactMeters : estimatedMeters;
-    const isDistanceEstimated = exactMeters === null && estimatedMeters !== null;
+    const isDistanceEstimated =
+      (exactMeters === null && estimatedMeters !== null) || (exactMeters !== null && Boolean(item.coordsApprox));
     const distanceLabel = distanceMeters !== null ? formatDistanceLabel(distanceMeters) : '';
 
     const matchedDays = [];
@@ -11780,7 +11803,9 @@ export function getNearbyRecommendations(
   };
 
   const isOpenItem = (item) =>
-    !item.businessStatus || (item.businessStatus.status !== 'closed' && item.businessStatus.status !== 'break');
+    item.businessStatus
+      ? item.businessStatus.status !== 'closed' && item.businessStatus.status !== 'break'
+      : !item.hoursUnknown;
 
   const mappedFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => mapItem(item, 'food', idx)));
   const allFoods = mappedFoods.filter((item) => {
@@ -11789,7 +11814,7 @@ export function getNearbyRecommendations(
       return false;
     }
     if (effectiveOpenOnly && !isOpenItem(item)) return false;
-    if (effectiveMaxPerPersonJpy > 0 && item.perPersonJpy > effectiveMaxPerPersonJpy) return false;
+    if (effectiveMaxPerPersonJpy > 0 && (item.priceUnknown || item.perPersonJpy > effectiveMaxPerPersonJpy)) return false;
     return true;
   });
   const foods =
@@ -11880,7 +11905,7 @@ export function detectNearbyZoneAlert(
       const sights = Array.isArray(sightPool[z]) ? sightPool[z] : [];
       const topFood =
         (criteria.maxPerPersonJpy > 0
-          ? foods.find((f) => Math.round(Number(f.estimatedJpy || 0) / travelerCount) <= criteria.maxPerPersonJpy)
+          ? foods.find((f) => !f.priceUnknown && Math.round(Number(f.estimatedJpy || 0) / travelerCount) <= criteria.maxPerPersonJpy)
           : null) ||
         foods[0] ||
         null;
@@ -12913,7 +12938,7 @@ export function classifyFoodStopMood(foodItem) {
     cat === 'izakaya' ||
     /이자카야|토리키조쿠|쿠시카츠|다루마|하이볼|생맥주|야키토리|네기야키/i.test(text);
   const isMeal =
-    ['okonomi', 'ramen', 'meat', 'sushi'].includes(cat) ||
+    ['okonomi', 'ramen', 'meat', 'sushi', 'curry', 'asian'].includes(cat) ||
     /라멘|츠케멘|규카츠|돈카츠|스시|초밥|오코노미|야키소바|부타동|버거|스테이크|우동/i.test(text);
 
   let primaryMood = 'snack';
@@ -13136,7 +13161,7 @@ export function getRouteGapFoodRecommendations(
         seg.anchorCoords && foodCoords
           ? Math.round(calculateDistanceMeters(seg.anchorCoords, foodCoords))
           : null;
-      const isOpenAtTime = isFoodOpenAtMinute(food, seg.suggestedTimeMin);
+      const isOpenAtTime = !food.hoursUnknown && isFoodOpenAtMinute(food, seg.suggestedTimeMin);
       const isMoodMatch =
         validMood === 'all' ? moodInfo.moods.includes(seg.defaultMood) : moodInfo.mood === validMood;
 
@@ -13150,6 +13175,7 @@ export function getRouteGapFoodRecommendations(
         walkHint: food.walkHint || '',
         tip: food.tip || '',
         estimatedJpy: Number(food.estimatedJpy || 0),
+        priceUnknown: Boolean(food.priceUnknown),
         durationMin: Number(food.durationMin || (moodInfo.mood === 'snack' ? 35 : 55)),
         mapQuery: food.mapQuery || food.name,
         mapUrl: buildGoogleMapsUrl(food.mapQuery || food.name),

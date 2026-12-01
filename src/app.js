@@ -452,6 +452,9 @@ let nearbyRecoUiState = {
   spotId: null,
   zone: null,
 };
+const NEARBY_PAGE_SIZE = 60;
+let nearbyVisibleLimit = NEARBY_PAGE_SIZE;
+let nearbyVisibleKey = '';
 const flightCostDrafts = {
   'flight-cost': { scope: 'total' },
   'basic-info-sheet': { scope: 'total' },
@@ -3321,6 +3324,13 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
     now: nowMs,
   });
   const ctx = reco.context || {};
+  // 조건이 바뀌면 처음 60개부터 다시 보여 준다
+  const visibleKey = JSON.stringify([nearbyRecoUiState, reco.appliedCriteria]);
+  if (visibleKey !== nearbyVisibleKey) {
+    nearbyVisibleKey = visibleKey;
+    nearbyVisibleLimit = NEARBY_PAGE_SIZE;
+  }
+  const hiddenCount = Math.max(0, reco.items.length - nearbyVisibleLimit);
   const activeDayLabel = currentDay?.shortLabel || '현재 일차';
   const foodCategories = Array.isArray(activeData?.foodCategories) && activeData.foodCategories.length > 0
     ? activeData.foodCategories
@@ -3332,6 +3342,7 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
   const cardsHtml =
     reco.items.length > 0
       ? reco.items
+          .slice(0, nearbyVisibleLimit)
           .map((item) => {
             const isFood = item.itemType === 'food';
             const catLabel = isFood
@@ -3340,7 +3351,9 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
             const priceLabel =
               Number(item.estimatedJpy || 0) > 0
                 ? `예상 ${formatJpy(item.estimatedJpy)} (1인 ${formatJpy(item.perPersonJpy)})`
-                : '무료 / 자유';
+                : item.priceUnknown
+                  ? '가격 미확인'
+                  : '무료 / 자유';
             const subLine = isFood ? item.signature || '' : item.highlight || '';
             const timeLine = isFood
               ? item.closeTime
@@ -3349,7 +3362,9 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
               : item.openHours || item.bestTime || '';
             const bizBadgeHtml = item.businessStatus
               ? `<span class="badge biz-status-badge is-${escapeHtml(item.businessStatus.tone)}" data-biz-status="${escapeHtml(item.businessStatus.status)}" title="현지(JST) ${escapeHtml(item.businessStatus.jstTime)} · ${escapeHtml(item.businessStatus.detail)}">${escapeHtml(item.businessStatus.label)}</span>`
-              : '';
+              : item.hoursUnknown
+                ? `<span class="badge">🕒 영업시간 확인${item.holidayNote ? ` · ${escapeHtml(item.holidayNote)}` : ''}</span>`
+                : '';
             const zoneBadgeHtml =
               item.zone && item.zone !== ctx.zone
                 ? `<span class="badge">${escapeHtml(zoneLabelsMap[item.zone] || item.zone)}</span>`
@@ -3359,7 +3374,9 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
                   item.addedDayLabels?.length ? ` (${escapeHtml(item.addedDayLabels.join('·'))})` : ''
                 }</span>`
               : '';
-            const distanceText = item.distanceLabel
+            const distanceText = item.coordsApprox
+              ? `📍 위치 미확인 · ${item.walkHint}`
+              : item.distanceLabel
               ? `📍 ${item.isDistanceEstimated ? '약 ' : ''}${item.distanceLabel}`
               : item.walkHint || '';
             const mapLinkAttrs = renderMapLinkAttributes({
@@ -3395,7 +3412,7 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
               zone: item.zone || ctx.zone || '',
               area: item.area || '',
               variant: 'reco-split',
-              topBadgeHtml: `<span class="media-float-pill is-mint">${escapeHtml(isFood ? '추천 맛집' : '추천 스팟')}</span>`,
+              topBadgeHtml: `<span class="media-float-pill is-mint">${escapeHtml(item.isMapListing ? '지도 등록' : isFood ? '추천 맛집' : '추천 스팟')}</span>`,
             });
             return `
               <article class="nearby-reco-item is-magazine is-split-card ${item.isAdded ? 'is-added' : ''}" data-nearby-item-id="${escapeHtml(item.id)}" data-nearby-item-type="${escapeHtml(item.itemType)}" data-nearby-added="${item.isAdded ? 'true' : 'false'}" data-distance-meters="${item.distanceMeters ?? ''}">
@@ -3457,6 +3474,12 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
         : ''
     }
     <div class="nearby-reco-grid">${cardsHtml}</div>
+    ${
+      hiddenCount > 0
+        ? `<button type="button" class="btn btn-soft" data-action="show-more-nearby" style="width:100%;margin:8px 0;">더 보기 (${hiddenCount}곳 남음)</button>`
+        : ''
+    }
+    <p class="small muted">🏆 수상 정보: 타베로그 백명점 · 가게 목록·좌표·영업시간 일부 © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a> (ODbL)</p>
   `;
 
   return { ctx, reco, resultsHtml };
@@ -3477,7 +3500,13 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
     .filter(([zKey]) => zKey === ctx.zone || (Array.isArray(foodPoolMap[zKey]) && foodPoolMap[zKey].length > 0))
     .map(
       ([zKey, zLabel]) =>
-        `<option value="${escapeHtml(zKey)}" ${ctx.zone === zKey ? 'selected' : ''}>${escapeHtml(zLabel)}</option>`,
+        `<option value="${escapeHtml(zKey)}" ${ctx.anchor !== 'point' && ctx.zone === zKey ? 'selected' : ''}>${escapeHtml(zLabel)}</option>`,
+    )
+    .join('');
+  const pointOptionsHtml = Object.entries(activeData?.nearbyPoints || {})
+    .map(
+      ([pKey, p]) =>
+        `<option value="point:${escapeHtml(pKey)}" ${ctx.pointId === pKey ? 'selected' : ''}>${escapeHtml(p.label)}</option>`,
     )
     .join('');
 
@@ -3498,7 +3527,7 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
           <button type="button" class="btn btn-sm ${ctx.anchor === 'accommodation' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="accommodation" aria-pressed="${String(ctx.anchor === 'accommodation')}">🏨 숙소 근처</button>
           <button type="button" class="btn btn-sm ${ctx.anchor === 'destination' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="destination" aria-pressed="${String(ctx.anchor === 'destination')}">📍 목적지 근처</button>
           <button type="button" class="btn btn-sm ${ctx.anchor === 'gps' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="gps" aria-pressed="${String(ctx.anchor === 'gps')}">📡 내 위치</button>
-          <select class="input nearby-zone-select" data-action="select-nearby-zone" aria-label="권역 직접 선택">${zoneOptionsHtml}</select>
+          <select class="input nearby-zone-select" data-action="select-nearby-zone" aria-label="권역·병원·역 직접 선택"><optgroup label="권역">${zoneOptionsHtml}</optgroup><optgroup label="병원·역 근처">${pointOptionsHtml}</optgroup></select>
         </div>
         <p class="small muted" style="margin:4px 0 8px;">${escapeHtml(ctx.subtitle || '')} (${travelerCount}인 · 현지 JST ${escapeHtml(reco.jstTime)} 기준)</p>
         <div class="nearby-criteria-strip" aria-label="적용 중인 근처 추천 기준">
@@ -3860,7 +3889,7 @@ function renderRouteGapFoodCard(activeData, currentDay) {
                 <span class="badge">${escapeHtml(reco.moodIcon)} ${escapeHtml(reco.moodLabel)}</span>
                 <span class="badge ${reco.isOpenAtTime && !gapBizCheck.isClosedDay ? 'badge-matcha' : 'badge-amber'}">${reco.isOpenAtTime && !gapBizCheck.isClosedDay ? '영업시간 맞춤' : '영업시간 확인'}</span>
                 ${gapBizBadgesHtml}
-                <span class="small muted">${escapeHtml(reco.distanceLabel)} · ${travelerCount}인 ${escapeHtml(formatJpy(reco.estimatedJpy))}</span>
+                <span class="small muted">${escapeHtml(reco.distanceLabel)} · ${reco.priceUnknown ? '가격 미확인' : `${travelerCount}인 ${escapeHtml(formatJpy(reco.estimatedJpy))}`}</span>
               </div>
               <strong class="route-gap-reco-name">${escapeHtml(reco.name)}</strong>
               ${reco.signature ? `<div class="small muted route-gap-reco-sub">${escapeHtml(reco.signature)}</div>` : ''}
@@ -7860,7 +7889,7 @@ function renderChecklistTab() {
               <label class="field-label">
                 추천 거리 범위
                 <select name="maxDistanceMeters" class="select">
-                  <option value="0" ${nc.maxDistanceMeters === 0 ? 'selected' : ''}>현재 권역 전체 (제한 없음)</option>
+                  <option value="0" ${nc.maxDistanceMeters === 0 ? 'selected' : ''}>전 권역 (제한 없음)</option>
                   <option value="300" ${nc.maxDistanceMeters === 300 ? 'selected' : ''}>300m 이내 (도보 4분)</option>
                   <option value="500" ${nc.maxDistanceMeters === 500 ? 'selected' : ''}>500m 이내 (도보 6분)</option>
                   <option value="800" ${nc.maxDistanceMeters === 800 ? 'selected' : ''}>800m 이내 (도보 10분)</option>
@@ -11224,6 +11253,12 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'show-more-nearby') {
+    nearbyVisibleLimit += NEARBY_PAGE_SIZE;
+    render();
+    return;
+  }
+
   if (action === 'set-nearby-food-category') {
     nearbyRecoUiState = {
       ...nearbyRecoUiState,
@@ -11324,7 +11359,12 @@ document.addEventListener('click', (event) => {
       primaryPool.find((entry) => entry && entry.id === itemId) ||
       Object.values(poolByZone)
         .flat()
-        .find((entry) => entry && entry.id === itemId);
+        .find((entry) => entry && entry.id === itemId) ||
+      (itemType === 'food'
+        ? Object.values(activeData?.nearbyExtraFoodPool || {})
+            .flat()
+            .find((entry) => entry && entry.id === itemId)
+        : null);
     if (!item) return;
 
     const spotType =
@@ -13449,8 +13489,8 @@ document.addEventListener('change', (event) => {
     if (nextZone) {
       nearbyRecoUiState = {
         ...nearbyRecoUiState,
-        anchor: 'zone',
-        zone: nextZone,
+        anchor: nextZone.startsWith('point:') ? 'point' : 'zone',
+        zone: nextZone.replace(/^point:/, ''),
         query: '',
       };
       render();
