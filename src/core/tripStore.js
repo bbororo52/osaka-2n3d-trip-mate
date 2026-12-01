@@ -937,6 +937,13 @@ export function buildGoogleMapsUrl(query, originCoords = null) {
   return url;
 }
 
+// 구글 지도 자체 검색 화면. 좌표가 있으면 그 주변을 먼저 보여 준다
+export function buildGoogleMapsSearchUrl(query, coords = null) {
+  const text = (typeof query === 'string' && query.trim()) || '맛집';
+  if (!isValidCoord(coords)) return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(text + ' 오사카')}`;
+  return `https://www.google.com/maps/search/${encodeURIComponent(text)}/@${Number(coords.lat).toFixed(5)},${Number(coords.lng).toFixed(5)},15z?hl=ko`;
+}
+
 function resolveSpotRouteToken(spot) {
   if (!spot || typeof spot !== 'object') return '';
   const rawQuery = typeof spot.mapQuery === 'string' ? spot.mapQuery.trim() : '';

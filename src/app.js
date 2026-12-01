@@ -33,6 +33,7 @@ import {
   buildExternalTranslateLinks,
   buildFoodStampRally,
   buildGoogleMapsUrl,
+  buildGoogleMapsSearchUrl,
   getAccommodationMapQuery,
   buildKakaoFullScheduleText,
   buildPhotoGalleryState,
@@ -3550,6 +3551,14 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
         `
         : ''
     }
+    <div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
+      <a class="btn btn-sm btn-primary" id="nearby-google-search" href="${escapeHtml(buildGoogleMapsSearchUrl(reco.query, ctx.originCoords))}" target="_blank" rel="noopener noreferrer">🔎 구글 지도에서 ${reco.query ? `"${escapeHtml(reco.query)}" 검색` : '주변 맛집 보기'}</a>
+      ${
+        reco.query
+          ? `<button type="button" class="btn btn-sm btn-soft" data-action="add-nearby-query-spot">➕ "${escapeHtml(reco.query)}" 일정에 추가</button>`
+          : ''
+      }
+    </div>
     <div class="nearby-reco-grid">${cardsHtml}</div>
     ${
       hiddenCount > 0
@@ -11597,6 +11606,21 @@ document.addEventListener('click', (event) => {
 
   if (action === 'open-nearby-for-zone') {
     openNearbyRecoSection({ anchor: 'zone', zone: actionEl.dataset.zone || '' });
+    return;
+  }
+
+  // 목록에 없는 가게를 검색창에 적은 이름 그대로 일정에 넣는다
+  if (action === 'add-nearby-query-spot') {
+    const name = String(nearbyRecoUiState.query || '').trim();
+    if (!name) return;
+    const targetDayId = state.activeDayId || 'day1';
+    const targetDay = getActiveTripData()?.days?.find((d) => d.id === targetDayId);
+    pendingOpenDetailsKeys.add('sched-full-timeline');
+    commitState(
+      addCustomAddedSpot(state, targetDayId, { name, spotType: 'restaurant', durationMin: 60, mapQuery: `${name} 오사카` }),
+      `➕ "${name}"을(를) ${targetDay?.shortLabel || '현재 일차'} 일정에 추가했습니다.`,
+      { undoable: true },
+    );
     return;
   }
 
