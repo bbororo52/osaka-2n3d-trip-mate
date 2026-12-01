@@ -3517,7 +3517,7 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
           })
           .join('')
       : reco.isSearchActive
-        ? `<p class="small muted" style="margin:6px 0;">"${escapeHtml(reco.query)}"에 해당하는 맛집·장소가 없습니다. 다른 이름이나 메뉴명으로 검색해 보세요.</p>`
+        ? `<p class="small muted" style="margin:6px 0;">"${escapeHtml(reco.query)}"에 해당하는 맛집·장소가 없습니다. 다른 이름이나 메뉴명으로 검색하거나, ⚙️ 기준 변경에서 거리 범위를 넓혀 보세요.</p>`
         : '<p class="small muted" style="margin:6px 0;">선택한 조건·기준에 맞는 추천이 없습니다. 메뉴 필터나 ⚙️ 기준 변경에서 거리·영업 조건을 조정해 보세요.</p>';
 
   const resultsHtml = `

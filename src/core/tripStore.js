@@ -12326,7 +12326,7 @@ export function getNearbyRecommendations(
   const mappedFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => [item, idx]).filter(([item]) => !isSearchActive || matchesPlaceSearchQuery(item, searchQuery)).map(([item, idx]) => mapItem(item, 'food', idx)));
   const allFoods = mappedFoods.filter((item) => {
     if (isSearchActive && !matchesPlaceSearchQuery(item, searchQuery)) return false;
-    if (!isSearchActive && effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
+    if (effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
       return false;
     }
     if (effectiveOpenOnly && !isOpenItem(item)) return false;
@@ -12341,7 +12341,7 @@ export function getNearbyRecommendations(
   const mappedSights = sortByDistanceIfNeeded(rawSights.map((item, idx) => mapItem(item, 'sight', idx)));
   const sights = mappedSights.filter((item) => {
     if (isSearchActive && !matchesPlaceSearchQuery(item, searchQuery)) return false;
-    if (!isSearchActive && effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
+    if (effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
       return false;
     }
     if (effectiveOpenOnly && !isOpenItem(item)) return false;
