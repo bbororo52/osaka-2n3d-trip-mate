@@ -4198,7 +4198,6 @@ function renderScheduleTab(summary) {
         <button type="button" class="day-tab ${isActive ? 'active' : ''}" data-action="select-day" data-day-id="${escapeHtml(day.id)}">
           <span class="day-tab-title">${escapeHtml(day.shortLabel)}</span>
           <span class="day-tab-date">${escapeHtml(day.dateLabel)}</span>
-          <span class="day-tab-sub">${ds ? `${ds.completedCount}/${ds.totalSpots - ds.skippedCount} 완료` : ''}</span>
         </button>
       `;
     })
