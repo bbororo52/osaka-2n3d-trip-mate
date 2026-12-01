@@ -1817,24 +1817,28 @@ function buildSpotDetails(spot, content, travelerCount = 3) {
   };
 }
 
+// 글자를 칠 때마다 수천 곳의 검색 글을 다시 만들지 않도록 항목별로 한 번만 만든다
+const placeSearchTextCache = new WeakMap();
+
+function getPlaceSearchText(item) {
+  let cached = placeSearchTextCache.get(item);
+  if (!cached) {
+    const text = [item.name, item.signature, item.highlight, item.area, item.mapQuery, item.searchText, item.tip]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    cached = { text, compact: text.replace(/\s+/g, '') };
+    placeSearchTextCache.set(item, cached);
+  }
+  return cached;
+}
+
 function matchesPlaceSearchQuery(item, rawQuery = '') {
   const cleanQuery = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
   if (!cleanQuery) return true;
   if (!item || typeof item !== 'object') return false;
-  const haystack = [
-    item.name,
-    item.signature,
-    item.highlight,
-    item.area,
-    item.mapQuery,
-    item.searchText,
-    item.tip,
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase();
+  const { text: haystack, compact: haystackCompact } = getPlaceSearchText(item);
   if (!haystack) return false;
-  const haystackCompact = haystack.replace(/\s+/g, '');
   const tokens = cleanQuery.split(/\s+/).filter(Boolean);
   return tokens.every((tok) => {
     const compactTok = tok.replace(/\s+/g, '');
@@ -11989,6 +11993,17 @@ function estimateDistanceMetersFromWalkHint(walkHint = '') {
   return null;
 }
 
+const placeNameKeyCache = new WeakMap();
+
+function getPlaceNameKey(item) {
+  let key = placeNameKeyCache.get(item);
+  if (key === undefined) {
+    key = normalizePlaceMatchKey(item.name || '');
+    placeNameKeyCache.set(item, key);
+  }
+  return key;
+}
+
 function normalizePlaceMatchKey(text = '') {
   if (typeof text !== 'string') return '';
   return text
@@ -12132,14 +12147,12 @@ export function getNearbyRecommendations(
     const pushList = (list, sourceZoneKey) => {
       for (const item of list) {
         if (!item || typeof item !== 'object' || !item.id) continue;
-        const nameKey = normalizePlaceMatchKey(item.name || '');
+        const nameKey = getPlaceNameKey(item);
         if (seenIds.has(item.id) || (nameKey && seenNames.has(nameKey))) continue;
         seenIds.add(item.id);
         if (nameKey) seenNames.add(nameKey);
-        collected.push({
-          ...item,
-          zone: item.zone || sourceZoneKey,
-        });
+        // 복사하면 검색 글 캐시를 못 쓰므로 권역이 이미 있으면 그대로 쓴다
+        collected.push(item.zone ? item : { ...item, zone: sourceZoneKey });
       }
     };
     pushList(primary, context.zone);
@@ -12241,7 +12254,7 @@ export function getNearbyRecommendations(
       ? item.businessStatus.status !== 'closed' && item.businessStatus.status !== 'break'
       : !item.hoursUnknown;
 
-  const mappedFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => mapItem(item, 'food', idx)));
+  const mappedFoods = sortByDistanceIfNeeded(rawFoods.map((item, idx) => [item, idx]).filter(([item]) => !isSearchActive || matchesPlaceSearchQuery(item, searchQuery)).map(([item, idx]) => mapItem(item, 'food', idx)));
   const allFoods = mappedFoods.filter((item) => {
     if (isSearchActive && !matchesPlaceSearchQuery(item, searchQuery)) return false;
     if (!isSearchActive && effectiveMaxDist > 0 && (item.distanceMeters === null || item.distanceMeters > effectiveMaxDist)) {
@@ -12281,7 +12294,7 @@ export function getNearbyRecommendations(
     isSearchActive,
     totalFoodCount: allFoods.length,
     totalSightCount: sights.length,
-    rawFoodCount: mappedFoods.length,
+    rawFoodCount: rawFoods.length,
     rawSightCount: mappedSights.length,
     sortBy: effectiveSort,
     appliedCriteria: {
