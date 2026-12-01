@@ -11663,7 +11663,10 @@ export function getNearbyRecommendations(
       ? tripData.nearbySightseeingPool
       : {};
 
-  const shouldExpandAllZones = isSearchActive || (effectiveMaxDist > 0 && isValidCoord(context.originCoords));
+  // 거리 "제한 없음"도 전 권역 대상으로 한다. 권역 칩을 직접 고른 경우(zone)만 그 권역으로 한정한다.
+  const shouldExpandAllZones =
+    isSearchActive ||
+    (isValidCoord(context.originCoords) && (effectiveMaxDist > 0 || effectiveAnchor !== 'zone'));
 
   const collectPoolItems = (pool) => {
     const primary = Array.isArray(pool[context.zone]) ? pool[context.zone] : [];
