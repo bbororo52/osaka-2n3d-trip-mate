@@ -14669,9 +14669,24 @@ if (typeof window !== 'undefined') {
   });
 
   let lastVisibilitySyncAt = 0;
+  let hiddenAtMs = 0;
+  const BACKGROUND_RELOAD_MIN_MS = 5000;
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtMs = Date.now();
+        return;
+      }
       if (document.visibilityState === 'visible') {
+        // 백그라운드에 5초 이상 있다가 돌아오면 새로고침한다 (새 배포와 동행자 변경을 받기 위해).
+        // 입력 중이거나 오프라인이면 건너뛴다. 탭·일차는 주소(#, ?day)에 있어 그대로 돌아온다.
+        const awayMs = hiddenAtMs ? Date.now() - hiddenAtMs : 0;
+        hiddenAtMs = 0;
+        const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+        if (awayMs >= BACKGROUND_RELOAD_MIN_MS && !activeDrag && !typing && navigator.onLine !== false) {
+          window.location.reload();
+          return;
+        }
         tryAutoStartGpsWatch({ fromVisibility: true });
         if (tripSyncClient && !isOffline) {
           const now = Date.now();
