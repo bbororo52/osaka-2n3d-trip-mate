@@ -196,6 +196,9 @@ import {
   setActiveTab,
   setBookingAttachmentMeta,
   setCustomSpot,
+  getSpotDuration,
+  setSpotDuration,
+  TRAVEL_BUFFERS,
   setManualNowSpot,
   setSpotExpense,
   setSpotNote,
@@ -2239,6 +2242,20 @@ function commitScheduleChangeWithDiff(spotId, nextState, toastMsg = '', options 
     }, 5000);
   }
   commitState(nextState, toastMsg, options);
+}
+
+function applySpotDuration(spotId, minutes) {
+  const nextState = setSpotDuration(state, spotId, minutes);
+  const saved = getSpotDuration(nextState, spotId);
+  planBSheetSpotId = null;
+  syncOverlayHistoryGuard();
+  commitScheduleChangeWithDiff(
+    spotId,
+    nextState,
+    saved === null ? '소요 시간을 기본값으로 되돌렸습니다.' : `소요 시간을 ${saved}분으로 정했습니다. 뒤 일정을 다시 계산했습니다.`,
+    { undoable: true },
+  );
+  restoreOverlayFocus('planb');
 }
 
 function switchTab(nextTab, { syncHash = true } = {}) {
@@ -8515,6 +8532,50 @@ function renderPlanBSheet() {
     categoryMetaMap,
   });
 
+  const isAirportLeg = Boolean(resolved.travelLeg) && !resolved.isCustomEdited;
+  const savedDuration = getSpotDuration(state, spot.id);
+  const durationLabel = isAirportLeg
+    ? resolved.travelLeg === 'arrival'
+      ? '입국심사·수하물 시간 (분)'
+      : '짐 회수 시간 (분)'
+    : '이 일정에 머무는 시간 (분)';
+  const defaultDuration = isAirportLeg
+    ? resolved.travelLeg === 'arrival'
+      ? TRAVEL_BUFFERS.immigration
+      : TRAVEL_BUFFERS.luggage
+    : Number(resolved.defaultDurationMin || 45);
+  const durationPresets = isAirportLeg ? [20, 30, 45, 60, 90] : [30, 60, 90, 120, 180];
+  // 출국 수속은 비행기 시각, 직접 바꾼 공항 이동은 아래 양식의 시간으로 정해진다
+  const canEditDuration = spot.id !== 'd3-departure' && (!resolved.travelLeg || isAirportLeg);
+  const durationSectionHtml = canEditDuration
+    ? `
+    <section class="sheet-section" id="spot-duration-section">
+      <h3 class="sheet-section-title">⏱️ 소요 시간</h3>
+      <form data-form="spot-duration" data-spot-id="${escapeHtml(spot.id)}">
+        <label class="field-label">
+          ${durationLabel}
+          <span class="input-row">
+            <input type="number" name="durationMin" class="input" inputmode="numeric" min="5" max="720" step="1" value="${savedDuration ?? defaultDuration}" required style="flex:1;min-width:0;" />
+            <button type="submit" class="btn btn-primary">저장</button>
+          </span>
+        </label>
+      </form>
+      <div class="input-row" style="flex-wrap:wrap;">
+        ${durationPresets
+          .map(
+            (m) =>
+              `<button type="button" class="btn btn-sm ${(savedDuration ?? defaultDuration) === m ? 'btn-matcha' : 'btn-soft'}" data-action="set-spot-duration" data-spot-id="${escapeHtml(spot.id)}" data-minutes="${m}">${m}분</button>`,
+          )
+          .join('')}
+        ${savedDuration !== null ? `<button type="button" class="btn btn-sm btn-ghost" data-action="set-spot-duration" data-spot-id="${escapeHtml(spot.id)}" data-minutes="">기본값 ${defaultDuration}분으로</button>` : ''}
+      </div>
+      <p class="small muted" style="margin:0;">${isAirportLeg ? '열차·도보 시간은 시간표로 자동 계산합니다.' : '뒤 일정의 시각이 자동으로 다시 계산됩니다.'}</p>
+    </section>
+  `
+    : spot.id === 'd3-departure'
+      ? '<p class="small muted">⏱️ 출국 수속 시간은 비행기 시각에 맞춰 자동으로 정해집니다.</p>'
+      : '';
+
   const savedCustomMapQuery = state.customSpotOverrides?.[spot.id]?.mapQuery || '';
   const customEditSectionHtml = `
     <section class="sheet-section">
@@ -8524,10 +8585,14 @@ function renderPlanBSheet() {
           변경할 장소·일정명
           <input type="text" name="name" class="input" value="${escapeHtml(resolved.name)}" placeholder="예: 츠텐카쿠 전망대 또는 이치란" required />
         </label>
-        <label class="field-label">
+        ${
+          canEditDuration
+            ? `<input type="hidden" name="durationMin" value="${isAirportLeg ? Number(resolved.durationMin || 45) : defaultDuration}" />`
+            : `<label class="field-label">
           예상 소요시간 (분)
           <input type="number" name="durationMin" class="input" min="15" max="360" step="5" value="${Number(resolved.durationMin || 45)}" required />
-        </label>
+        </label>`
+        }
         <label class="field-label">
           ${count}인 예상 비용 (JPY)
           <input type="number" name="estimatedJpy" class="input" min="0" step="100" value="${Number(resolved.estimatedJpy || 0)}" required />
@@ -8559,6 +8624,7 @@ function renderPlanBSheet() {
 
   planBSheetBodyEl.innerHTML =
     currentHeroCard +
+    durationSectionHtml +
     calloutBoxHtml +
     searchBarHtml +
     categoryBarHtml +
@@ -11895,6 +11961,11 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'set-spot-duration') {
+    applySpotDuration(actionEl.dataset.spotId, actionEl.dataset.minutes);
+    return;
+  }
+
   if (action === 'clear-planb-search') {
     planBFoodSearchQuery = '';
     const inputEl = document.getElementById('planb-food-search-input');
@@ -12859,6 +12930,11 @@ document.addEventListener('submit', (event) => {
       setSpotReview(state, spotId, { comment }),
       comment.trim() ? '⭐ 한 줄 후기를 저장했습니다.' : '한 줄 후기를 비웠습니다.',
     );
+    return;
+  }
+
+  if (formType === 'spot-duration') {
+    applySpotDuration(form.dataset.spotId, formData.get('durationMin'));
     return;
   }
 

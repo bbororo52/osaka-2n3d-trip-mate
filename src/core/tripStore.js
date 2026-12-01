@@ -779,6 +779,7 @@ export function createInitialState(tripData) {
     daySpotOrders: {},
     dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
     spotTimeOffsets: {},
+    spotDurations: {},
     customAddedSpots,
     completedSpotIds: [],
     spotCompletedAt: {},
@@ -1668,8 +1669,8 @@ function getAirportTimetable(opt, tripData, isoDate) {
   return pickTimetableForDate((id && (tripData?.trainTimetables || []).find((t) => t.id === id)) || null, isoDate);
 }
 
-export function buildArrivalPlan(opt, landMin, tripData = null, isoDate = '') {
-  const b = TRAVEL_BUFFERS;
+export function buildArrivalPlan(opt, landMin, tripData = null, isoDate = '', immigrationMin = null) {
+  const b = { ...TRAVEL_BUFFERS, immigration: immigrationMin ?? TRAVEL_BUFFERS.immigration };
   const isTaxi = opt?.mode === 'taxi';
   const exitMin = landMin + b.immigration;
   const readyMin = exitMin + (isTaxi ? 0 : b.toPlatform);
@@ -1701,8 +1702,8 @@ export function buildArrivalPlan(opt, landMin, tripData = null, isoDate = '') {
   };
 }
 
-export function buildDeparturePlan(opt, flightDepMin, tripData = null, isoDate = '') {
-  const b = TRAVEL_BUFFERS;
+export function buildDeparturePlan(opt, flightDepMin, tripData = null, isoDate = '', luggageMin = null) {
+  const b = { ...TRAVEL_BUFFERS, luggage: luggageMin ?? TRAVEL_BUFFERS.luggage };
   const targetMin = flightDepMin - b.airportCheckin;
   const latestArrive = targetMin - b.airportRide;
   const defaultRide = Number(opt?.durationMin) || 40;
@@ -1903,6 +1904,28 @@ export function getNearbyFoodCategories(spot, tripData = null) {
   }));
 }
 
+function sanitizeSpotDuration(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.max(5, Math.min(720, Math.round(num))) : null;
+}
+
+// 사용자가 직접 정한 소요 시간(분). 정하지 않았으면 null이다.
+export function getSpotDuration(state, spotId) {
+  return sanitizeSpotDuration(state?.spotDurations?.[spotId]);
+}
+
+export function setSpotDuration(state, spotId, minutes) {
+  if (!spotId) return state;
+  const next = { ...(state.spotDurations || {}) };
+  const clean = sanitizeSpotDuration(minutes);
+  if (clean === null) {
+    delete next[spotId];
+  } else {
+    next[spotId] = clean;
+  }
+  return { ...state, spotDurations: next };
+}
+
 function extractSpotContent(spot, state, tripData = null) {
   const customOverride = state?.customSpotOverrides?.[spot.id] || null;
   const selectedPlanBId = state?.planBSelections?.[spot.id] || null;
@@ -1931,7 +1954,7 @@ function extractSpotContent(spot, state, tripData = null) {
       ? activePlanB.area
       : spot.area;
   const activeSignature = customOverride
-    ? customOverride.signature || `직접 변경 일정 (${customOverride.durationMin || baseDuration}분)`
+    ? customOverride.signature || `직접 변경 일정 (${getSpotDuration(state, spot.id) || customOverride.durationMin || baseDuration}분)`
     : activePlanB
       ? activePlanB.signature
       : spot.signature;
@@ -1951,13 +1974,16 @@ function extractSpotContent(spot, state, tripData = null) {
       ? activePlanB.mapQuery
       : spot.mapQuery;
   const activeCloseTime = customOverride ? null : (activePlanB && activePlanB.closeTime) || spot.closeTime || null;
-  const activeDurationMin = customOverride
+  // 공항 이동 일정의 직접 정한 시간은 입국·짐 회수에만 쓴다.
+  const durationOverride = spot.travelLeg ? null : getSpotDuration(state, spot.id);
+  const defaultDurationMin = customOverride
     ? Number(customOverride.durationMin) > 0
       ? Number(customOverride.durationMin)
       : baseDuration
     : activePlanB && Number(activePlanB.durationMin) > 0
       ? Number(activePlanB.durationMin)
       : baseDuration;
+  const activeDurationMin = durationOverride ?? defaultDurationMin;
   const activeZone = customOverride
     ? customOverride.zone || baseZone
     : activePlanB
@@ -1979,6 +2005,8 @@ function extractSpotContent(spot, state, tripData = null) {
     activeMapQuery,
     activeCloseTime,
     activeDurationMin,
+    defaultDurationMin,
+    durationOverride,
     activeZone,
     peakNote,
     holidayNote,
@@ -1986,7 +2014,7 @@ function extractSpotContent(spot, state, tripData = null) {
     isPlanBApplied: Boolean(activePlanB),
     changedSchedule:
       Boolean(customOverride) ||
-      Boolean(activePlanB && (activeDurationMin !== baseDuration || activeZone !== baseZone)),
+      Boolean(activePlanB && (defaultDurationMin !== baseDuration || activeZone !== baseZone)),
   };
 }
 
@@ -2093,7 +2121,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited ? activeTransit.costJpy : c.activeEstimatedJpy;
   const extraTransitCostJpy = transitCostIncludedInSpot ? 0 : activeTransit ? activeTransit.costJpy : 0;
   let effectiveDurationMin =
-    transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited
+    transitCostIncludedInSpot && isCustomTransit && !c.isCustomEdited && c.durationOverride === null
       ? Math.max(15, c.activeDurationMin + transitDurationDelta)
       : c.activeDurationMin;
   const resolvedSignature =
@@ -2144,8 +2172,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   if (spot.travelLeg && !c.isPlanBApplied && !c.isCustomEdited && effectiveMin !== null) {
     const plan =
       spot.travelLeg === 'arrival'
-        ? buildArrivalPlan(activeTransit, completed && baseMin !== null ? baseMin : effectiveMin, tripData, resolvedDayIsoDate)
-        : buildDeparturePlan(activeTransit, spot.flightDepMin, tripData, resolvedDayIsoDate);
+        ? buildArrivalPlan(activeTransit, completed && baseMin !== null ? baseMin : effectiveMin, tripData, resolvedDayIsoDate, getSpotDuration(state, spot.id))
+        : buildDeparturePlan(activeTransit, spot.flightDepMin, tripData, resolvedDayIsoDate, getSpotDuration(state, spot.id));
     effectiveDurationMin = plan.totalMin;
     travelSteps = plan.steps;
     missedLastTrain = Boolean(plan.missedLast);
@@ -2273,6 +2301,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     spotOffsetMin: !completed && !skipped ? spotOffsetMin : 0,
     timeOffsetMin: isShifted ? effectiveOffset : 0,
     durationMin: effectiveDurationMin,
+    defaultDurationMin: c.defaultDurationMin,
     zone: c.activeZone,
     coords:
       !c.isCustomEdited && isValidCoord(c.activePlanB?.coords)
@@ -3264,7 +3293,7 @@ export function resolveEffectiveTripData(tripData, state) {
   const departOptions = dest.isOsaka ? osakaOptions('d3-airport-move') : [];
   const departOption =
     departOptions.find((opt) => opt.id === state?.transitSelections?.['d3-airport-move']) || departOptions[0] || null;
-  const departPlan = dest.isOsaka ? buildDeparturePlan(departOption, inDepMin, tripData, d3DateInfo?.isoDate) : null;
+  const departPlan = dest.isOsaka ? buildDeparturePlan(departOption, inDepMin, tripData, d3DateInfo?.isoDate, getSpotDuration(state, 'd3-airport-move')) : null;
   const effDeadlineTime = departPlan
     ? formatMinutesToTime(departPlan.startMin)
     : shiftClockMinutes(effInDepTime, -200, '11:30');
@@ -3520,6 +3549,8 @@ export function evaluateDaySchedule(day, state, tripData = null) {
   const resolvedSpots = [];
   let prevActive = null;
   let segmentDirty = false;
+  // 소요 시간만 바뀐 구간. 직접 시각을 정한 일정은 당기지 않고 겹칠 때만 민다.
+  let durationDirty = false;
 
   for (let idx = 0; idx < orderedSpots.length; idx += 1) {
     const spot = orderedSpots[idx];
@@ -3617,6 +3648,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         resolvedIndex: resolvedSpots.length - 1,
       };
       segmentDirty = actualCompletedAt !== null;
+      durationDirty = false;
       continue;
     }
 
@@ -3624,7 +3656,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       let nextTransit = spot.transitFromPrev;
       const zoneChanged = c.activeZone !== (spot.zone || '');
       if (
-        (leg || segmentDirty || zoneChanged || (isCustomTransit && !spot.transitCostIncludedInSpot)) &&
+        (leg || segmentDirty || durationDirty || zoneChanged || (isCustomTransit && !spot.transitCostIncludedInSpot)) &&
         prevActive &&
         prevActive.autoMin !== null &&
         baseMin !== null
@@ -3688,6 +3720,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         Boolean(spot._bookingTimeChanged) ||
         (Boolean(spot.transitCostIncludedInSpot) && transitDeltaMin !== 0) ||
         isOrderChangedHere;
+      durationDirty = getSpotDuration(state, spot.id) !== null;
       continue;
     }
 
@@ -3718,7 +3751,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
             ? formatTransitSummary(activeTransit)
             : '직접 추가한 일정';
       }
-    } else if (segmentDirty) {
+    } else if (segmentDirty || (durationDirty && !spot.isCustomAdded)) {
       if (prevActive && prevActive.autoMin !== null) {
         const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
         const legMinutes = leg
@@ -3748,11 +3781,11 @@ export function evaluateDaySchedule(day, state, tripData = null) {
           nextTransit = isOrderChangedHere ? '오늘 첫 일정 · 순서 변경됨' : '오늘 첫 일정 · 숙소에서 출발';
         }
       }
-    } else if (leg && prevActive.autoMin !== null) {
+    } else if ((leg || durationDirty) && prevActive && prevActive.autoMin !== null) {
       // 직접 정한 시각은 지키되, 앞 일정에서 올 수 없는 시각이면 뒤로 민다.
-      const projected = Math.ceil((prevActive.autoMin + prevActive.durationMin + leg.min) / 5) * 5;
+      const projected = Math.ceil((prevActive.autoMin + prevActive.durationMin + (leg ? leg.min : estimateZoneTransit(prevActive.zone, c.activeZone).minutes)) / 5) * 5;
       autoMin = Math.max(baseMin, projected);
-      if (autoMin !== baseMin) segmentDirty = true;
+      if (autoMin !== baseMin) durationDirty = true;
     } else if (isCustomTransit && activeTransit) {
       autoMin = roundMinutesTo5(baseMin + transitDeltaMin);
       nextTransit = formatTransitSummary(activeTransit);
@@ -3792,6 +3825,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     if (c.changedSchedule || spot._bookingZoneChanged || spot._bookingTimeChanged || transitDeltaMin !== 0) {
       segmentDirty = true;
     }
+    if (getSpotDuration(state, spot.id) !== null) durationDirty = true;
     prevActive = {
       id: spot.id,
       name: c.activeName,
@@ -5053,6 +5087,8 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
   delete nextSpotCompletedAt[cleanId];
   const nextSpotTimeOffsets = { ...(state?.spotTimeOffsets || {}) };
   delete nextSpotTimeOffsets[cleanId];
+  const nextSpotDurations = { ...(state?.spotDurations || {}) };
+  delete nextSpotDurations[cleanId];
   const nextFoodStamps = { ...(state?.foodStamps || {}) };
   delete nextFoodStamps[cleanId];
 
@@ -5070,6 +5106,7 @@ export function removeCustomAddedSpot(state, dayId, spotId, baseDaySpots = null)
     spotCompletedAt: nextSpotCompletedAt,
     foodStamps: nextFoodStamps,
     spotTimeOffsets: nextSpotTimeOffsets,
+    spotDurations: nextSpotDurations,
     skippedSpotIds: (state?.skippedSpotIds || []).filter((id) => id !== cleanId),
     spotExpenses: nextSpotExpenses,
     spotNotes: nextSpotNotes,
@@ -7195,7 +7232,7 @@ export function computeDay3DepartureCountdown(state, tripData, options = null) {
       if (selectedOpt.label) transitLabel = String(selectedOpt.label).trim();
     }
   }
-  const planFor = (opt) => (dest.isOsaka ? buildDeparturePlan(opt, flightDepMin, tripData, day3?.isoDate) : null);
+  const planFor = (opt) => (dest.isOsaka ? buildDeparturePlan(opt, flightDepMin, tripData, day3?.isoDate, getSpotDuration(state, 'd3-airport-move')) : null);
   const plan = planFor(selectedOpt || airportSpot?.transitOptions?.[0] || null);
   if (plan) transitMin = plan.targetMin - plan.rideStart;
 
@@ -8167,6 +8204,14 @@ function normalizeState(raw, tripData) {
     }
   }
 
+  const spotDurations = {};
+  if (raw.spotDurations && typeof raw.spotDurations === 'object' && !Array.isArray(raw.spotDurations)) {
+    for (const [k, v] of Object.entries(raw.spotDurations)) {
+      const clean = sanitizeSpotDuration(v);
+      if (k.trim() && clean !== null) spotDurations[k.trim()] = clean;
+    }
+  }
+
   const manualNowSpotId =
     typeof raw.manualNowSpotId === 'string' && raw.manualNowSpotId.trim() ? raw.manualNowSpotId.trim() : null;
 
@@ -8181,6 +8226,7 @@ function normalizeState(raw, tripData) {
     daySpotOrders,
     dayTimeOffsets,
     spotTimeOffsets,
+    spotDurations,
     customAddedSpots,
     completedSpotIds: toStringArray(raw.completedSpotIds),
     spotCompletedAt,
@@ -13035,6 +13081,7 @@ export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalStat
   if (cats.has('schedule')) {
     merged.transitSelections = { ...(remote.transitSelections || {}), ...(local.transitSelections || {}) };
     merged.planBSelections = { ...(remote.planBSelections || {}), ...(local.planBSelections || {}) };
+    merged.spotDurations = { ...(remote.spotDurations || {}), ...(local.spotDurations || {}) };
     merged.spotTimeOffsets = { ...(remote.spotTimeOffsets || {}), ...(local.spotTimeOffsets || {}) };
   }
 
