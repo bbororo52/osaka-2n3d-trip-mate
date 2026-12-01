@@ -309,6 +309,7 @@ let recentTimeShiftTimer = null;
 let taxFreeAmountInput = '5500';
 let taxFreeRate = 10;
 let activeDrag = null;
+let rowPress = null;
 let pendingResetScope = null;
 let resetModalBackedUp = false;
 let daySwipeState = null;
@@ -920,7 +921,7 @@ function applyRemoteSyncedState(remote, { isInitialConnect = false } = {}) {
       profiles: saveResult.profiles,
     };
   }
-  render();
+  renderInBackground();
   if (vjwModalOpen) {
     renderVjwQrModal();
   }
@@ -1522,7 +1523,7 @@ async function hydrateActiveProfileAttachments() {
   }
   if (!hasFatalRenderError) {
     if (state?.activeTab === 'flight' || state?.activeTab === 'schedule' || imageViewerSlot) {
-      render();
+      renderInBackground();
     } else if (vjwModalOpen) {
       renderVjwQrModal();
     }
@@ -2184,7 +2185,7 @@ function clearRecentTimeShifts({ rerender = false } = {}) {
   recentTimeShifts = {};
   recentTimeShiftDayId = null;
   if (rerender && hadShifts) {
-    render();
+    renderInBackground();
   }
 }
 
@@ -3165,11 +3166,11 @@ async function fetchOsakaLiveWeather() {
       status: 'error',
       errorMessage: '오프라인 상태여서 12월 평년 기온 기준으로 표시합니다.',
     };
-    render();
+    renderInBackground();
     return;
   }
   weatherUiState = { ...weatherUiState, status: 'loading', errorMessage: '' };
-  render();
+  renderInBackground();
 
   const coords = getActiveTripData()?.decemberWeatherGuide?.coords || { lat: 34.6937, lng: 135.5023 };
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(coords.lat)}&longitude=${encodeURIComponent(coords.lng)}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,weather_code&timezone=Asia%2FTokyo&forecast_days=3`;
@@ -3210,7 +3211,7 @@ async function fetchOsakaLiveWeather() {
       errorMessage: '실시간 예보를 불러오지 못해 12월 평년 데이터로 안내합니다.',
     };
   }
-  render();
+  renderInBackground();
 }
 
 function readGpsAutoPref() {
@@ -4497,7 +4498,7 @@ function renderScheduleTab(summary) {
       : '';
 
     return `
-      <div class="timeline-item" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}">
+      <div class="timeline-item" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" data-row-name="${escapeHtml(r.name)}" data-row-custom="${r.isCustomAdded ? '1' : ''}" data-row-skipped="${r.skipped ? '1' : ''}">
         <article class="${cardClass} is-magazine" id="spot-card-${escapeHtml(r.id)}">
           ${spotMediaHtml}
           <div class="spot-head">
@@ -5235,7 +5236,7 @@ function renderShoppingSection(rate) {
             const rowsHtml = st.items
               .map(
                 (item) => `
-                <div class="shopping-item-row ${item.purchased ? 'is-purchased' : ''}" data-shopping-id="${escapeHtml(item.id)}">
+                <div class="shopping-item-row ${item.purchased ? 'is-purchased' : ''}" data-shopping-id="${escapeHtml(item.id)}" data-row-name="${escapeHtml(item.name)}">
                   <label class="checkbox-inline" style="flex:1;min-width:0;">
                     <input type="checkbox" data-action="toggle-shopping-item" data-shopping-id="${escapeHtml(item.id)}" ${item.purchased ? 'checked' : ''} />
                     <span class="shopping-item-name">${escapeHtml(item.name)} ×${item.qty}</span>
@@ -5556,7 +5557,7 @@ function renderBudgetTab(summary) {
             exchangeRate: state.settings.exchangeRate,
           });
           return `
-            <div class="list-item expense-item-card">
+            <div class="list-item expense-item-card" data-expense-id="${escapeHtml(item.id)}" data-row-name="${escapeHtml(item.label)}">
               <div>
                 <div class="input-row" style="gap:6px;flex-wrap:wrap;">
                   <strong>${escapeHtml(item.label)}</strong>
@@ -7531,7 +7532,7 @@ function renderLockerMemosSection() {
             const isRevealed = revealedLockerPins.has(item.id);
             const pinDisplay = item.pin ? (isRevealed ? item.pin : '••••') : '비밀번호 없음';
             return `
-              <div class="locker-item" data-locker-id="${escapeHtml(item.id)}">
+              <div class="locker-item" data-locker-id="${escapeHtml(item.id)}" data-row-name="${escapeHtml(item.location || '코인라커')}">
                 <div class="input-row" style="justify-content:space-between;align-items:center;">
                   <strong>🔐 ${escapeHtml(item.location || '코인라커')} ${item.number ? `· #${escapeHtml(item.number)}` : ''}</strong>
                   <div class="input-row">
@@ -9326,7 +9327,7 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
       arrivalWatchStatusText = '🟢 도착 감지 중 (앱이 열려 있는 동안 반경 120m 자동 확인)';
     }
   }
-  render();
+  renderInBackground();
 }
 
 function stopArrivalWatch({ silent = false, persistOff = false } = {}) {
@@ -9386,7 +9387,7 @@ async function startArrivalWatch({ silent = false, isAuto = false, requestNotifi
   stopArrivalWatch({ silent: true });
   arrivalWatchEnabled = true;
   arrivalWatchStatusText = '🟢 도착 감지 시작 중... (실외 GPS 신호 수신 대기)';
-  render();
+  renderInBackground();
 
   arrivalWatchId = navigator.geolocation.watchPosition(
     (pos) => handleGpsPositionUpdate(pos, { fromWatch: true }),
@@ -9397,7 +9398,7 @@ async function startArrivalWatch({ silent = false, isAuto = false, requestNotifi
           : 'GPS 신호를 받아오지 못해 도착 감지를 일시 중지했습니다.';
       stopArrivalWatch({ silent: true });
       gpsState = { ...gpsState, status: 'error', error: msg };
-      render();
+      renderInBackground();
       if (!silent || (err && err.code === 1)) {
         showToast(msg);
       }
@@ -9843,6 +9844,30 @@ function captureInteractionAnchor(sourceEl) {
     return `form[data-form="${escapeSelectorValue(formEl.dataset.form)}"]`;
   }
   return null;
+}
+
+// 글자를 입력하거나 길게 누르는 중에 화면을 다시 그리면 키보드가 내려가고 누르기가 끊긴다
+function isRenderUnsafeNow() {
+  if (activeDrag || rowPress) return true;
+  const el = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!el) return false;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+  return el.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|file|range)$/.test(el.type);
+}
+
+let backgroundRenderTimer = null;
+
+// 위치·동기화·날씨처럼 사용자가 누르지 않은 갱신용. 입력이 끝날 때까지 미룬다.
+function renderInBackground() {
+  if (!isRenderUnsafeNow()) {
+    render();
+    return;
+  }
+  if (backgroundRenderTimer !== null) return;
+  backgroundRenderTimer = setTimeout(() => {
+    backgroundRenderTimer = null;
+    renderInBackground();
+  }, 500);
 }
 
 function render() {
@@ -14079,7 +14104,96 @@ function updateDropTargetFromPointer(clientY) {
   }
 }
 
+const ROW_PRESS_MS = 550;
+let rowMenuEl = null;
+let suppressClickAfterPress = false;
+
+// 길게 누른 줄에서 할 수 있는 일. 실제 동작은 기존 버튼의 data-action을 그대로 쓴다.
+function buildRowMenuItems(rowEl) {
+  const d = rowEl.dataset;
+  if (rowEl.matches('.timeline-item')) {
+    const spot = `data-spot-id="${escapeHtml(d.spotId)}"`;
+    const items = [`<button type="button" class="btn btn-soft" data-action="open-planb" ${spot}>✏️ 수정</button>`];
+    items.push(
+      d.rowCustom
+        ? `<button type="button" class="btn btn-danger" data-action="delete-custom-spot" data-day-id="${escapeHtml(d.dayId)}" ${spot}>🗑️ 삭제</button>`
+        : `<button type="button" class="btn ${d.rowSkipped ? 'btn-matcha' : 'btn-danger'}" data-action="toggle-skip" ${spot}>${d.rowSkipped ? '↺ 일정 복구' : '🗑️ 일정에서 빼기'}</button>`,
+    );
+    return items;
+  }
+  if (rowEl.matches('.expense-item-card')) {
+    const id = `data-expense-id="${escapeHtml(d.expenseId)}"`;
+    return [
+      `<button type="button" class="btn btn-soft" data-action="edit-extra-expense" ${id}>✏️ 수정</button>`,
+      `<button type="button" class="btn btn-danger" data-action="remove-extra-expense" ${id}>🗑️ 삭제</button>`,
+    ];
+  }
+  return rowEl.matches('.shopping-item-row')
+    ? [`<button type="button" class="btn btn-danger" data-action="remove-shopping-item" data-shopping-id="${escapeHtml(d.shoppingId)}">🗑️ 삭제</button>`]
+    : [`<button type="button" class="btn btn-danger" data-action="remove-locker-memo" data-locker-id="${escapeHtml(d.lockerId)}">🗑️ 삭제</button>`];
+}
+
+function openRowMenu(rowEl) {
+  if (!rowMenuEl) {
+    rowMenuEl = document.createElement('dialog');
+    rowMenuEl.className = 'row-menu';
+    // 버튼의 동작은 document의 클릭 처리로 넘어가므로 여기서는 닫기만 한다
+    rowMenuEl.addEventListener('click', (event) => {
+      if (event.target === rowMenuEl || event.target.closest('button')) rowMenuEl.close();
+    });
+    document.body.appendChild(rowMenuEl);
+  }
+  rowMenuEl.setAttribute('aria-label', `${rowEl.dataset.rowName} 수정·삭제`);
+  rowMenuEl.innerHTML = `<div class="row-menu-body"><strong>${escapeHtml(rowEl.dataset.rowName)}</strong>${buildRowMenuItems(rowEl).join('')}<button type="button" class="btn btn-ghost">취소</button></div>`;
+  if (!rowMenuEl.open) rowMenuEl.showModal();
+}
+
+function cancelRowPress() {
+  if (!rowPress) return;
+  clearTimeout(rowPress.timer);
+  rowPress = null;
+}
+
 if (typeof document !== 'undefined') {
+  // 입력칸(붙여넣기)과 SOS 주소(직접 복사)만 기본 메뉴를 남긴다
+  document.addEventListener('contextmenu', (event) => {
+    if (!event.target.closest?.('input, textarea, .sos-jp-addr')) event.preventDefault();
+  });
+
+  document.addEventListener('pointerdown', (event) => {
+    suppressClickAfterPress = false;
+    cancelRowPress();
+    if (!event.isPrimary || event.button !== 0) return;
+    if (event.target.closest('input, textarea, select, .spot-drag-handle')) return;
+    const rowEl = event.target.closest('.timeline-item, .expense-item-card, .shopping-item-row, .locker-item');
+    if (!rowEl) return;
+    rowPress = {
+      x: event.clientX,
+      y: event.clientY,
+      timer: setTimeout(() => {
+        rowPress = null;
+        suppressClickAfterPress = true;
+        openRowMenu(rowEl);
+      }, ROW_PRESS_MS),
+    };
+  });
+  document.addEventListener('pointermove', (event) => {
+    if (rowPress && Math.hypot(event.clientX - rowPress.x, event.clientY - rowPress.y) > 10) cancelRowPress();
+  });
+  document.addEventListener('pointerup', cancelRowPress);
+  document.addEventListener('pointercancel', cancelRowPress);
+  // 길게 누른 손가락을 뗄 때 생기는 클릭이 카드나 메뉴를 누르지 않게 한다 (키보드 클릭은 detail이 0)
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!suppressClickAfterPress || event.detail === 0) return;
+      suppressClickAfterPress = false;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    true,
+  );
+
   document.addEventListener('pointerdown', (event) => {
     const handle = event.target.closest('.spot-drag-handle[data-drag-handle="true"]');
     if (!handle) return;
@@ -14195,7 +14309,7 @@ if (typeof window !== 'undefined') {
 
   window.addEventListener('online', () => {
     isOffline = false;
-    render();
+    renderInBackground();
     showToast('네트워크가 다시 연결되었습니다.');
     if (activeSyncRoomCode && offlineSyncQueue.getPendingCount(activeSyncRoomCode) > 0) {
       flushOfflineQueueToSyncRoom({ showFeedback: true });
@@ -14206,7 +14320,7 @@ if (typeof window !== 'undefined') {
 
   window.addEventListener('offline', () => {
     isOffline = true;
-    render();
+    renderInBackground();
     showToast('오프라인 상태입니다. 저장된 일정은 계속 사용하며 지도 클릭 시 주소가 자동 복사됩니다.');
   });
 
@@ -14262,7 +14376,7 @@ if (typeof window !== 'undefined') {
       .then((reg) => {
         swRegistration = reg;
         isSwReady = true;
-        render();
+        renderInBackground();
         if (reg && typeof reg.update === 'function') {
           reg.update().catch(() => {});
         }
@@ -14276,6 +14390,7 @@ if (typeof window !== 'undefined') {
     if (
       hasFatalRenderError ||
       activeDrag ||
+      rowPress ||
       imageViewerSlot ||
       pendingArrivalSpot ||
       pendingResetScope ||

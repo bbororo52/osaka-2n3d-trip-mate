@@ -6452,3 +6452,40 @@ img.magazine-photo-img {
   min-height: 44px;
   flex-shrink: 0;
 }
+
+/* 길게 눌러도 브라우저 선택·미리보기 메뉴가 뜨지 않게 함. 입력칸과 SOS 주소는 예외 */
+body {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sos-jp-addr {
+  -webkit-user-select: all;
+  -webkit-touch-callout: default;
+}
+
+.row-menu {
+  width: min(320px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: inherit;
+}
+
+.row-menu::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.row-menu-body {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+}

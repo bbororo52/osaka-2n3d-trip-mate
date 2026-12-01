@@ -1634,6 +1634,7 @@ function matchesPlaceSearchQuery(item, rawQuery = '') {
     item.highlight,
     item.area,
     item.mapQuery,
+    item.searchText,
     item.tip,
   ]
     .filter(Boolean)
