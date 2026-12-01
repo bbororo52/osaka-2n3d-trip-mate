@@ -2193,8 +2193,8 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|asian|9866|9887|餃子の一品居 梅田ビル3||교자|기타신치|北新地||||no biru3 교자노잇핀쿄메다비루3 gyouzanoippinkyoumedabiru3 gyozanoippinkyomedabiru3
 5|curry|4668|11164|ゼッテリア あべのアポロビル店|젯테리아|음식점|텐노지|天王寺||||zetteria abenoaporobiru 젯테리아아베노아포로비루텐 zetteriaabenoaporobiruten
 3|curry|8727|11660|LEON||이탈리안|덴마바시|天満橋
-4|curry|9632|10157|宇奈とと 梅田店|우나토토|일식·식당|오에바시|大江橋|11:00-22:00|||unatoto toto 토토메다텐 totoumedaten totomedaten
-0|sushi|8467|10253|宇奈とと新橋（鰻丼）||해산물|혼마치|本町||||toto 토토신바시(우나기돈부리) totoshinbashi unagidonburi
+4|curry|9632|10157|宇奈とと 梅田店|우나토토|장어|오에바시|大江橋|11:00-22:00|||unatoto toto 토토메다텐 totoumedaten totomedaten
+0|sushi|8467|10253|宇奈とと新橋（鰻丼）||장어|혼마치|本町||||toto 토토신바시(우나기돈부리) totoshinbashi unagidonburi
 4|izakaya|9647|9526|沖縄居酒屋ハイサイ|오키나와이자카야하이사이|이자카야|기타신치|北新地|17:30-24:00|||haisai okinawaizakayahaisai
 3|meat|8352|11632|焼肉 しお屋|야키니쿠 시오야|야키니쿠|다니마치욘초메|谷町四丁目||||shio yakinikushioya
 3|cafe|8526|11561|カフェ メルカード|카페 메루카도|카페·간식|다니마치욘초메|谷町四丁目||||kafe merukado
@@ -2612,7 +2612,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|curry|9906|9838|豚々亭||음식점|기타신치|北新地||||부타々친 buta chin
 4|izakaya|9863|9842|居酒屋 平田||이자카야|기타신치|北新地||||이자카야히라타 izakayahirata
 4|curry|10592|9767|赤のれん|아카노렌|일식·식당|우메다|大阪梅田||||akanoren noren
-4|sushi|10432|9694|うなぎの中庄|우나기 노 나카쇼|해산물|우메다|梅田||||unagi no nakasho unagino 우나기노나카쇼우
+4|sushi|10432|9694|うなぎの中庄|우나기 노 나카쇼|장어|우메다|梅田||||unagi no nakasho unagino 우나기노나카쇼우
 1|cafe|6590|10085|Cafe The Plant Room||카페·간식|난바|なんば||||카페
 1|cafe|6590|10094|英國屋||카페·간식|난바|なんば|||d|에이쿠니야 eikuniya
 1|meat|6664|10337|力丸 千日前店||야키니쿠|닛폰바시|近鉄日本橋||||kabs800 리키마루센니치마에텐 rikimarusennichimaeten
@@ -2631,7 +2631,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|izakaya|10254|10107|横綱 東通り店||이자카야|히가시우메다|東梅田||||4527 요코즈나히가시도오리텐 yokozunahigashidooriten yokozunahigashidoriten
 4|izakaya|10305|10204|いっとく|잇토쿠|이자카야|히가시우메다|東梅田|||d|ittoku
 4|curry|10467|9500|Søsh The Market Bar||음식점|우메다|梅田||||바
-2|sushi|6679|10513|大阪うなぎぐみ|오사카우나기구미|해산물|닛폰바시|近鉄日本橋||||osaka unagi gumi unagigumi 오오사카우나기구미 oosakaunagigumi
+2|sushi|6679|10513|大阪うなぎぐみ|오사카우나기구미|장어|닛폰바시|近鉄日本橋||||osaka unagi gumi unagigumi 오오사카우나기구미 oosakaunagigumi
 0|curry|7230|9804|アイスドッグ|아이스돗구|음식점|요쓰바시|四ツ橋||||ice dog aisudoggu
 4|ramen|10348|9840|しんきょう Part 1|신쿄 Part 1|면 요리|우메다|梅田||||shinkyou part 1 shinkyopart1
 4|curry|10528|9419|Motta Porteno||양식|오사카|大阪||||caminoco 못타
@@ -3164,7 +3164,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|ramen|10855|9657|中華ラーメン平和||라멘|나카쓰|中津||||ramen 추카라멘헤이와 chuukaramenheiwa chukaramenheiwa
 4|izakaya|10829|9708|茶屋町 まぐろや||이자카야|나카쓰|中津||||maguroya 차야마치마구로야 chayamachimaguroya
 3|okonomi|8802|11701|鉄板食房 かぶんす||오코노미·철판|덴마바시|天満橋||||kabunsu 텟판쇼쿠보카분스 teppanshokuboukabunsu teppanshokubokabunsu
-3|sushi|8896|11706|うなぎ 伊賀喜||해산물|덴마바시|天満橋||||unagi 우나기이가키 unagiigaki
+3|sushi|8896|11706|うなぎ 伊賀喜||장어|덴마바시|天満橋||||unagi 우나기이가키 unagiigaki
 0|meat|7682|9641|富久重ホルモン||야키니쿠|니시오하시|西大橋||||horumon 후쿠주호루몬 fukujuuhorumon fukujuhorumon
 0|curry|7846|9655|One's House||일식·식당|니시오하시|西大橋||||오네 하우스
 4|curry|9741|10824|ミスターパピー|미스타파피|음식점|미나미모리마치|南森町||||misutapapi
@@ -3360,7 +3360,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 5|curry|4819|10773|咲璽季～素食|사이지키 VEGAN|음식점|도부쓰엔마에|動物園前||||saijiki vegan saijiki syojin 사키키~모토쇼쿠 sakiki motoshoku
 2|izakaya|6543|10371|串かつ ひょうたん 本店|쿠시카츠 효탄 본점|쿠시카츠|닛폰바시|近鉄日本橋||||kushikatsu hyotan kushi hyoutan katsu hyoutan 쿠시카츠효탄혼텐 kushikatsuhyoutanhonten kushikatsuhyotanhonten
 2|sushi|6564|10693|まぐろのエン時||해산물|닛폰바시|日本橋||||grocery store 901 maguronoen 마구로노엔토키 maguronoentoki
-2|sushi|6527|10672|うなぎ高木水産||해산물|닛폰바시|日本橋||||unagi 우나기타카기스이산 unagitakagisuisan
+2|sushi|6527|10672|うなぎ高木水産||장어|닛폰바시|日本橋||||unagi 우나기타카기스이산 unagitakagisuisan
 2|okonomi|6670|10818|まるたこ|마루타코|타코야키|닛폰바시|日本橋||||takoyaki stand 781 marutako
 0|curry|8065|10919|めん房 ごえ門|Membo 고에몬|일식·식당|사카이스지혼마치|堺筋本町||||membo goemon men goe 멘보고에몬 menbougoemon menbogoemon
 2|cafe|6732|10590|日本橋珈琲店|닛폰바시커피점|카페·간식|닛폰바시|近鉄日本橋|07:00-19:00|||nipponbashi cafe 니혼바시코히텐 nihonbashikohiten
@@ -3535,7 +3535,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|sushi|9611|9667|マグシェ|마구셰|해산물|기타신치|北新地||||magche savor japanese restaurant magushe
 4|curry|10934|10183|サント★ロペ|산토★로페|카레|나카자키초|中崎町||||saint tropez tropez diner santo rope
 4|ramen|10931|10222|季節の鍋 縁|에니시|면 요리|나카자키초|中崎町||||enishi 키세츠노나베엔 kisetsunonabeen
-4|sushi|9965|10063|鰻の成瀬 お初天神店||해산물|히가시우메다|東梅田|11:00-14:00,17:00-20:00|||unagi naruse 우나기노나루세오하츠텐진텐 unaginonaruseohatsutenjinten
+4|sushi|9965|10063|鰻の成瀬 お初天神店||장어|히가시우메다|東梅田|11:00-14:00,17:00-20:00|||unagi naruse 우나기노나루세오하츠텐진텐 unaginonaruseohatsutenjinten
 4|izakaya|9910|9620|今井きしょう||이자카야|니시우메다|西梅田||||kishou 이마이키쇼우 imaikishou imaikisho
 4|izakaya|9905|9673|Sherlock Holmes||이자카야|기타신치|北新地
 4|ramen|10551|9800|若菜そば||소바|우메다|大阪梅田||||soba 와카나소바 wakanasoba
@@ -4390,7 +4390,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|izakaya|9612|9530|和ダイニングゆめ咲小町||이자카야|와타나베바시|渡辺橋||||daininguyume 카즈다이닌구유메사키코마치 kazudaininguyumesakikomachi
 4|curry|9819|9361|brasserie boo||음식점|니시우메다|西梅田||||보오
 4|izakaya|9787|9262|さかなやいぬい|사카나야이누이|이자카야|니시우메다|西梅田||||sakanayainui
-4|curry|10267|9169|うな富士||일식·식당|오사카|大阪||||una 우나후지 unafuji
+4|curry|10267|9169|うな富士||장어|오사카|大阪||||una 우나후지 unafuji
 1|curry|6024|9727|Adlon French Tacos||프렌치|다이코쿠초|大国町
 4|izakaya|9795|9474|立ち食い酒場金八っつぁん||이자카야|니시우메다|西梅田||||chi i ttsan 타치구이사카바킨핫츠안 tachiguisakabakinhattsan
 4|cafe|10106|10557|#grid.||카페·간식|히가시우메다|東梅田|12:00-21:00
@@ -4472,7 +4472,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 2|izakaya|6612|10315|口八町 千日前店||이자카야|닛폰바시|近鉄日本橋||||쿠치하치마치센니치마에텐 kuchihachimachisennichimaeten
 2|meat|6565|10380|つなぐ|츠나구|야키니쿠|닛폰바시|近鉄日本橋||||tsunagu
 2|curry|6580|10348|Bloom Field DINING||음식점|닛폰바시|近鉄日本橋|07:00-10:00|||다이닝
-2|sushi|6596|10376|うなぎ四代目菊川||해산물|닛폰바시|近鉄日本橋|11:00-15:00,17:00-22:00|||unagi 우나기욘다이메키쿠카와 unagiyondaimekikukawa
+2|sushi|6596|10376|うなぎ四代目菊川||장어|닛폰바시|近鉄日本橋|11:00-15:00,17:00-22:00|||unagi 우나기욘다이메키쿠카와 unagiyondaimekikukawa
 2|curry|6585|10382|ALEGRIA||음식점|닛폰바시|近鉄日本橋
 2|curry|6578|10382|しゃぶ輝||음식점|닛폰바시|近鉄日本橋||||shabu 샤부테루 shabuteru
 2|curry|6567|10380|ひらやま|히라야마|일식·식당|닛폰바시|近鉄日本橋|17:00-22:30|||hirayama
@@ -4560,7 +4560,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 1|curry|6824|10232|とらちゃん|토라찬|음식점|난바|なんば||||torachan
 2|sushi|6844|10635|ふぐ鍋屋||해산물|닛폰바시|日本橋||||fugu 후구나베야 fugunabeya
 1|izakaya|6802|10167|新世界日本一の串かつ横綱||쿠시카츠|난바|なんば||||no katsu 신세카이닛폰이치노쿠시카츠요코즈나 shinsekainipponichinokushikatsuyokozuna
-1|sushi|6814|10247|法善寺山かづ|호젠지 야마카즈|해산물|난바|なんば||||hozenji yamakazu hozenjiyamakazu kazu 호젠지산카즈 houzenjisankazu hozenjisankazu
+1|sushi|6814|10247|法善寺山かづ|호젠지 야마카즈|장어|난바|なんば||||hozenji yamakazu hozenjiyamakazu kazu 호젠지산카즈 houzenjisankazu hozenjisankazu
 1|izakaya|6808|10214|さかな屋さんの 居酒屋さん|사카나야산노 이자카야산|이자카야|난바|なんば||||sakana sanno san sakanayasannoizakayasan
 1|cafe|6856|10289|TokiToki 道頓堀店|TokiToki 도톤보리점|카페·간식|닛폰바시|近鉄日本橋|12:00-20:00|||tokitokiescape TokiToki도톤보리텐 tokitokidoutonboriten tokitokidotonboriten
 1|izakaya|6885|10307|新世界串カツだるま|신세카이쿠시카츠다루마|쿠시카츠|닛폰바시|近鉄日本橋|11:30-22:30|||kushikatsu daruma katsudaruma shinsekaikushikatsudaruma
@@ -5170,7 +5170,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 3|sushi|9574|11172|鮨処利久||스시|오사카텐만구|大阪天満宮||||스시토코로토시히사 sushitokorotoshihisa
 3|curry|9590|11170|一富士||음식점|오사카텐만구|大阪天満宮|||d|이치후지 ichifuji
 3|sushi|9617|11170|とっつぁん|톳츠안|해산물|오사카텐만구|大阪天満宮|||d|tottsan
-3|sushi|9686|11166|宇奈とと 南森町店||해산물|미나미모리마치|南森町|11:00-22:30|||토토미나미모리마치텐 totominamimorimachiten
+3|sushi|9686|11166|宇奈とと 南森町店||장어|미나미모리마치|南森町|11:00-22:30|||토토미나미모리마치텐 totominamimorimachiten
 3|izakaya|9730|11154|バルセロナ|바루세로나|이자카야|미나미모리마치|南森町||||baruserona
 2|curry|6648|11959|ケンタッキーフライドチキン|KFC|음식점|오사카우에혼마치|大阪上本町|10:00-22:00||d|kfc kentucky 켄터키 kfc kentakki furaidochikin 켄탓키후라이도치킨
 2|ramen|6582|11893|なか卯|나카우|우동|오사카우에혼마치|大阪上本町|||d|nakau nakau nakau
@@ -5767,7 +5767,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|cafe|9054|10353|コホロ|코호로|카페·간식|요도야바시|淀屋橋||||kohoro
 4|ramen|9900|8564|まんかい|만카이|라멘|후쿠시마|福島|11:00-23:00||d|mankai
 0|izakaya|8909|10374|てんぷら米蔵酒場||이자카야|기타하마|北浜||||텐푸라요네조사카바 tenpurayonezousakaba tenpurayonezosakaba
-3|curry|9003|10376|柴|혼케 시바토 우나기|음식점|기타하마|北浜||||honke shibato unagi
+3|curry|9003|10376|柴|혼케 시바토 우나기|장어|기타하마|北浜||||honke shibato unagi
 0|curry|8909|10324|よし田||음식점|요도야바시|淀屋橋||||요시타 yoshita
 3|asian|8969|10473|クワンチャイ|쿠완차이|아시안|기타하마|北浜||||kuwanchai
 4|ramen|9632|8776|ムタヒロ|무타히로|라멘|후쿠시마|福島||||mutahiro
@@ -5817,7 +5817,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 5|izakaya|4665|12956|テッパンツバル|텟판츠바루|이자카야|데라다초|寺田町||||teppantsubaru
 4|cafe|10129|9607|ハーブス|하부스|카페·간식|우메다|大阪梅田||||harbs habusu
 4|cafe|10979|11134|星乃珈琲店 天神橋六丁目店|호시노 커피|카페·간식|덴마|天満||||hoshino coffee 호시노코히텐텐진바시로쿠초메텐 hoshinokohitentenjinbashirokuchoumeten hoshinokohitentenjinbashirokuchometen
-4|sushi|10778|11135|炭焼きうなぎの魚伊 天五店|스미야키 우나기|해산물|덴마|天満||||sumiyaki-unagi 스미야키우나기노사카나이텐고텐 sumiyakiunaginosakanaitengoten
+4|sushi|10778|11135|炭焼きうなぎの魚伊 天五店|스미야키 우나기|장어|덴마|天満||||sumiyaki-unagi 스미야키우나기노사카나이텐고텐 sumiyakiunaginosakanaitengoten
 3|curry|10886|12383|石窯和ピザ&お酒 covo||이탈리안|덴마|天満||||이시가마와피자&오사케covo ishigamawapiza osakecovo
 4|asian|11094|9332|チッチョ|칫초|아시안|나카쓰|中津||||chitcho
 4|curry|10961|9361|いこい食堂|이코이식당|일식·식당|나카쓰|中津||||이코이쇼쿠도우 ikoishokudou ikoishokudo
@@ -7502,7 +7502,7 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 4|meat|10093|8700|一獲||야키니쿠|후쿠시마|福島||||이치에 ichie
 4|ramen|9983|9934|丸亀製麺 大阪駅前第4ビル|마루가메 제면|면 요리|히가시우메다|東梅田||||marugame seimen marugame seimen 마루가메세이멘오오사카에키마에다이4비루 marugameseimenoosakaekimaedai4biru marugameseimenosakaekimaedai4biru
 3|izakaya|9551|12938|ニューツルマツ|뉴츠루마츠|이자카야|교바시|京橋||||nyutsurumatsu
-3|sushi|9557|12951|う頂天||해산물|교바시|京橋||||우이타다키텐 uitadakiten
+3|sushi|9557|12951|う頂天||장어|교바시|京橋||||우이타다키텐 uitadakiten
 3|izakaya|9568|12970|杉玉||이자카야|교바시|京橋||||스기타마 sugitama
 3|izakaya|9574|12982|エビスバー|에비스바|이자카야|교바시|京橋||||ebisuba
 4|cafe|10079|9603|ミスタードーナツ|미스터도넛|카페·간식|우메다|大阪梅田|||d2|mister donut mister donut 미스타도나츠 misutadonatsu
@@ -7893,7 +7893,16 @@ const EXTRA_FOOD_ROWS = `4|okonomi|10723|10562|どんたく|돈타쿠|오코노�
 3|curry|9593|13534|喜六||음식점|교바시|京橋||||키로쿠 kiroku
 3|izakaya|7307|14372|天竺||이자카야|다마쓰쿠리|玉造||||텐지쿠 tenjiku
 3|cafe|8965|13208|スターバックス 大阪城公園店|스타벅스|카페·간식|오사카조코엔|大阪城公園||||starbucks coffee starbucks 스타밧쿠스오오사카조코엔텐 sutabakkusuoosakajoukouenten sutabakkusuosakajokoenten
-3|cafe|8321|13177|スターバックス|스타벅스|카페·간식|모리노미야|森ノ宮|||d|starbucks coffee starbucks 스타밧쿠스 sutabakkusu`;
+3|cafe|8321|13177|スターバックス|스타벅스|카페·간식|모리노미야|森ノ宮|||d|starbucks coffee starbucks 스타밧쿠스 sutabakkusu
+0|sushi|7672|9664|鰻の成瀬 四ツ橋店|우나기노 나루세 요쓰바시점|장어|니시오하시|西大橋|11:00-15:00,17:00-20:00|||unagi naruse
+1|sushi|6941|10180|江戸焼うなぎ 菱富|에도야키 우나기 히시토미|장어|난바|なんば||||hishitomi
+1|sushi|6582|10117|うなぎの蒲の穂焼 いづも 難波|우나기 이즈모 난바|장어|난바|なんば|11:00-15:00,17:00-23:00|||izumo idumo
+0|sushi|7278|10256|鰻のなかしょう 心斎橋店|우나기노 나카쇼 신사이바시점|장어|신사이바시|心斎橋||||nakasho 나카쇼우
+1|sushi|6616|10027|江戸川 なんばウォーク店|에도가와 난바워크점|장어|난바|なんば|||a|edogawa
+4|sushi|10366|9471|ひつまぶし名古屋備長 グランフロント大阪店|히츠마부시 나고야 빈초 그랑프론트 오사카점|장어|오사카|大阪||||hitsumabushi bincho 비쵸
+4|sushi|10188|9634|出雲 ルクア大阪|이즈모 루쿠아 오사카|장어|오사카|大阪||||izumo lucua
+5|sushi|4645|11327|江戸川 あべのハルカスダイニング店|에도가와 아베노하루카스 다이닝점|장어|텐노지|天王寺||||edogawa harukas
+2|sushi|6587|11949|江戸川 近鉄上本町店|에도가와 긴테쓰 우에혼마치점|장어|오사카우에혼마치|大阪上本町||||edogawa uehommachi`;
 
 // 추가 맛집을 영어로도 찾게 하는 메뉴·역 이름 (화면에는 나오지 않음)
 const EXTRA_FOOD_KIND_EN = {
@@ -7902,7 +7911,7 @@ const EXTRA_FOOD_KIND_EN = {
   '오코노미·철판': 'okonomiyaki teppanyaki', 야키토리: 'yakitori', 양식: 'western', 교자: 'gyoza', 소바: 'soba', 스테이크: 'steak',
   스위츠: 'sweets', 타코야키: 'takoyaki', 돈카츠: 'tonkatsu', 한식: 'korean', '스테이크·철판': 'steak teppanyaki', 카페: 'cafe',
   프렌치: 'french', 빵: 'bakery', 버거: 'burger', 햄버거: 'burger', 오코노미야키: 'okonomiyaki', 텐푸라: 'tempura', 킷사텐: 'kissaten cafe',
-  피자: 'pizza', 장어: 'unagi', 규카츠: 'gyukatsu',
+  피자: 'pizza', 장어: 'unagi eel 장어덮밥 우나기 우나동 うなぎ 鰻', 규카츠: 'gyukatsu',
 };
 const EXTRA_FOOD_STATION_EN = {
   난바: 'namba nanba', 'JR난바': 'namba nanba', 닛폰바시: 'nippombashi nipponbashi', 우메다: 'umeda', 오사카: 'osaka', 히가시우메다: 'higashi-umeda umeda',
