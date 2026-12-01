@@ -11627,9 +11627,19 @@ export function getNearbyRecommendations(
         : 0
       : criteria.maxPerPersonJpy;
 
-  const context = resolveNearbyContext(tripData, state, { anchor: effectiveAnchor, userCoords, spotId, zone });
-  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const foodPool = tripData?.nearbyFoodPool && typeof tripData.nearbyFoodPool === 'object' ? tripData.nearbyFoodPool : {};
+  let context = resolveNearbyContext(tripData, state, { anchor: effectiveAnchor, userCoords, spotId, zone });
+  // 현재 일정 스팟이 공항처럼 맛집 풀이 없는 권역이면 거리를 늘려도 0개이므로 숙소 기준으로 전환한다.
+  const isPoolEmptyZone = !(Array.isArray(foodPool[context.zone]) && foodPool[context.zone].length > 0);
+  if (effectiveAnchor === 'destination' && !spotId && isPoolEmptyZone) {
+    const accContext = resolveNearbyContext(tripData, state, { anchor: 'accommodation', userCoords });
+    context = {
+      ...accContext,
+      anchorFallbackFrom: 'destination',
+      subtitle: `현재 일정(${context.zoneLabel})에는 주변 맛집이 없어 숙소 기준으로 표시 중 · ${accContext.subtitle}`,
+    };
+  }
+  const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const sightPool =
     tripData?.nearbySightseeingPool && typeof tripData.nearbySightseeingPool === 'object'
       ? tripData.nearbySightseeingPool
