@@ -5076,11 +5076,11 @@ function renderQuickOnboardingCard(summaryData) {
                 <input type="text" name="accAddress" class="input" placeholder="예: 난바, 우메다, 신주쿠, 하카타" value="${escapeHtml(acc.address || acc.area || '')}" />
               </label>
               <label class="field-label">
-                체크인 시각 (선택)
+                체크인 가능 시각 (선택)
                 <input type="text" name="accCheckIn" class="input" placeholder="예: 15:00" value="${escapeHtml(acc.checkIn || '')}" />
               </label>
               <label class="field-label">
-                체크아웃 시각 (선택)
+                체크아웃 마감 시각 (선택)
                 <input type="text" name="accCheckOut" class="input" placeholder="예: 11:00" value="${escapeHtml(acc.checkOut || '')}" />
               </label>
             </div>
@@ -7314,11 +7314,11 @@ function renderTransitPassComparisonCard(tripData, currentState) {
               <input type="text" name="address" class="input" placeholder="영문/일본어 주소 또는 호텔명" value="${escapeHtml(acc.address || '')}" />
             </label>
             <label class="field-label">
-              체크인 예정
+              체크인 가능 시각 (이 시각부터)
               <input type="text" name="checkIn" class="input" placeholder="예: 2026-12-08 16:00" value="${escapeHtml(acc.checkIn || '')}" />
             </label>
             <label class="field-label">
-              체크아웃 예정
+              체크아웃 마감 시각 (이 시각까지)
               <input type="text" name="checkOut" class="input" placeholder="예: 2026-12-10 10:00" value="${escapeHtml(acc.checkOut || '')}" />
             </label>
             <label class="field-label">
@@ -8620,7 +8620,15 @@ function renderPlanBSheet() {
           : ''
       }
       ${resolved.isUserTime ? `<button type="button" class="btn btn-sm btn-ghost" data-action="clear-spot-visit-time" data-spot-id="${escapeHtml(spot.id)}">자동 시각으로 되돌리기</button>` : ''}
-      <p class="small muted" style="margin:0;">${spot.isCustomAdded ? '정한 시각에 맞춰 순서도 자동으로 옮깁니다.' : '앞 일정에서 올 수 없는 시각이면 뒤로 밀립니다.'}</p>
+      <p class="small muted" style="margin:0;">${
+        resolved.flexTime === 'checkin'
+          ? `${resolved.flexLimit} 이후 아무 때나 됩니다. 정하지 않으면 도착·이동 시간에 맞춰 자동으로 바뀝니다.`
+          : resolved.flexTime === 'checkout'
+            ? `${resolved.flexLimit}까지 아무 때나 됩니다. 정하지 않으면 앞뒤 일정에 맞춰 자동으로 바뀝니다. 카드를 끌어 순서를 바꾸면 다른 곳에 들렀다 체크아웃할 수 있습니다.`
+            : spot.isCustomAdded
+              ? '정한 시각에 맞춰 순서도 자동으로 옮깁니다.'
+              : '앞 일정에서 올 수 없는 시각이면 뒤로 밀립니다.'
+      }</p>
     </section>
   `;
 

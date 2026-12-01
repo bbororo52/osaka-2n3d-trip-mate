@@ -2009,14 +2009,28 @@ function applyUserVisitTime(spot, state) {
   return { ...spot, time: min < 240 ? `${24 + Math.floor(min / 60)}:${clean.slice(3)}` : clean, _userTime: true };
 }
 
+// 체크아웃을 시작해야 하는 가장 늦은 시각. 숙소 마감과 공항 이동 중 빠른 쪽이다.
+function getCheckoutLimitMin(list, checkout) {
+  const leaving = list.find((s) => s.travelLeg === 'departure');
+  const leavingMin = leaving ? parseTimeToMinutes(leaving.time) : null;
+  if (leavingMin === null) return checkout.latestMin;
+  const rideMin = Number(checkout.transitOptions?.[0]?.durationMin) || 15;
+  return Math.min(checkout.latestMin, leavingMin - rideMin - TRAVEL_BUFFERS.leg - (Number(checkout.durationMin) || 20));
+}
+
 // 시각을 정한 일정은 더 늦은 일정 앞에, 안 정한 일정은 맨 뒤에 둔다. 공항 도착 앞과 공항 이동 뒤에는 넣지 않는다.
-function placeSpotByTime(list, spot) {
+function placeSpotByTime(list, spot, state = null) {
   const min = parseTimeToMinutes(spot.time);
+  const durationMin = getSpotDuration(state, spot.id) ?? (Number(spot.durationMin) || 60);
   const isArrival = (s) => s.travelLeg === 'arrival' || s.id === 'd1-airport';
   const isLeaving = (s) => s.travelLeg === 'departure' || s.deadlineType === 'airport' || s.id === 'd3-departure';
   const idx = list.findIndex((s) => {
     if (isArrival(s)) return false;
     if (isLeaving(s) && spot.zone !== 'airport') return true;
+    if (s.flexTime === 'checkout' && !s._userTime) {
+      const backMin = min === null ? null : min + durationMin + estimateZoneTransit(spot.zone, s.zone).minutes + TRAVEL_BUFFERS.leg;
+      return backMin !== null && backMin <= getCheckoutLimitMin(list, s);
+    }
     const other = parseTimeToMinutes(s.time);
     return min !== null && other !== null && other > min;
   });
@@ -2256,7 +2270,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const autoMin =
     scheduleOverride && Number.isFinite(scheduleOverride.autoMin) ? scheduleOverride.autoMin : baseMin;
   const autoTime = autoMin !== null ? formatMinutesToTime(autoMin) : spot.time || '';
-  const isAutoAdjusted = !completed && !skipped && autoMin !== null && baseMin !== null && autoMin !== baseMin;
+  const isFlexAuto = Boolean(spot.flexTime) && !spot._userTime;
+  const isAutoAdjusted = !completed && !skipped && !isFlexAuto && autoMin !== null && baseMin !== null && autoMin !== baseMin;
 
   const effectiveOffset = !completed && !skipped ? clampOffsetMinutes(rawOffset + spotOffsetMin) : 0;
   const effectiveMin = autoMin !== null ? autoMin + effectiveOffset : null;
@@ -2308,6 +2323,16 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
           detail: `${effectiveTime} 예상 (데드라인 ${activeDeadlineTime})`,
         });
       }
+    }
+    if (spot.flexTime === 'checkout' && effectiveMin > spot.latestMin) {
+      warnings.push({
+        spotId: spot.id,
+        spotName: c.activeName,
+        type: 'checkout-exceeded',
+        severity: 'danger',
+        label: '체크아웃 마감 초과',
+        detail: `${effectiveTime} 체크아웃 예상 (마감 ${formatMinutesToTime(spot.latestMin)})`,
+      });
     }
     if (c.activeCloseTime) {
       const closeMin = parseTimeToMinutes(c.activeCloseTime);
@@ -2389,6 +2414,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     id: spot.id,
     time: spot.time || autoTime || '',
     originalTime: spot.time || '',
+    flexTime: spot.flexTime || '',
+    flexLimit: spot.flexTime ? formatMinutesToTime(spot.flexTime === 'checkin' ? spot.notBeforeMin : spot.latestMin) : '',
     autoMin,
     autoTime,
     isAutoAdjusted,
@@ -2705,7 +2732,12 @@ export function getAccommodationMapQuery(acc) {
   return name || address;
 }
 
-function hydrateDynamicBookingSpot(spot, state) {
+// 숙소 예약에 시각을 적지 않았을 때 쓰는 일반적인 기준
+const HOTEL_CHECKIN_FROM = '15:00';
+const HOTEL_CHECKOUT_UNTIL = '11:00';
+
+// flex: 이동 시간을 계산하는 날이면 체크인·체크아웃을 고정하지 않고 앞뒤 일정에서 계산한다.
+function hydrateDynamicBookingSpot(spot, state, flex = false) {
   if (!spot || typeof spot !== 'object') return spot;
   const req = getSpotBookingRequirement(spot);
   if (!req) return spot;
@@ -2728,7 +2760,7 @@ function hydrateDynamicBookingSpot(spot, state) {
     : inferOsakaZoneFromText(`${clinicName} ${clinicArea} ${clinicAddress}`, spot.zone || 'shinsaibashi-horie');
 
   if (spot.id === 'd1-checkin') {
-    const checkInTime = extractTimeFromBookingText(acc.checkIn, spot.time || '18:00');
+    const checkInTime = extractTimeFromBookingText(acc.checkIn, flex ? HOTEL_CHECKIN_FROM : spot.time || '18:00');
     const zoneChanged = !isNonOsakaTemplate && accZoneInfo.zone !== (spot.zone || '');
     const zoneTransit = estimateZoneTransit('dotonbori-namba', accZoneInfo.zone);
     return {
@@ -2752,14 +2784,15 @@ function hydrateDynamicBookingSpot(spot, state) {
         hours: acc.checkIn ? `체크인 ${acc.checkIn}` : spot.details?.hours || '',
       },
       transitOptions: zoneChanged ? [] : spot.transitOptions,
-      ...(acc.checkIn ? { notBeforeMin: parseTimeToMinutes(checkInTime) ?? undefined } : {}),
+      ...(flex || acc.checkIn ? { notBeforeMin: parseTimeToMinutes(checkInTime) ?? undefined } : {}),
+      ...(flex ? { flexTime: 'checkin' } : {}),
       _bookingZoneChanged: zoneChanged,
       _bookingTimeChanged: checkInTime !== spot.time,
     };
   }
 
   if (spot.id === 'd3-checkout') {
-    const checkOutTime = extractTimeFromBookingText(acc.checkOut, spot.time || '09:00');
+    const checkOutTime = extractTimeFromBookingText(acc.checkOut, flex ? HOTEL_CHECKOUT_UNTIL : spot.time || '09:00');
     const zoneChanged = !isNonOsakaTemplate && accZoneInfo.zone !== (spot.zone || '');
     const toNambaTransit = estimateZoneTransit(accZoneInfo.zone, 'dotonbori-namba');
     return {
@@ -2779,6 +2812,7 @@ function hydrateDynamicBookingSpot(spot, state) {
         hours: acc.checkOut ? `체크아웃 ${acc.checkOut}` : spot.details?.hours || '',
       },
       transitOptions: zoneChanged ? [] : spot.transitOptions,
+      ...(flex ? { flexTime: 'checkout', latestMin: parseTimeToMinutes(checkOutTime) } : {}),
       _bookingZoneChanged: zoneChanged,
       _bookingTimeChanged: checkOutTime !== spot.time,
     };
@@ -3592,14 +3626,14 @@ export function resolveEffectiveTripData(tripData, state) {
 export function getDayAllSpots(day, state) {
   const baseSpots = (Array.isArray(day?.spots) ? day.spots : [])
     .filter((spot) => isBookingSpotEnabled(spot, state))
-    .map((spot) => applyUserVisitTime(hydrateDynamicBookingSpot(spot, state), state));
+    .map((spot) => applyUserVisitTime(hydrateDynamicBookingSpot(spot, state, Number(day?.legBufferMin) > 0), state));
   const dayId = day?.id;
   const addedSpots = dayId && Array.isArray(state?.customAddedSpots?.[dayId]) ? state.customAddedSpots[dayId] : [];
   if (addedSpots.length === 0) {
     return baseSpots;
   }
   const placed = [...baseSpots];
-  for (const spot of addedSpots) placeSpotByTime(placed, applyUserVisitTime(spot, state));
+  for (const spot of addedSpots) placeSpotByTime(placed, applyUserVisitTime(spot, state), state);
   return placed;
 }
 
@@ -3628,20 +3662,28 @@ export function getOrderedDaySpots(day, state) {
   for (const spot of rawSpots) {
     if (spot && spot.id && !seen.has(spot.id)) {
       seen.add(spot.id);
-      if (spot._userTime || spot.isCustomAdded) placeSpotByTime(ordered, spot);
+      if (spot._userTime || spot.isCustomAdded) placeSpotByTime(ordered, spot, state);
       else ordered.push(spot);
     }
   }
   return ordered;
 }
 
-export function evaluateDaySchedule(day, state, tripData = null) {
+export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = null) {
   const dayId = day?.id || 'day1';
   const dayIsoDate = resolveDayIsoDate(day, state, tripData);
   const offsetMin = clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0);
   const defaultAllSpots = getDayAllSpots(day, state);
   const orderedSpots = getOrderedDaySpots(day, state);
-  const firstBaseSpotMin = defaultAllSpots.length > 0 ? parseTimeToMinutes(defaultAllSpots[0].time) : null;
+  const firstBaseSpotMin = Number.isFinite(checkoutTry?.startMin)
+    ? checkoutTry.startMin
+    : defaultAllSpots.length > 0
+      ? parseTimeToMinutes(defaultAllSpots[0].time)
+      : null;
+  // 체크아웃 날 아침: 체크아웃 마감과 시각이 정해진 다음 일정에 늦는 만큼 시작을 앞당겨 다시 계산한다.
+  let flexStartMin = null;
+  let lateMin = 0;
+  let anchorSeen = !orderedSpots.some((s) => s.flexTime === 'checkout');
   const isCustomOrder = Boolean(Array.isArray(state?.daySpotOrders?.[dayId]) && state.daySpotOrders[dayId].length > 0);
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
   const rawSpotIndexById = new Map(
@@ -3754,6 +3796,14 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       continue;
     }
 
+    if (!anchorSeen && prevActive && prevActive.autoMin !== null && baseMin !== null) {
+      const arriveMin =
+        prevActive.autoMin + prevActive.durationMin + (leg ? leg.min : estimateZoneTransit(prevActive.zone, c.activeZone).minutes);
+      if (spot.flexTime === 'checkout' && !spot._userTime) lateMin = Math.max(lateMin, arriveMin - spot.latestMin);
+      else if (isFixedTime || spot._userTime) lateMin = Math.max(lateMin, arriveMin - baseMin);
+    }
+    if (isFixedTime || spot._userTime) anchorSeen = true;
+
     if (isFixedTime) {
       let nextTransit = spot.transitFromPrev;
       const zoneChanged = c.activeZone !== (spot.zone || '');
@@ -3830,7 +3880,19 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     let autoMin = baseMin;
     let nextTransit = spot.transitFromPrev || (spot.isCustomAdded ? '직접 추가한 일정' : '');
 
-    if (baseMin === null) {
+    const isFlex = Boolean(spot.flexTime) && !spot._userTime;
+    if (isFlex && prevActive && prevActive.autoMin !== null) {
+      // 앞 일정을 마치고 닿는 대로 한다. 체크인은 가능 시각 전이면 기다린다.
+      const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
+      const legMinutes = leg ? leg.min : isCustomTransit && activeTransit ? activeTransit.durationMin : transit.minutes;
+      const arriveMin = prevActive.autoMin + prevActive.durationMin + legMinutes;
+      const projected = Math.ceil(arriveMin / 5) * 5;
+      autoMin = spot.flexTime === 'checkin' ? Math.max(spot.notBeforeMin, projected) : projected;
+      nextTransit =
+        isCustomTransit && activeTransit ? formatTransitSummary(activeTransit) : segmentDirty ? `${prevActive.name} → ${transit.text} (자동 재연결)` : nextTransit;
+    } else if (isFlex) {
+      autoMin = spot.flexTime === 'checkout' && Number.isFinite(checkoutTry?.startMin) ? checkoutTry.startMin : baseMin;
+    } else if (baseMin === null) {
       if (prevActive && prevActive.autoMin !== null) {
         const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
         const legMinutes = leg
@@ -3895,6 +3957,8 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     }
     // 직접 정한 시각은 당기지 않는다. 앞 일정에서 올 수 없을 때만 뒤로 간다.
     if (spot._userTime) autoMin = prevActive ? Math.max(baseMin, autoMin) : baseMin;
+    if (spot.flexTime === 'checkin') autoMin = Math.max(autoMin, spot.notBeforeMin);
+    if (!anchorSeen && !prevActive) flexStartMin = autoMin;
     if (leg) nextTransit = `${prevActive.name} → ${formatLegText(leg)}`;
 
     const view = resolveSpotView(spot, state, dayId, tripData, {
@@ -3942,6 +4006,13 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       isFixedTime: false,
       resolvedIndex: resolvedSpots.length - 1,
     };
+  }
+
+  if (lateMin > 0 && flexStartMin !== null && (checkoutTry?.tries || 0) < 3) {
+    const startMin = Math.max(0, Math.floor((flexStartMin - lateMin) / 5) * 5);
+    if (startMin !== flexStartMin) {
+      return evaluateDaySchedule(day, state, tripData, { startMin, tries: (checkoutTry?.tries || 0) + 1 });
+    }
   }
 
   const warnings = [];
