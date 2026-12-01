@@ -4181,38 +4181,6 @@ function renderRainyModeBarAndPanelHtml(activeData, currentDay, summary = null) 
   `;
 }
 
-// 간편모드 일정 한 줄: 시각, 이름, 핵심 시각 한 줄. 누르면 이동수단과 단계가 펼쳐진다
-function renderSimpleSpotRow(r, day, isNow) {
-  const isOpen = openSpotDetails.has(r.id);
-  const lastStep = !r.completed ? r.travelSteps?.at(-1) : null;
-  // 괄호 설명과 '→ 숙소' 꼬리는 고급모드에서만 보여 준다
-  const line = lastStep ? `${lastStep.time} ${lastStep.label.split(' (')[0]}` : r.legSummary || r.area || '';
-  const name = r.travelSteps?.length ? r.name.split(' → ')[0] : r.name;
-  const transitHtml =
-    r.transitOptions?.length
-      ? `<div class="transit-option-bar" role="group" aria-label="이동 수단 선택">${r.transitOptions
-          .map(
-            (opt) =>
-              `<button type="button" class="transit-chip ${r.activeTransitId === opt.id ? 'is-active' : ''}" data-action="select-transit" data-spot-id="${escapeHtml(r.id)}" data-transit-id="${escapeHtml(opt.id)}" aria-pressed="${String(r.activeTransitId === opt.id)}">${escapeHtml(opt.icon || '🚶')} ${escapeHtml(opt.label)}</button>`,
-          )
-          .join('')}</div>`
-      : '';
-  return `
-    <div class="timeline-item simple-row ${isNow ? 'is-now' : ''} ${r.completed ? 'is-done' : ''}" id="spot-card-${escapeHtml(r.id)}" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(day.id)}" data-row-name="${escapeHtml(r.name)}" data-row-custom="${r.isCustomAdded ? '1' : ''}" data-row-skipped="${r.skipped ? '1' : ''}">
-      <div class="simple-row-main">
-        <button type="button" class="spot-summary-trigger" data-action="toggle-details" data-spot-id="${escapeHtml(r.id)}" aria-expanded="${String(isOpen)}">
-          <span class="simple-row-title"><strong class="spot-time">${escapeHtml(r.effectiveTime)}</strong> <span>${escapeHtml(name)}</span></span>
-          ${line ? `<span class="small muted">${escapeHtml(line)}</span>` : ''}
-        </button>
-        <a class="btn btn-sm btn-soft" href="${escapeHtml(r.mapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">지도</a>
-        <button type="button" class="btn btn-sm ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}" aria-label="${escapeHtml(r.name)} 완료" aria-pressed="${String(r.completed)}">✓</button>
-      </div>
-      ${r.warnings.length > 0 && !r.completed ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => w.label).join(' · '))}</div>` : ''}
-      ${isOpen ? `<div class="simple-row-more">${transitHtml}${renderTravelStepsHtml(r)}${r.note ? `<div class="small">📝 ${escapeHtml(r.note)}</div>` : ''}</div>` : ''}
-    </div>
-  `;
-}
-
 function renderScheduleTab(summary) {
   const nowMs = Date.now();
   const activeData = getActiveTripData();
@@ -4406,8 +4374,7 @@ function renderScheduleTab(summary) {
           <span class="spot-expand-hint" aria-hidden="true">${showRichSections ? '▲' : '▾'}</span>
         </div>
         <p class="spot-summary-line">${escapeHtml(compactSummaryLine)}</p>
-        ${r.legSummary ? `<p class="spot-summary-line">🕒 ${escapeHtml(r.legSummary)}</p>` : ''}
-        ${renderTravelStepsHtml(r)}
+        ${isSimpleMode() ? '' : `${r.legSummary ? `<p class="spot-summary-line">🕒 ${escapeHtml(r.legSummary)}</p>` : ''}${renderTravelStepsHtml(r)}`}
       </button>
     `;
 
@@ -5226,7 +5193,7 @@ function renderQuickOnboardingCard(summaryData) {
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
         <summary>🗓️ 전체 일정</summary>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
-        ${dayEval.spots.filter((r) => !r.skipped).map((r) => renderSimpleSpotRow(r, currentDay, nowInfo?.spot.id === r.id)).join('')}
+        <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${dayEval.spots.filter((r) => !r.skipped).map(renderSpotCardItem).join('')}</section>
         ${customSpotAddHtml}
         ${skippedRowsHtml}
       </details>
@@ -14410,8 +14377,39 @@ if (initialHashTab) {
 }
 syncHashToTab(state.activeTab, state.activeDayId);
 
+// 드래그하는 동안 손가락을 따라다니는 반투명 카드 복제본. 원래 카드는 자리 표시로 흐리게 남는다
+let dragGhostEl = null;
+let dragGhostOffsetY = 0;
+
+function removeDragGhost() {
+  dragGhostEl?.remove();
+  dragGhostEl = null;
+}
+
+function createDragGhost(itemEl, clientY) {
+  removeDragGhost();
+  const rect = itemEl.getBoundingClientRect();
+  const ghost = itemEl.cloneNode(true);
+  ghost.classList.remove('is-dragging');
+  ghost.classList.add('drag-ghost');
+  ghost.removeAttribute('data-spot-id');
+  ghost.setAttribute('aria-hidden', 'true');
+  for (const el of ghost.querySelectorAll('[id]')) el.removeAttribute('id');
+  ghost.style.width = `${rect.width}px`;
+  ghost.style.left = `${rect.left}px`;
+  ghost.style.top = `${rect.top}px`;
+  document.body.appendChild(ghost);
+  dragGhostEl = ghost;
+  dragGhostOffsetY = clientY - rect.top;
+}
+
+function moveDragGhost(clientY) {
+  if (dragGhostEl) dragGhostEl.style.top = `${clientY - dragGhostOffsetY}px`;
+}
+
 function clearDragVisuals() {
   if (typeof document === 'undefined') return;
+  removeDragGhost();
   for (const el of document.querySelectorAll('.timeline.is-reordering')) {
     el.classList.remove('is-reordering');
   }
@@ -14561,6 +14559,7 @@ if (typeof document !== 'undefined') {
     };
     timelineEl.classList.add('is-reordering');
     itemEl.classList.add('is-dragging');
+    createDragGhost(itemEl, event.clientY);
     if (typeof handle.setPointerCapture === 'function') {
       try {
         handle.setPointerCapture(event.pointerId);
@@ -14583,6 +14582,7 @@ if (typeof document !== 'undefined') {
   document.addEventListener('pointermove', (event) => {
     if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     event.preventDefault();
+    moveDragGhost(event.clientY);
     updateDropTargetFromPointer(event.clientY);
     if (typeof window !== 'undefined') {
       if (event.clientY < 80) {

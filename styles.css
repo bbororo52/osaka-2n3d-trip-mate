@@ -1942,8 +1942,19 @@ a {
 }
 
 .timeline-item.is-dragging {
-  opacity: 0.6;
-  transform: scale(0.985);
+  opacity: 0.3;
+}
+
+/* 드래그 중 손가락을 따라다니는 카드 복제본 */
+.timeline-item.drag-ghost {
+  position: fixed;
+  z-index: 1000;
+  margin: 0;
+  opacity: 0.65;
+  pointer-events: none;
+  transition: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  border-radius: 14px;
 }
 
 .timeline-item.is-drop-before {
@@ -6514,37 +6525,6 @@ textarea {
 .simple-day > summary {
   display: none;
 }
-.simple-row {
-  padding: 12px 0;
-  border-bottom: 1px solid var(--border);
-}
-.simple-row-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.simple-row-main > .btn {
-  flex: none;
-  min-width: 44px;
-  min-height: 44px;
-}
-.simple-row .spot-summary-trigger {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  text-align: left;
-}
-.simple-row-title {
-  overflow-wrap: anywhere;
-}
-.simple-row.is-now .simple-row-title {
-  font-weight: 700;
-}
-.simple-row.is-done {
-  opacity: 0.55;
-}
 .simple-skipped {
   margin-top: 12px;
 }
@@ -6554,9 +6534,6 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 0;
-}
-.simple-row-more {
-  margin-top: 8px;
 }
 html[data-ui-mode='simple'] :is(
   .now-card .magazine-card-media [class*='media-float'],
