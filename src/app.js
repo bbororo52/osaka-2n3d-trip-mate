@@ -34,6 +34,7 @@ import {
   buildFoodStampRally,
   buildGoogleMapsUrl,
   buildGoogleMapsSearchUrl,
+  parseGoogleMapsPlaceInput,
   getAccommodationMapQuery,
   buildKakaoFullScheduleText,
   buildPhotoGalleryState,
@@ -2722,6 +2723,15 @@ function buildPlaceFallbackArtDataUrl(category = '', title = '', zoneTheme = nul
   return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
+function resolveGmapsApiUrl() {
+  if (typeof window === 'undefined') return '/api/resolve-gmaps';
+  const host = String(window.location.hostname || '').toLowerCase();
+  if (window.location.protocol === 'file:' || host === '127.0.0.1' || host === 'localhost' || host.endsWith('github.io')) {
+    return 'https://osaka-2n3d-trip-mate.cookai.workers.dev/api/resolve-gmaps';
+  }
+  return '/api/resolve-gmaps';
+}
+
 function resolvePlacePhotoApiBase() {
   if (typeof window === 'undefined') return '';
   if (window.location.protocol === 'file:') {
@@ -3522,14 +3532,20 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
         : '<p class="small muted" style="margin:6px 0;">선택한 조건·기준에 맞는 추천이 없습니다. 메뉴 필터나 ⚙️ 기준 변경에서 거리·영업 조건을 조정해 보세요.</p>';
 
   const resultsHtml = `
-    <div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
+    ${
+      parseGoogleMapsPlaceInput(reco.query)
+        ? `<div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
+      <button type="button" class="btn btn-sm btn-primary" id="nearby-gmaps-link-add" data-action="add-nearby-query-spot">➕ 붙여넣은 구글 지도 가게를 일정에 추가</button>
+    </div>`
+        : `<div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
       <a class="btn btn-sm btn-primary" id="nearby-google-search" href="${escapeHtml(buildGoogleMapsSearchUrl(reco.query, ctx.originCoords))}" target="_blank" rel="noopener noreferrer">🔎 구글 지도에서 ${reco.query ? `"${escapeHtml(reco.query)}" 검색` : '주변 맛집 보기'}</a>
       ${
         reco.query
           ? `<button type="button" class="btn btn-sm btn-soft" data-action="add-nearby-query-spot">➕ "${escapeHtml(reco.query)}" 일정에 추가</button>`
           : ''
       }
-    </div>
+    </div>`
+    }
     <div class="nearby-filter-sort-row">
       <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
         <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
@@ -3626,7 +3642,7 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
             class="input nearby-search-input"
             id="nearby-reco-search-input"
             data-action="search-nearby-reco"
-            placeholder="🔍 맛집·장소 이름 검색 (예: 이치란, 키지, 규카츠)"
+            placeholder="🔍 이름 검색 · 구글 지도 공유 링크 붙여넣기"
             value="${escapeHtml(nearbyRecoUiState.query || '')}"
             aria-label="맛집 및 장소 이름 검색"
             autocomplete="off"
@@ -11611,16 +11627,44 @@ document.addEventListener('click', (event) => {
 
   // 목록에 없는 가게를 검색창에 적은 이름 그대로 일정에 넣는다
   if (action === 'add-nearby-query-spot') {
-    const name = String(nearbyRecoUiState.query || '').trim();
-    if (!name) return;
+    const typed = String(nearbyRecoUiState.query || '').trim();
+    if (!typed) return;
     const targetDayId = state.activeDayId || 'day1';
     const targetDay = getActiveTripData()?.days?.find((d) => d.id === targetDayId);
-    pendingOpenDetailsKeys.add('sched-full-timeline');
-    commitState(
-      addCustomAddedSpot(state, targetDayId, { name, spotType: 'restaurant', durationMin: 60, mapQuery: `${name} 오사카` }),
-      `➕ "${name}"을(를) ${targetDay?.shortLabel || '현재 일차'} 일정에 추가했습니다.`,
-      { undoable: true },
-    );
+    const addNamed = (name, mapQuery) => {
+      pendingOpenDetailsKeys.add('sched-full-timeline');
+      commitState(
+        addCustomAddedSpot(state, targetDayId, { name, spotType: 'restaurant', durationMin: 60, mapQuery }),
+        `➕ "${name}"을(를) ${targetDay?.shortLabel || '현재 일차'} 일정에 추가했습니다.`,
+        { undoable: true },
+      );
+    };
+    const link = parseGoogleMapsPlaceInput(typed);
+    if (!link) {
+      addNamed(typed, `${typed} 오사카`);
+      return;
+    }
+    if (!link.needsResolve && link.name) {
+      addNamed(link.name, link.name);
+      return;
+    }
+    showToast('🔎 구글 지도 링크를 확인하는 중입니다.');
+    fetch(`${resolveGmapsApiUrl()}?url=${encodeURIComponent(link.url)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const resolved = data?.ok ? parseGoogleMapsPlaceInput(data.url) : null;
+        const name = (resolved?.name || link.name || '').trim();
+        if (!name) {
+          showToast('가게 이름을 읽지 못했습니다. 이름을 직접 입력해 추가하세요.');
+          return;
+        }
+        addNamed(name, name);
+      })
+      .catch(() => {
+        const name = (link.name || '').trim();
+        if (name) addNamed(name, name);
+        else showToast('링크를 확인하지 못했습니다. 인터넷 연결을 확인하거나 이름을 직접 입력하세요.');
+      });
     return;
   }
 

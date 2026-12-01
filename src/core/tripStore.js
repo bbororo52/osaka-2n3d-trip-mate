@@ -944,6 +944,41 @@ export function buildGoogleMapsSearchUrl(query, coords = null) {
   return `https://www.google.com/maps/search/${encodeURIComponent(text)}/@${Number(coords.lat).toFixed(5)},${Number(coords.lng).toFixed(5)},15z?hl=ko`;
 }
 
+const GMAPS_SHORT_HOSTS = new Set(['maps.app.goo.gl', 'goo.gl']);
+const GMAPS_HOSTS = new Set(['www.google.com', 'google.com', 'maps.google.com', 'www.google.co.jp', 'google.co.jp', 'www.google.co.kr', 'google.co.kr']);
+
+// 붙여넣은 글에서 구글 지도 가게 링크를 찾아 이름을 읽는다. 짧은 링크(maps.app.goo.gl)는 needsResolve로 알린다
+export function parseGoogleMapsPlaceInput(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  const found = text.match(/https:\/\/[^\s<>"']+/i);
+  if (!found) return null;
+  let url;
+  try {
+    url = new URL(found[0]);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  const lead = text.slice(0, found.index).split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+  const fallbackName = lead.slice(0, 80);
+  if (GMAPS_SHORT_HOSTS.has(host) && (host !== 'goo.gl' || url.pathname.startsWith('/maps'))) {
+    return { url: url.href, name: fallbackName, needsResolve: true };
+  }
+  if (!GMAPS_HOSTS.has(host) || !url.pathname.startsWith('/maps')) return null;
+  let name = '';
+  const placeMatch = url.pathname.match(/\/maps\/place\/([^/]+)/);
+  if (placeMatch) {
+    try {
+      name = decodeURIComponent(placeMatch[1].replace(/\+/g, ' ')).trim();
+    } catch {
+      name = '';
+    }
+  }
+  if (!name) name = (url.searchParams.get('q') || url.searchParams.get('query') || '').trim();
+  if (/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(name)) name = '';
+  return { url: url.href, name: (name || fallbackName).slice(0, 80), needsResolve: false };
+}
+
 function resolveSpotRouteToken(spot) {
   if (!spot || typeof spot !== 'object') return '';
   const rawQuery = typeof spot.mapQuery === 'string' ? spot.mapQuery.trim() : '';
