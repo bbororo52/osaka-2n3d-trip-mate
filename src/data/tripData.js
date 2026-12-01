@@ -7238,14 +7238,38 @@ export const COURSE_PRESETS = [
     id: 'sightseeing-food',
     name: '첫 방문 관광+먹방',
     badge: '확정 코스',
-    summary: '도톤보리 크루즈·오사카성 천수각·우메다 공중정원과 검증 맛집·슬림클리닉 균형 동선',
+    summary: '공항·숙소·병원만 잡힌 빈 일정 (나머지는 직접 추가)',
   },
 ];
+
+// 사용자가 일정을 직접 채우도록 기본 일정은 공항·숙소·병원만 남긴다 (2026-12-01 사용자 지시)
+const FIXED_SPOT_IDS = new Set([
+  'd1-airport',
+  'd1-checkin',
+  'd2-clinic',
+  'd2-fridge-drop',
+  'd3-checkout',
+  'd3-airport-move',
+  'd3-departure',
+]);
+const FIXED_DAY_TEXT = {
+  day1: { title: '도착 & 헨나 호텔 체크인', areaSummary: '간사이공항 T1 → 헨나 호텔(니시신사이바시)', theme: '입국 후 체크인하고 나머지는 직접 추가' },
+  day2: { title: '13:00 슬림클리닉', areaSummary: '슬림클리닉 신사이바시점 → 헨나 호텔', theme: '병원과 약 냉장 보관 외에는 직접 추가' },
+  day3: { title: '체크아웃 · 11:30 공항 출발', areaSummary: '헨나 호텔 → 난카이 난바역 → 간사이공항 T1', theme: '11:30 난카이 난바역 출발 외에는 직접 추가' },
+};
 
 export function getTripDataForPreset() {
   return {
     ...TRIP_DATA,
     activePresetId: 'sightseeing-food',
-    days: TRIP_DATA.days,
+    days: TRIP_DATA.days.map((day) => ({
+      ...day,
+      ...FIXED_DAY_TEXT[day.id],
+      spots: day.spots
+        .filter((spot) => FIXED_SPOT_IDS.has(spot.id))
+        .map((spot) =>
+          spot.id === 'd2-clinic' ? { ...spot, transitFromPrev: '12:50까지 10층 접수 도착 (여권+보냉백 지참)' } : spot,
+        ),
+    })),
   };
 }

@@ -3109,30 +3109,20 @@ export function resolveEffectiveTripData(tripData, state) {
       }
 
       if (day.id === 'day1') {
-        title = hasAcc ? `도착 & ${accName} 체크인 · 도톤보리 크루즈 · 먹방` : '오사카 도착 · 도톤보리 크루즈 · 오코노미야키';
-        areaSummary = hasAcc ? `${effectiveFlights.outbound.arrAirport} → ${accName} (${dest.zoneLabel}) · 도톤보리 · 먹방` : `${effectiveFlights.outbound.arrAirport} → 난바 · 도톤보리 리버 크루즈 · 먹방`;
-        theme = hasAcc
-          ? `입국 후 ${accName} 체크인 뒤 도톤보리 야경 크루즈와 대표 먹방 즐기기`
-          : '입국 후 난바·도톤보리 야경 크루즈와 오사카 대표 먹방을 여유롭게 즐기기';
+        title = hasAcc ? `도착 & ${accName} 체크인` : '오사카 도착';
+        areaSummary = `${effectiveFlights.outbound.arrAirport} → ${hasAcc ? `${accName} (${dest.zoneLabel})` : osakaLeg.hub}`;
+        theme = '공항·숙소 외 일정은 직접 추가';
       } else if (day.id === 'day2') {
-        if (hasClinic && hasAcc) {
-          title = `오사카성 · ${clinicName} · ${accName} 복귀 & 우메다 야경`;
-          areaSummary = `오사카성 → ${clinicName} → ${accName} → 우메다 · 야키니쿠`;
-        } else if (hasClinic) {
-          title = `오사카성 · 점심 · ${clinicName} · 우메다 야경`;
-          areaSummary = `오사카성 → 점심 → ${clinicName} → 우메다 공중정원 · 야키니쿠`;
-        } else {
-          title = '오사카성 천수각 · 신사이바시 점심 · 우메다 스카이빌딩 야경';
-          areaSummary = '오사카성 → 신사이바시 → 우메다 공중정원 · 야키니쿠';
-          theme = '오전 오사카성 산책 후 신사이바시 점심과 우메다 야경 코스로 알차게 이동';
-        }
+        title = hasClinic ? clinicName : '자유 일정';
+        areaSummary = [hasClinic ? clinicName : '', hasAcc ? accName : ''].filter(Boolean).join(' → ') || '오사카';
+        theme = hasClinic ? '병원 외 일정은 직접 추가' : '일정을 직접 추가';
       } else if (day.id === 'day3') {
         const d3OriginLabel = hasAcc ? `${accName} (${dest.zoneLabel})` : osakaLeg.hub;
-        title = hasAcc ? `${accName} 체크아웃 · 구로몬시장 · ${effectiveFlights.inbound.depAirport} 출국` : `구로몬시장 · 난바 쇼핑 · ${effectiveFlights.inbound.depAirport} 출국`;
-        areaSummary = `${d3OriginLabel} · 구로몬시장 → ${effectiveFlights.inbound.depAirport}`;
-        theme = hasAcc
-          ? `아침 ${accName} 체크아웃 후 구로몬시장을 둘러보고 ${effDeadlineTime} 공항 이동 데드라인 사수`
-          : `구로몬시장·난바 쇼핑을 마치고 ${effDeadlineTime} 공항 이동 데드라인 사수`;
+        title = hasAcc
+          ? `${accName} 체크아웃 · ${effectiveFlights.inbound.depAirport} 출국`
+          : `${effectiveFlights.inbound.depAirport} 출국`;
+        areaSummary = `${d3OriginLabel} → ${effectiveFlights.inbound.depAirport}`;
+        theme = `${effDeadlineTime} 공항 이동 외 일정은 직접 추가`;
       }
 
       return {
