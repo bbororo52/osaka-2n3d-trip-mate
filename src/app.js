@@ -3472,7 +3472,9 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
   const { ctx, reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, nowMs);
   const travelerCount = Math.max(1, Number(state?.settings?.travelerCount || 3));
   const zoneLabelsMap = activeData?.zoneLabels || ZONE_LABELS;
+  const foodPoolMap = activeData?.nearbyFoodPool || {};
   const zoneOptionsHtml = Object.entries(zoneLabelsMap)
+    .filter(([zKey]) => zKey === ctx.zone || (Array.isArray(foodPoolMap[zKey]) && foodPoolMap[zKey].length > 0))
     .map(
       ([zKey, zLabel]) =>
         `<option value="${escapeHtml(zKey)}" ${ctx.zone === zKey ? 'selected' : ''}>${escapeHtml(zLabel)}</option>`,
