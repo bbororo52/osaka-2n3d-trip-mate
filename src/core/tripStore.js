@@ -1618,34 +1618,63 @@ export const TRAVEL_BUFFERS = {
   airportRide: 15, // 공항 구간 여유
   airportCheckin: 150, // 출국 2시간 30분 전 공항 도착
   leg: 10, // 시내 이동 여유
+  stationExit: 7, // 난카이 난바역 하차 → 북출구
+  busExit: 4, // OCAT 하차 → 건물 밖
   clinic: 20, // 병원 접수 여유
 };
 
 const AIRPORT_TRANSIT_TIMETABLES = {
   'tr-d1-airport-rapit': 'nankai-rapit-to-namba',
   'tr-d1-airport-express': 'nankai-express-to-namba',
+  'tr-d1-airport-bus': 'kate-bus-to-ocat',
   'tr-d3-airport-rapit': 'nankai-rapit-to-kix',
   'tr-d3-airport-express': 'nankai-express-to-kix',
+  'tr-d3-airport-bus': 'kate-bus-to-kix',
 };
 
-function getAirportTimetable(opt, tripData) {
-  const id = AIRPORT_TRANSIT_TIMETABLES[opt?.id];
-  return (id && (tripData?.trainTimetables || []).find((t) => t.id === id)) || null;
+// 토·일·일본 공휴일·연말연시(12/30~1/3)는 휴일 시간표를 쓴다. 날짜가 없으면 평일로 본다.
+// shortcut: 공휴일 목록은 2027년까지, 2028년 이후 여행이면 추가한다.
+const JP_HOLIDAYS = new Set(
+  (
+    '2027-01-11 2027-02-11 2027-02-23 2027-03-21 2027-03-22 2027-04-29 2027-05-03 2027-05-04 2027-05-05 ' +
+    '2027-07-19 2027-08-11 2027-09-20 2027-09-23 2027-10-11 2027-11-03 2027-11-23'
+  ).split(' '),
+);
+
+export function isJapanHolidayTimetable(isoDate) {
+  if (!isIsoDateString(isoDate)) return false;
+  const dow = new Date(`${isoDate}T00:00:00Z`).getUTCDay();
+  const md = isoDate.slice(5);
+  return dow === 0 || dow === 6 || md >= '12-30' || md <= '01-03' || JP_HOLIDAYS.has(isoDate);
 }
 
-export function buildArrivalPlan(opt, landMin, tripData = null) {
+function pickTimetableForDate(table, isoDate) {
+  if (!table?.holiday || !isJapanHolidayTimetable(isoDate)) return table;
+  const { departures } = table.holiday;
+  return { ...table, ...table.holiday, firstTrain: departures[0], lastTrain: departures[departures.length - 1] };
+}
+
+function getAirportTimetable(opt, tripData, isoDate) {
+  const id = AIRPORT_TRANSIT_TIMETABLES[opt?.id];
+  return pickTimetableForDate((id && (tripData?.trainTimetables || []).find((t) => t.id === id)) || null, isoDate);
+}
+
+export function buildArrivalPlan(opt, landMin, tripData = null, isoDate = '') {
   const b = TRAVEL_BUFFERS;
   const isTaxi = opt?.mode === 'taxi';
   const exitMin = landMin + b.immigration;
   const readyMin = exitMin + (isTaxi ? 0 : b.toPlatform);
-  const table = getAirportTimetable(opt, tripData);
+  const table = getAirportTimetable(opt, tripData, isoDate);
   const next = table ? getNextTrainDepartures(table, readyMin, 1).nextDepartures[0] : null;
   const missedLast = Boolean(table) && (readyMin >= 1440 || !next);
   const rideStart = next && !missedLast ? next.minutes : readyMin + b.roadWait;
-  const rideMin = Number(opt?.durationMin) || 40;
+  const rideMin = (!missedLast && next?.rideMin) || Number(opt?.durationMin) || 40;
   const arriveMin = rideStart + rideMin;
-  const endMin = arriveMin + b.airportRide;
+  const stationExit = isTaxi ? 0 : opt?.mode === 'bus' ? b.busExit : b.stationExit;
+  const endMin = arriveMin + stationExit;
   const label = opt?.label || '공항 이동';
+  const place = isTaxi ? '숙소 앞' : !table ? '시내' : opt.mode === 'bus' ? '난바 OCAT' : '난카이 난바역';
+  const sourceText = table && opt.mode !== 'bus' ? ` · ${isJapanHolidayTimetable(isoDate) ? '토·일·휴일' : '평일'} 시간표` : '';
   return {
     totalMin: endMin - landMin,
     missedLast,
@@ -1655,25 +1684,30 @@ export function buildArrivalPlan(opt, landMin, tripData = null) {
       ...(isTaxi ? [] : [{ time: formatMinutesToTime(readyMin), label: `승강장 도착 (예상 ${b.toPlatform}분)` }]),
       {
         time: formatMinutesToTime(rideStart),
-        label: `${label} 출발 (대기 ${rideStart - readyMin}분${missedLast ? ' · 막차 이후라 다른 수단 필요' : ''})`,
+        label: `${label} 출발 (대기 ${rideStart - readyMin}분${sourceText}${missedLast ? ' · 막차 이후라 다른 수단 필요' : ''})`,
       },
-      { time: formatMinutesToTime(arriveMin), label: `${isTaxi ? '숙소 앞' : '시내'} 도착 (${rideMin}분)` },
-      { time: formatMinutesToTime(endMin), label: `여유 ${b.airportRide}분 포함 완료` },
+      { time: formatMinutesToTime(arriveMin), label: `${place} 도착 (승차 ${rideMin}분)` },
+      ...(stationExit ? [{ time: formatMinutesToTime(endMin), label: `하차 후 출구 (예상 ${stationExit}분)` }] : []),
     ],
   };
 }
 
-export function buildDeparturePlan(opt, flightDepMin, tripData = null) {
+export function buildDeparturePlan(opt, flightDepMin, tripData = null, isoDate = '') {
   const b = TRAVEL_BUFFERS;
-  const isTaxi = opt?.mode === 'taxi';
   const targetMin = flightDepMin - b.airportCheckin;
-  const rideMin = Number(opt?.durationMin) || 40;
-  const latestRide = targetMin - b.airportRide - rideMin;
-  const table = getAirportTimetable(opt, tripData);
-  const trains = (table?.departures || []).map(parseTimeToMinutes).filter((m) => m !== null && m <= latestRide);
-  const beforeFirst = Boolean(table) && trains.length === 0;
-  const rideStart = trains.length > 0 ? Math.max(...trains) : latestRide;
-  const startMin = rideStart - (table ? b.luggage : b.luggage + b.roadWait);
+  const latestArrive = targetMin - b.airportRide;
+  const defaultRide = Number(opt?.durationMin) || 40;
+  const table = getAirportTimetable(opt, tripData, isoDate);
+  const rides = (table?.departures || [])
+    .map((t, i) => ({ start: parseTimeToMinutes(t), min: table.rideMins?.[i] || defaultRide }))
+    .filter((r) => r.start !== null && r.start + r.min <= latestArrive);
+  const beforeFirst = Boolean(table) && rides.length === 0;
+  const ride = rides.length > 0 ? rides[rides.length - 1] : { start: latestArrive - defaultRide, min: defaultRide };
+  const rideStart = ride.start;
+  const rideMin = ride.min;
+  // 버스는 시간표가 있어도 짐을 찾은 곳에서 OCAT까지 가는 시간이 필요하다.
+  const needsRoadWait = !table || opt?.mode === 'bus';
+  const startMin = rideStart - b.luggage - (needsRoadWait ? b.roadWait : 0);
   const label = opt?.label || '공항 이동';
   return {
     startMin,
@@ -1684,7 +1718,7 @@ export function buildDeparturePlan(opt, flightDepMin, tripData = null) {
       { time: formatMinutesToTime(startMin), label: `짐 회수 시작 (예상 ${b.luggage}분)` },
       {
         time: formatMinutesToTime(rideStart),
-        label: `${label} 출발${table ? '' : ` (승차 대기 ${b.roadWait}분 포함)`}${beforeFirst ? ' · 첫차 이전이라 다른 수단 필요' : ''}`,
+        label: `${label} 출발${needsRoadWait ? ` (승차장 이동·대기 ${b.roadWait}분 포함)` : ''}${beforeFirst ? ' · 첫차 이전이라 다른 수단 필요' : ''}`,
       },
       { time: formatMinutesToTime(rideStart + rideMin), label: `공항 도착 예상 (${rideMin}분)` },
       { time: formatMinutesToTime(targetMin), label: `공항 도착 마감 (여유 ${targetMin - rideStart - rideMin}분 · 출국 2시간 30분 전)` },
@@ -1693,15 +1727,34 @@ export function buildDeparturePlan(opt, flightDepMin, tripData = null) {
   };
 }
 
+// 리무진 버스는 난카이 난바역이 아닌 OCAT에서 내린다. 도보 거리를 바꾸고 지하철 안은 뺀다.
+function adaptCheckinOptionsForBus(options) {
+  return options
+    .filter((opt) => opt.mode !== 'subway')
+    .map((opt) =>
+      opt.mode === 'walk'
+        ? {
+            ...opt,
+            durationMin: 17,
+            detail: '난바 OCAT → 니시신사이바시 1,087m',
+            timetableNote: '캐리어 기준 시속 4km · 지도 보행 경로 1,087m',
+          }
+        : opt,
+    );
+}
+
 // 앞 일정에서 이 일정까지의 이동(분)과 여유를 정한다. 이동 계산을 쓰지 않는 날이면 null이다.
 function resolvePlannedLeg(day, spot, prev, activeTransit) {
   const baseBuffer = Number(day?.legBufferMin) || 0;
   if (!baseBuffer || !prev || prev.id === 'd3-departure') return null;
-  const bufferMin = spot.id === 'd2-clinic' ? TRAVEL_BUFFERS.clinic : baseBuffer;
+  const bufferMin =
+    (spot.id === 'd2-clinic' ? TRAVEL_BUFFERS.clinic : baseBuffer) +
+    (prev.travelLeg === 'arrival' ? TRAVEL_BUFFERS.airportRide : 0);
   if (spot.travelLeg === 'arrival') return null;
   if (prev.travelLeg === 'departure') return { min: 0, rideMin: 0, bufferMin: 0, label: '공항 도착 후 수속' };
   if (prev.travelLeg === 'arrival' && prev.transitMode === 'taxi' && spot.id === 'd1-checkin') {
-    return { min: 0, rideMin: 0, bufferMin: 0, label: '택시로 숙소 앞 도착' };
+    const spare = TRAVEL_BUFFERS.airportRide;
+    return { min: spare, rideMin: 0, bufferMin: spare, label: '택시로 숙소 앞 도착' };
   }
   if (spot.travelLeg === 'departure') {
     if (activeTransit?.mode === 'taxi') return { min: 0, rideMin: 0, bufferMin: 0, label: '짐을 찾은 곳에서 택시 승차' };
@@ -1715,7 +1768,8 @@ function resolvePlannedLeg(day, spot, prev, activeTransit) {
 }
 
 function formatLegText(leg) {
-  return leg.min > 0 ? `${leg.label} ${leg.rideMin}분 + 여유 ${leg.bufferMin}분` : leg.label;
+  const rideText = leg.rideMin > 0 ? ` ${leg.rideMin}분` : '';
+  return leg.min > 0 ? `${leg.label}${rideText} + 여유 ${leg.bufferMin}분` : leg.label;
 }
 
 function formatTransitSummary(opt) {
@@ -2075,13 +2129,14 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const effectiveTime = effectiveMin !== null ? formatMinutesToTime(effectiveMin) : spot.time || '';
   const isShifted = !completed && !skipped && effectiveOffset !== 0 && effectiveTime !== autoTime;
 
+  const resolvedDayIsoDate = scheduleOverride?.dayIsoDate || resolveDayIsoDate(dayId, state, tripData);
   let travelSteps = [];
   let missedLastTrain = false;
   if (spot.travelLeg && !c.isPlanBApplied && !c.isCustomEdited && effectiveMin !== null) {
     const plan =
       spot.travelLeg === 'arrival'
-        ? buildArrivalPlan(activeTransit, completed && baseMin !== null ? baseMin : effectiveMin, tripData)
-        : buildDeparturePlan(activeTransit, spot.flightDepMin, tripData);
+        ? buildArrivalPlan(activeTransit, completed && baseMin !== null ? baseMin : effectiveMin, tripData, resolvedDayIsoDate)
+        : buildDeparturePlan(activeTransit, spot.flightDepMin, tripData, resolvedDayIsoDate);
     effectiveDurationMin = plan.totalMin;
     travelSteps = plan.steps;
     missedLastTrain = Boolean(plan.missedLast);
@@ -2093,7 +2148,6 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
       : '';
 
   const resolvedBusinessHours = sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours);
-  const resolvedDayIsoDate = scheduleOverride?.dayIsoDate || resolveDayIsoDate(dayId, state, tripData);
   let businessCheck = null;
 
   const warnings = [];
@@ -2235,6 +2289,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
         ? scheduleOverride.transitFromPrev
         : spot.transitFromPrev,
     details,
+    travelLeg: spot.travelLeg || null,
     travelSteps,
     legMin: leg ? leg.min : null,
     legSummary,
@@ -3200,7 +3255,7 @@ export function resolveEffectiveTripData(tripData, state) {
   const departOptions = dest.isOsaka ? osakaOptions('d3-airport-move') : [];
   const departOption =
     departOptions.find((opt) => opt.id === state?.transitSelections?.['d3-airport-move']) || departOptions[0] || null;
-  const departPlan = dest.isOsaka ? buildDeparturePlan(departOption, inDepMin, tripData) : null;
+  const departPlan = dest.isOsaka ? buildDeparturePlan(departOption, inDepMin, tripData, d3DateInfo?.isoDate) : null;
   const effDeadlineTime = departPlan
     ? formatMinutesToTime(departPlan.startMin)
     : shiftClockMinutes(effInDepTime, -200, '11:30');
@@ -3235,7 +3290,9 @@ export function resolveEffectiveTripData(tripData, state) {
       arrTime: effInArrTime,
       airline: effAirline,
       flightNo: effInFlightNo,
-      airportDeadline: `${effDeadlineTime} ${effArrHub} 출발 권장 (출국 ${effInDepTime} 기준)`,
+      airportDeadline: departPlan
+        ? `${effDeadlineTime} 짐 회수 → ${formatMinutesToTime(departPlan.rideStart)} 승차 (출국 ${effInDepTime} 기준)`
+        : `${effDeadlineTime} ${effArrHub} 출발 권장 (출국 ${effInDepTime} 기준)`,
     },
   };
 
@@ -3310,6 +3367,7 @@ export function resolveEffectiveTripData(tripData, state) {
               osakaOptions('d1-airport')[0],
               parseTimeToMinutes(spot.time) ?? 16 * 60 + 35,
               tripData,
+              d1DateInfo?.isoDate,
             ).totalMin,
           };
         }
@@ -3497,12 +3555,15 @@ export function evaluateDaySchedule(day, state, tripData = null) {
     // 미리 적어 둔 이동수단은 원래 앞 일정에서 올 때만 맞다. 다른 일정이 끼면 권역 기준으로 다시 만든다.
     const isPresetLeg =
       Boolean(spot.travelLeg) || (!prevActive && !origin) || (rawIdx !== undefined && prevRawIdx !== undefined && rawIdx - prevRawIdx === 1);
-    const transitOptions = isDoorToDoor ? [] : getSpotTransitOptions(
+    const isBusArrival =
+      prevActive?.travelLeg === 'arrival' && prevActive.transitMode === 'bus' && spot.id === 'd1-checkin' && isPresetLeg;
+    const rawTransitOptions = isDoorToDoor ? [] : getSpotTransitOptions(
       Number(day?.legBufferMin) > 0 && !isPresetLeg ? { ...spot, transitOptions: [] } : spot,
       prevZone,
       c.activeZone,
       travelerCount,
     );
+    const transitOptions = isBusArrival ? adaptCheckinOptionsForBus(rawTransitOptions) : rawTransitOptions;
     const selectedTransitId = state?.transitSelections?.[spot.id] || null;
     const defaultTransit = transitOptions[0] || null;
     const activeTransit =
@@ -3697,6 +3758,26 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       transitOptions,
       leg: viewLeg,
     });
+    // 공항에서 바로 숙소로 가면 여유를 뺀 숙소 도착 시각을 공항·숙소 카드에 함께 보여 준다.
+    const airportView = leg && prevActive.travelLeg === 'arrival' && spot.id === 'd1-checkin' ? resolvedSpots[prevActive.resolvedIndex] : null;
+    if (airportView?.travelSteps.length > 0 && !airportView.completed && Number.isFinite(airportView.effectiveMin)) {
+      const hotelMin = airportView.effectiveMin + prevActive.durationMin + leg.rideMin;
+      if (leg.rideMin > 0) {
+        airportView.travelSteps = [
+          ...airportView.travelSteps,
+          {
+            time: formatMinutesToTime(hotelMin),
+            label: `숙소 도착 예상 (${leg.label} ${leg.rideMin}분 · ${activeTransit?.detail || ''})`,
+          },
+        ];
+        view.legSummary = `${formatMinutesToTime(hotelMin - leg.rideMin)} 출발 · ${formatLegText(leg)}`;
+      }
+      const spareMin = view.effectiveMin - hotelMin;
+      view.travelSteps = [
+        ...airportView.travelSteps.slice(leg.rideMin > 0 ? -3 : -1),
+        ...(spareMin > 0 ? [{ time: view.effectiveTime, label: `체크인 시작 (여유 ${spareMin}분)` }] : []),
+      ];
+    }
     resolvedSpots.push(view);
 
     if (c.changedSchedule || spot._bookingZoneChanged || spot._bookingTimeChanged || transitDeltaMin !== 0) {
@@ -4243,7 +4324,7 @@ export function getNextSpotDepartureCountdown(day, resolvedSpot, nowMs = Date.no
   const targetTime = resolvedSpot.effectiveTime || resolvedSpot.time || formatMinutesToTime(effMin);
   const transitMin = Number(resolvedSpot?.legMin ?? (resolvedSpot?.activeTransit?.durationMin || 0));
   const suggestedDepartTime =
-    transitMin > 0 && effMin - transitMin >= 0 ? formatMinutesToTime(effMin - transitMin) : '';
+    !resolvedSpot.travelLeg && transitMin > 0 && effMin - transitMin >= 0 ? formatMinutesToTime(effMin - transitMin) : '';
 
   const exactTargetMs = getSpotTargetTimestampMs(day, effMin);
   let mode = 'exact-date';
@@ -7105,7 +7186,7 @@ export function computeDay3DepartureCountdown(state, tripData, options = null) {
       if (selectedOpt.label) transitLabel = String(selectedOpt.label).trim();
     }
   }
-  const planFor = (opt) => (dest.isOsaka ? buildDeparturePlan(opt, flightDepMin, tripData) : null);
+  const planFor = (opt) => (dest.isOsaka ? buildDeparturePlan(opt, flightDepMin, tripData, day3?.isoDate) : null);
   const plan = planFor(selectedOpt || airportSpot?.transitOptions?.[0] || null);
   if (plan) transitMin = plan.targetMin - plan.rideStart;
 
@@ -10449,13 +10530,14 @@ export function getNextTrainDepartures(timetable, baseMinutes = 9 * 60, count = 
   const candidates = [];
 
   if (Array.isArray(timetable.departures) && timetable.departures.length > 0) {
-    for (const timeStr of timetable.departures) {
+    for (const [i, timeStr] of timetable.departures.entries()) {
       const m = parseTimeToMinutes(timeStr);
       if (m !== null && m >= safeBase) {
         candidates.push({
           time: formatMinutesToTime(m),
           minutes: m,
           waitMin: m - safeBase,
+          ...(timetable.rideMins ? { rideMin: timetable.rideMins[i] } : {}),
         });
       }
     }
@@ -10513,7 +10595,8 @@ export function getTrainTimetablesForSpot(spotId, tripData, baseMinutes = 9 * 60
   if (allTables.length === 0) return [];
   const targetIds = SPOT_TIMETABLE_IDS_MAP[spotId];
   if (!Array.isArray(targetIds) || targetIds.length === 0) return [];
-  const byId = new Map(allTables.map((t) => [t.id, t]));
+  const isoDate = (tripData.days || []).find((d) => (d.spots || []).some((sp) => sp.id === spotId))?.isoDate || '';
+  const byId = new Map(allTables.map((t) => [t.id, pickTimetableForDate(t, isoDate)]));
   const result = [];
   for (const id of targetIds) {
     const tbl = byId.get(id);
