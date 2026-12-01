@@ -780,6 +780,7 @@ export function createInitialState(tripData) {
     dayTimeOffsets: { day1: 0, day2: 0, day3: 0 },
     spotTimeOffsets: {},
     spotDurations: {},
+    spotVisitTimes: {},
     customAddedSpots,
     completedSpotIds: [],
     spotCompletedAt: {},
@@ -1930,6 +1931,56 @@ export function setSpotDuration(state, spotId, minutes) {
   return { ...state, spotDurations: next };
 }
 
+// 사용자가 직접 정한 방문 시각(HH:MM). 직접 추가한 일정은 자기 time을, 기본 일정은 spotVisitTimes를 쓴다.
+export function setSpotVisitTime(state, dayId, spotId, time) {
+  if (!dayId || !spotId) return state;
+  const clean = normalizeOptionalSpotTime(time);
+  const list = Array.isArray(state?.customAddedSpots?.[dayId]) ? state.customAddedSpots[dayId] : [];
+  const next = { ...state };
+  if (list.some((s) => s?.id === spotId)) {
+    next.customAddedSpots = {
+      ...state.customAddedSpots,
+      [dayId]: list.map((s) => (s?.id === spotId ? { ...s, time: clean } : s)),
+    };
+  } else {
+    next.spotVisitTimes = { ...(state.spotVisitTimes || {}) };
+    if (clean) next.spotVisitTimes[spotId] = clean;
+    else delete next.spotVisitTimes[spotId];
+  }
+  // 예전에 밀어 둔 분이 남으면 적은 시각과 달라진다.
+  next.spotTimeOffsets = { ...(state.spotTimeOffsets || {}) };
+  delete next.spotTimeOffsets[spotId];
+  // 끌어서 정한 순서에서 빼야 시각 순서 자리로 간다.
+  const order = state?.daySpotOrders?.[dayId];
+  if (clean && Array.isArray(order) && order.includes(spotId)) {
+    next.daySpotOrders = { ...state.daySpotOrders, [dayId]: order.filter((id) => id !== spotId) };
+  }
+  return next;
+}
+
+// 직접 정한 시각을 일정에 얹는다. 04:00 전은 그날 밤(익일)으로 본다.
+function applyUserVisitTime(spot, state) {
+  if (!spot || spot.isFixedTime || spot.travelLeg) return spot;
+  const clean = normalizeOptionalSpotTime(spot.isCustomAdded ? spot.time : state?.spotVisitTimes?.[spot.id]);
+  if (!clean) return spot;
+  const min = parseTimeToMinutes(clean);
+  return { ...spot, time: min < 240 ? `${24 + Math.floor(min / 60)}:${clean.slice(3)}` : clean, _userTime: true };
+}
+
+// 시각을 정한 일정은 더 늦은 일정 앞에, 안 정한 일정은 맨 뒤에 둔다. 공항 도착 앞과 공항 이동 뒤에는 넣지 않는다.
+function placeSpotByTime(list, spot) {
+  const min = parseTimeToMinutes(spot.time);
+  const isArrival = (s) => s.travelLeg === 'arrival' || s.id === 'd1-airport';
+  const isLeaving = (s) => s.travelLeg === 'departure' || s.deadlineType === 'airport' || s.id === 'd3-departure';
+  const idx = list.findIndex((s) => {
+    if (isArrival(s)) return false;
+    if (isLeaving(s) && spot.zone !== 'airport') return true;
+    const other = parseTimeToMinutes(s.time);
+    return min !== null && other !== null && other > min;
+  });
+  list.splice(idx === -1 ? list.length : idx, 0, spot);
+}
+
 function extractSpotContent(spot, state, tripData = null) {
   const customOverride = state?.customSpotOverrides?.[spot.id] || null;
   const selectedPlanBId = state?.planBSelections?.[spot.id] || null;
@@ -2185,7 +2236,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
   const leg = scheduleOverride?.leg || null;
   const legSummary =
     leg && effectiveMin !== null && !completed && !skipped
-      ? `${leg.min > 0 ? `${formatMinutesToTime(effectiveMin - leg.min)} 출발 · ` : ''}${formatLegText(leg)}`
+      ? `${leg.min > 0 ? `${scheduleOverride.fromHotel ? '숙소에서 ' : ''}${formatMinutesToTime(effectiveMin - leg.min)} 출발 · ` : ''}${formatLegText(leg)}`
       : '';
 
   const resolvedBusinessHours = sanitizeBusinessHours(c.activePlanB?.businessHours || spot.businessHours);
@@ -2335,6 +2386,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     travelSteps,
     legMin: leg ? leg.min : null,
     legSummary,
+    hotelLegMin: scheduleOverride?.fromHotel && leg ? leg.min : null,
+    isUserTime: Boolean(spot._userTime),
     transitOptions,
     activeTransit,
     activeTransitId: activeTransit ? activeTransit.id : null,
@@ -3497,13 +3550,15 @@ export function resolveEffectiveTripData(tripData, state) {
 export function getDayAllSpots(day, state) {
   const baseSpots = (Array.isArray(day?.spots) ? day.spots : [])
     .filter((spot) => isBookingSpotEnabled(spot, state))
-    .map((spot) => hydrateDynamicBookingSpot(spot, state));
+    .map((spot) => applyUserVisitTime(hydrateDynamicBookingSpot(spot, state), state));
   const dayId = day?.id;
   const addedSpots = dayId && Array.isArray(state?.customAddedSpots?.[dayId]) ? state.customAddedSpots[dayId] : [];
   if (addedSpots.length === 0) {
     return baseSpots;
   }
-  return [...baseSpots, ...addedSpots];
+  const placed = [...baseSpots];
+  for (const spot of addedSpots) placeSpotByTime(placed, applyUserVisitTime(spot, state));
+  return placed;
 }
 
 export function getOrderedDaySpots(day, state) {
@@ -3531,7 +3586,8 @@ export function getOrderedDaySpots(day, state) {
   for (const spot of rawSpots) {
     if (spot && spot.id && !seen.has(spot.id)) {
       seen.add(spot.id);
-      ordered.push(spot);
+      if (spot._userTime || spot.isCustomAdded) placeSpotByTime(ordered, spot);
+      else ordered.push(spot);
     }
   }
   return ordered;
@@ -3706,6 +3762,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
         dayIsoDate,
         transitOptions,
         leg: viewLeg,
+        fromHotel: Boolean(viewLeg && !leg),
       });
       resolvedSpots.push(view);
       prevActive = {
@@ -3755,7 +3812,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
             ? formatTransitSummary(activeTransit)
             : '직접 추가한 일정';
       }
-    } else if (segmentDirty || (durationDirty && !spot.isCustomAdded)) {
+    } else if (segmentDirty || (durationDirty && !spot.isCustomAdded && !spot._userTime)) {
       if (prevActive && prevActive.autoMin !== null) {
         const transit = estimateZoneTransit(prevActive.zone, c.activeZone);
         const legMinutes = leg
@@ -3794,6 +3851,8 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       autoMin = roundMinutesTo5(baseMin + transitDeltaMin);
       nextTransit = formatTransitSummary(activeTransit);
     }
+    // 직접 정한 시각은 당기지 않는다. 앞 일정에서 올 수 없을 때만 뒤로 간다.
+    if (spot._userTime) autoMin = prevActive ? Math.max(baseMin, autoMin) : baseMin;
     if (leg) nextTransit = `${prevActive.name} → ${formatLegText(leg)}`;
 
     const view = resolveSpotView(spot, state, dayId, tripData, {
@@ -3803,6 +3862,7 @@ export function evaluateDaySchedule(day, state, tripData = null) {
       dayIsoDate,
       transitOptions,
       leg: viewLeg,
+        fromHotel: Boolean(viewLeg && !leg),
     });
     // 공항에서 바로 숙소로 가면 여유를 뺀 숙소 도착 시각을 공항·숙소 카드에 함께 보여 준다.
     const airportView = leg && prevActive.travelLeg === 'arrival' && spot.id === 'd1-checkin' ? resolvedSpots[prevActive.resolvedIndex] : null;
@@ -5035,7 +5095,7 @@ export function addCustomAddedSpot(
   };
 
   const nextOrders = { ...(state?.daySpotOrders || {}) };
-  if (Array.isArray(nextOrders[targetDayId]) && nextOrders[targetDayId].length > 0) {
+  if (Array.isArray(nextOrders[targetDayId]) && nextOrders[targetDayId].length > 0 && !spot.time) {
     nextOrders[targetDayId] = [...nextOrders[targetDayId], spot.id];
   }
 
@@ -8216,6 +8276,14 @@ function normalizeState(raw, tripData) {
     }
   }
 
+  const spotVisitTimes = {};
+  if (raw.spotVisitTimes && typeof raw.spotVisitTimes === 'object' && !Array.isArray(raw.spotVisitTimes)) {
+    for (const [k, v] of Object.entries(raw.spotVisitTimes)) {
+      const clean = normalizeOptionalSpotTime(v);
+      if (k.trim() && clean) spotVisitTimes[k.trim()] = clean;
+    }
+  }
+
   const manualNowSpotId =
     typeof raw.manualNowSpotId === 'string' && raw.manualNowSpotId.trim() ? raw.manualNowSpotId.trim() : null;
 
@@ -8231,6 +8299,7 @@ function normalizeState(raw, tripData) {
     dayTimeOffsets,
     spotTimeOffsets,
     spotDurations,
+    spotVisitTimes,
     customAddedSpots,
     completedSpotIds: toStringArray(raw.completedSpotIds),
     spotCompletedAt,
@@ -13095,6 +13164,7 @@ export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalStat
     merged.transitSelections = { ...(remote.transitSelections || {}), ...(local.transitSelections || {}) };
     merged.planBSelections = { ...(remote.planBSelections || {}), ...(local.planBSelections || {}) };
     merged.spotDurations = { ...(remote.spotDurations || {}), ...(local.spotDurations || {}) };
+    merged.spotVisitTimes = { ...(remote.spotVisitTimes || {}), ...(local.spotVisitTimes || {}) };
     merged.spotTimeOffsets = { ...(remote.spotTimeOffsets || {}), ...(local.spotTimeOffsets || {}) };
   }
 

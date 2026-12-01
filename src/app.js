@@ -198,6 +198,7 @@ import {
   setCustomSpot,
   getSpotDuration,
   setSpotDuration,
+  setSpotVisitTime,
   TRAVEL_BUFFERS,
   setManualNowSpot,
   setSpotExpense,
@@ -2253,6 +2254,26 @@ function applySpotDuration(spotId, minutes) {
     spotId,
     nextState,
     saved === null ? '소요 시간을 기본값으로 되돌렸습니다.' : `소요 시간을 ${saved}분으로 정했습니다. 뒤 일정을 다시 계산했습니다.`,
+    { undoable: true },
+  );
+  restoreOverlayFocus('planb');
+}
+
+function applySpotVisitTime(spotId, time) {
+  const found = findSpotById(spotId);
+  if (!found) return;
+  const nextState = setSpotVisitTime(state, found.day.id, spotId, time);
+  const view = evaluateDaySchedule(found.day, nextState, getActiveTripData()).spots.find((r) => r.id === spotId);
+  planBSheetSpotId = null;
+  syncOverlayHistoryGuard();
+  commitScheduleChangeWithDiff(
+    spotId,
+    nextState,
+    !time
+      ? '방문 시각을 자동으로 되돌렸습니다.'
+      : view?.effectiveTime.endsWith(time)
+        ? `방문 시각을 ${time}로 정했습니다. 일정을 다시 계산했습니다.`
+        : `${time}에는 도착할 수 없거나 하루 시각을 옮겨 둔 상태라 ${view?.effectiveTime || time}로 배치했습니다.`,
     { undoable: true },
   );
   restoreOverlayFocus('planb');
@@ -8576,6 +8597,41 @@ function renderPlanBSheet() {
       ? '<p class="small muted">⏱️ 출국 수속 시간은 비행기 시각에 맞춰 자동으로 정해집니다.</p>'
       : '';
 
+  const visitMin = Number.isFinite(resolved.effectiveMin) ? resolved.effectiveMin : null;
+  const toClock = (min) => formatMinutesToTime(((min % 1440) + 1440) % 1440);
+  const visitSectionHtml =
+    spot.isFixedTime || spot.travelLeg
+      ? `<p class="small muted">🕒 방문 시각은 ${spot.id === 'd2-clinic' ? '병원 예약' : '항공편'} 시각에 맞춰 정해집니다. 항공 탭에서 바꿀 수 있습니다.</p>`
+      : `
+    <section class="sheet-section" id="spot-visit-section">
+      <h3 class="sheet-section-title">🕒 방문 시각</h3>
+      <form data-form="spot-visit-time" data-spot-id="${escapeHtml(spot.id)}">
+        <label class="field-label">
+          ${spot.id === 'd3-checkout' ? '체크아웃하는 시각' : '이 일정을 시작하는 시각'}
+          <span class="input-row">
+            <input type="time" name="time" class="input" value="${visitMin === null ? '' : toClock(visitMin)}" required style="flex:1;min-width:0;" />
+            <button type="submit" class="btn btn-primary">저장</button>
+          </span>
+        </label>
+      </form>
+      ${
+        resolved.hotelLegMin !== null && visitMin !== null
+          ? `<form data-form="spot-hotel-depart" data-spot-id="${escapeHtml(spot.id)}" data-leg-min="${resolved.hotelLegMin}">
+        <label class="field-label">
+          숙소에서 나오는 시각 (이동·여유 ${resolved.hotelLegMin}분)
+          <span class="input-row">
+            <input type="time" name="time" class="input" value="${toClock(visitMin - resolved.hotelLegMin)}" required style="flex:1;min-width:0;" />
+            <button type="submit" class="btn btn-primary">저장</button>
+          </span>
+        </label>
+      </form>`
+          : ''
+      }
+      ${resolved.isUserTime ? `<button type="button" class="btn btn-sm btn-ghost" data-action="clear-spot-visit-time" data-spot-id="${escapeHtml(spot.id)}">자동 시각으로 되돌리기</button>` : ''}
+      <p class="small muted" style="margin:0;">${spot.isCustomAdded ? '정한 시각에 맞춰 순서도 자동으로 옮깁니다.' : '앞 일정에서 올 수 없는 시각이면 뒤로 밀립니다.'}</p>
+    </section>
+  `;
+
   const savedCustomMapQuery = state.customSpotOverrides?.[spot.id]?.mapQuery || '';
   const customEditSectionHtml = `
     <section class="sheet-section">
@@ -8624,6 +8680,7 @@ function renderPlanBSheet() {
 
   planBSheetBodyEl.innerHTML =
     currentHeroCard +
+    visitSectionHtml +
     durationSectionHtml +
     calloutBoxHtml +
     searchBarHtml +
@@ -11961,6 +12018,11 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'clear-spot-visit-time') {
+    applySpotVisitTime(actionEl.dataset.spotId, '');
+    return;
+  }
+
   if (action === 'set-spot-duration') {
     applySpotDuration(actionEl.dataset.spotId, actionEl.dataset.minutes);
     return;
@@ -12930,6 +12992,17 @@ document.addEventListener('submit', (event) => {
       setSpotReview(state, spotId, { comment }),
       comment.trim() ? '⭐ 한 줄 후기를 저장했습니다.' : '한 줄 후기를 비웠습니다.',
     );
+    return;
+  }
+
+  if (formType === 'spot-visit-time' || formType === 'spot-hotel-depart') {
+    const min = parseTimeToMinutes(String(formData.get('time') || ''));
+    if (min === null) {
+      showToast('시각을 입력해 주세요.');
+      return;
+    }
+    const legMin = formType === 'spot-hotel-depart' ? Number(form.dataset.legMin) || 0 : 0;
+    applySpotVisitTime(form.dataset.spotId, formatMinutesToTime((min + legMin) % 1440));
     return;
   }
 
