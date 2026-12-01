@@ -3522,6 +3522,14 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
         : '<p class="small muted" style="margin:6px 0;">선택한 조건·기준에 맞는 추천이 없습니다. 메뉴 필터나 ⚙️ 기준 변경에서 거리·영업 조건을 조정해 보세요.</p>';
 
   const resultsHtml = `
+    <div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
+      <a class="btn btn-sm btn-primary" id="nearby-google-search" href="${escapeHtml(buildGoogleMapsSearchUrl(reco.query, ctx.originCoords))}" target="_blank" rel="noopener noreferrer">🔎 구글 지도에서 ${reco.query ? `"${escapeHtml(reco.query)}" 검색` : '주변 맛집 보기'}</a>
+      ${
+        reco.query
+          ? `<button type="button" class="btn btn-sm btn-soft" data-action="add-nearby-query-spot">➕ "${escapeHtml(reco.query)}" 일정에 추가</button>`
+          : ''
+      }
+    </div>
     <div class="nearby-filter-sort-row">
       <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
         <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
@@ -3551,14 +3559,6 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
         `
         : ''
     }
-    <div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
-      <a class="btn btn-sm btn-primary" id="nearby-google-search" href="${escapeHtml(buildGoogleMapsSearchUrl(reco.query, ctx.originCoords))}" target="_blank" rel="noopener noreferrer">🔎 구글 지도에서 ${reco.query ? `"${escapeHtml(reco.query)}" 검색` : '주변 맛집 보기'}</a>
-      ${
-        reco.query
-          ? `<button type="button" class="btn btn-sm btn-soft" data-action="add-nearby-query-spot">➕ "${escapeHtml(reco.query)}" 일정에 추가</button>`
-          : ''
-      }
-    </div>
     <div class="nearby-reco-grid">${cardsHtml}</div>
     ${
       hiddenCount > 0
