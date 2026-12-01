@@ -5941,6 +5941,15 @@ img.magazine-photo-img {
   gap: 8px;
 }
 
+.travel-steps {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  word-break: keep-all;
+}
+
 .day3-countdown-grid {
   box-sizing: border-box;
   display: grid;

@@ -33,6 +33,7 @@ import {
   buildExternalTranslateLinks,
   buildFoodStampRally,
   buildGoogleMapsUrl,
+  getAccommodationMapQuery,
   buildKakaoFullScheduleText,
   buildPhotoGalleryState,
   buildPhraseAudioAssetUrl,
@@ -2884,6 +2885,13 @@ function renderProgressFillStyle(percent) {
   return `transform:scaleX(${(clamped / 100).toFixed(4)});`;
 }
 
+function renderTravelStepsHtml(view) {
+  if (view.completed || view.skipped || !view.travelSteps?.length) return '';
+  return `<span class="travel-steps">${view.travelSteps
+    .map((st) => `<span><strong>${escapeHtml(st.time)}</strong> ${escapeHtml(st.label)}</span>`)
+    .join('')}</span>`;
+}
+
 function renderTrainTimetableDetailsHtml(timetables, detailsKey, summaryTitle = '🕒 열차 시간표 · 다음 출발편 보기') {
   if (!Array.isArray(timetables) || timetables.length === 0) return '';
   const rowsHtml = timetables
@@ -3143,6 +3151,8 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
           ${milestonesHtml}
         </div>
         <p class="small muted" style="margin:6px 0 0;">🚇 ${escapeHtml(resolved.transitFromPrev)} · ${travelerCount}인 예상 ${formatJpy(resolved.estimatedJpy)}</p>
+        ${resolved.legSummary ? `<p class="small muted">🕒 ${escapeHtml(resolved.legSummary)}</p>` : ''}
+        ${renderTravelStepsHtml(resolved)}
         ${nowTimetableHtml}
         ${nowShiftBarHtml}
         <div class="now-more-footer">
@@ -3786,7 +3796,7 @@ function renderDay3ReturnCountdownCard(
         <span class="day3-countdown-sub">${escapeHtml(countdown.flightNo || countdown.airportLabel)}</span>
       </div>
     </div>
-    <div class="day3-reverse-meta">🧳 코인라커·수하물 정리 <strong>${escapeHtml(countdown.baggagePrepTime)}</strong>까지 · 🛂 수속 마감 참고 <strong>${escapeHtml(countdown.checkinCloseTime)}</strong> (출발 60분 전)</div>
+    <div class="day3-reverse-meta">🧳 코인라커·수하물 정리 <strong>${escapeHtml(countdown.baggagePrepTime)}</strong> 시작 · 🛂 수속 마감 참고 <strong>${escapeHtml(countdown.checkinCloseTime)}</strong> (출발 60분 전)</div>
     <form class="day3-return-time-form" data-form="day3-return-time-quick">
       <label class="day3-return-time-label small">
         <span>귀국편 출발 시각 변경</span>
@@ -4273,6 +4283,8 @@ function renderScheduleTab(summary) {
           <span class="spot-expand-hint" aria-hidden="true">${showRichSections ? '▲' : '▾'}</span>
         </div>
         <p class="spot-summary-line">${escapeHtml(compactSummaryLine)}</p>
+        ${r.legSummary ? `<p class="spot-summary-line">🕒 ${escapeHtml(r.legSummary)}</p>` : ''}
+        ${renderTravelStepsHtml(r)}
       </button>
     `;
 
@@ -6464,7 +6476,7 @@ function renderFlightTab() {
 
   const acc = state.accommodation || {};
   const accConfigured = hasConfiguredAccommodation(state);
-  const accMapQuery = acc.address || acc.name;
+  const accMapQuery = getAccommodationMapQuery(acc);
   const accMapUrl = accMapQuery ? buildGoogleMapsUrl(accMapQuery) : '';
 
   const clinic = state.clinicBooking || {};

@@ -5579,7 +5579,7 @@ const RAW_TRIP_DATA = {
           mapQuery: 'Nankai Namba Station Osaka',
           details: {
             address: 'Kansai International Airport Terminal 1 → Nankai Namba Station',
-            hours: '진에어 LJ0367 16:35 T1 도착 예정 · 입국 수속 약 35분',
+            hours: '진에어 LJ0367 16:35 T1 도착 예정',
             priceBreakdown: '라피트 1인 ¥1,490(3인 ¥4,470) / 공항급행 1인 ¥970(3인 ¥2,910) / 리무진 ¥1,300',
             highlights: [
               '입국심사 후 2층 연결통로 건너 간사이공항역(난카이선) 매표소·게이트 이동',
@@ -5599,7 +5599,7 @@ const RAW_TRIP_DATA = {
               perPersonJpy: 1490,
               costType: 'per-person',
               detail: '전 좌석 지정석 · 짐칸 넓음',
-              timetableNote: '배차 약 30분 간격 (매시 05·35분경) · 입국 후 17:35 탑승 예상',
+              timetableNote: '배차 약 30분 간격 (매시 05·35분경)',
             },
             {
               id: 'tr-d1-airport-express',
@@ -6533,7 +6533,7 @@ const RAW_TRIP_DATA = {
               '체크아웃 전 냉장고 안 마운자로를 꺼내 보냉백(기내 가방!)으로 이동',
               '100ml 초과 화장품·액체류는 위탁용 캐리어에 넣고 코인라커 보관',
             ],
-            notice: '11:15까지 다시 라커 앞으로 와야 11:30 공항 열차를 놓치지 않습니다.',
+            notice: '공항 이동 카드의 짐 회수 시작 시각까지 라커 앞으로 돌아오세요.',
           },
           transitOptions: [
             {
@@ -6796,7 +6796,7 @@ const RAW_TRIP_DATA = {
           mapQuery: 'Kansai International Airport Terminal 1',
           details: {
             address: '난카이 난바역 3층 특급 플랫폼 → 간사이공항역',
-            hours: '11:30 출발 목표 (12:15~12:20 공항 도착)',
+            hours: '12:20 공항 도착 마감 (출국 2시간 30분 전)',
             priceBreakdown: '라피트 1인 ¥1,490(3인 ¥4,470) / 급행 1인 ¥970(3인 ¥2,910) / 버스 ¥1,300',
             highlights: [
               '코인라커에서 짐 회수 후 3층 난카이 특급 플랫폼으로 이동',
@@ -6815,7 +6815,7 @@ const RAW_TRIP_DATA = {
               perPersonJpy: 1490,
               costType: 'per-person',
               detail: '지정석 · 3인 캐리어 넉넉히 보관',
-              timetableNote: '11:30 난바 출발 → 12:08 간사이공항 도착 (매시 00·30분)',
+              timetableNote: '매시 00·30분 출발 · 약 38분',
             },
             {
               id: 'tr-d3-airport-express',
@@ -6827,7 +6827,7 @@ const RAW_TRIP_DATA = {
               perPersonJpy: 970,
               costType: 'per-person',
               detail: 'ICOCA 태그 탑승 · 자유석',
-              timetableNote: '약 15분 간격 · 11:32 출발 → 12:17 도착 (¥1,560 절약)',
+              timetableNote: '약 15분 간격 · 약 45분 (¥1,560 절약)',
             },
             {
               id: 'tr-d3-airport-bus',
@@ -6851,7 +6851,7 @@ const RAW_TRIP_DATA = {
               perPersonJpy: 5667,
               costType: 'flat',
               detail: '난바 → 간사이공항 T1 출발층 직행',
-              timetableNote: '11:30 출발 → 약 12:15 T1 도착 · 캐리어 많을 때 편리',
+              timetableNote: '약 45분 · 캐리어 많을 때 편리',
             },
           ],
           planBs: [
