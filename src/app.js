@@ -5189,7 +5189,10 @@ function renderQuickOnboardingCard(summaryData) {
       ${renderScheduleTopSummaryHtml(summary)}
       ${renderNearbyZoneAlertBannerHtml()}
       ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
-      ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
+      ${(() => {
+        const nowHtml = renderNowBanner(nowInfo, summary, activeData, nowMs);
+        return nowHtml ? `<h2 class="simple-section-title">📍 현재 일정</h2>${nowHtml}` : '';
+      })()}
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
         <summary>🗓️ 전체 일정</summary>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
