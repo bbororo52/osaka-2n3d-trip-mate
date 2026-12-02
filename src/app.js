@@ -173,6 +173,7 @@ import {
   removeLockerMemo,
   removeRouteGapFoodRecommendation,
   removeShoppingItem,
+  resolveAutoActiveDayId,
   reorderDaySpots,
   replaceFlightAttachmentMeta,
   ROUTE_GAP_MOOD_OPTIONS,
@@ -364,6 +365,11 @@ let actionCheckPopTimer = null;
 let hasOverlayHistoryGuard = false;
 let lastOverlayOpenCount = 0;
 let ignoreNextOverlayPopstate = false;
+let activePhraseAudio = null;
+let activePhraseAudioCleanup = null;
+let activePhraseBlobUrl = '';
+let activePhraseFetchController = null;
+let speechPlaybackSeq = 0;
 let gpsState = { status: 'idle', coords: null, updatedAt: null, error: '' };
 let isOffline = typeof navigator !== 'undefined' ? navigator.onLine === false : false;
 let isSwReady = false;
@@ -789,7 +795,11 @@ function triggerUiFeedback(actionType, { spotId = null, label = '', dayId = null
   return fb;
 }
 
+let overlayHistoryPrevScrollRestoration = null;
+let pendingOverlayHistoryScrollY = null;
+
 function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
+  syncOverlayScrollLock();
   const nextCount = getOpenOverlayLayerCount({
     imageViewerSlot,
     vjwModalOpen,
@@ -815,6 +825,10 @@ function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
 
   if (transition.action === 'push' && typeof window.history.pushState === 'function') {
     try {
+      if ('scrollRestoration' in window.history && overlayHistoryPrevScrollRestoration === null) {
+        overlayHistoryPrevScrollRestoration = window.history.scrollRestoration;
+        window.history.scrollRestoration = 'manual';
+      }
       const baseState =
         window.history.state && typeof window.history.state === 'object' ? window.history.state : {};
       const nextHistoryState = { ...baseState, [OVERLAY_HISTORY_STATE_KEY]: true };
@@ -824,11 +838,20 @@ function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
     }
   } else if (transition.action === 'back' && typeof window.history.back === 'function') {
     try {
+      pendingOverlayHistoryScrollY = !overlayScrollLocked ? getEffectiveWindowScrollY() : null;
       ignoreNextOverlayPopstate = true;
       window.history.back();
     } catch {
       ignoreNextOverlayPopstate = false;
+      pendingOverlayHistoryScrollY = null;
     }
+  } else if (
+    !hasOverlayHistoryGuard &&
+    overlayHistoryPrevScrollRestoration !== null &&
+    'scrollRestoration' in window.history
+  ) {
+    window.history.scrollRestoration = overlayHistoryPrevScrollRestoration;
+    overlayHistoryPrevScrollRestoration = null;
   }
 }
 
@@ -857,6 +880,53 @@ function showToast(message, { undoable = false } = {}) {
 function setDragScrollLock(locked) {
   if (typeof document === 'undefined' || !document.body) return;
   document.body.classList.toggle('is-drag-scroll-locked', Boolean(locked));
+}
+
+let overlayScrollLocked = false;
+let overlayLockedScrollY = 0;
+
+function hasBlockingOverlayOpen() {
+  return Boolean(
+    imageViewerSlot ||
+    vjwModalOpen ||
+    pendingArrivalSpot ||
+    activePhraseId ||
+    activeCustomOverlay ||
+    pendingResetScope ||
+    basicInfoSheetOpen ||
+    planBSheetSpotId,
+  );
+}
+
+function getEffectiveWindowScrollY() {
+  if (overlayScrollLocked) return overlayLockedScrollY;
+  if (typeof window === 'undefined') return 0;
+  return Math.max(0, Math.round(window.scrollY || window.pageYOffset || 0));
+}
+
+function syncOverlayScrollLock() {
+  if (typeof document === 'undefined' || !document.body || !document.documentElement) return;
+  const shouldLock = hasBlockingOverlayOpen();
+  if (shouldLock && !overlayScrollLocked) {
+    overlayLockedScrollY = Math.max(
+      0,
+      Math.round((typeof window !== 'undefined' && (window.scrollY || window.pageYOffset)) || 0),
+    );
+    overlayScrollLocked = true;
+    document.documentElement.classList.add('is-overlay-scroll-locked');
+    document.body.classList.add('is-overlay-scroll-locked');
+    document.body.style.top = overlayLockedScrollY > 0 ? `-${overlayLockedScrollY}px` : '0px';
+  } else if (!shouldLock && overlayScrollLocked) {
+    const restoreY = overlayLockedScrollY;
+    overlayScrollLocked = false;
+    overlayLockedScrollY = 0;
+    document.documentElement.classList.remove('is-overlay-scroll-locked');
+    document.body.classList.remove('is-overlay-scroll-locked');
+    document.body.style.top = '';
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: restoreY, behavior: 'auto' });
+    }
+  }
 }
 
 function saveRoomCodeToBrowser(roomCode) {
@@ -1211,6 +1281,9 @@ function commitState(nextState, toastMsg = '', { undoable = false, skipSyncPush 
   const prevState = state;
   lastUndoSnapshot = undoable ? { prevState } : null;
   state = nextState;
+  if (prevState?.activeTab && state?.activeTab && prevState.activeTab !== state.activeTab) {
+    stopAllSpeech();
+  }
   const saveResult = profileStore.saveActiveState(state);
   if (saveResult.profiles) {
     profileState = {
@@ -2241,6 +2314,14 @@ function findDayBySpotId(tripData, spotId) {
   return tripData.days.find((day) => getDayAllSpots(day, state).some((s) => s.id === spotId)) || null;
 }
 
+function trackPromotedNowSpot(activeData, prevState, nextState) {
+  const prevNowId = getNowSpot(activeData, prevState)?.spot?.id || null;
+  const nextNowId = getNowSpot(activeData, nextState)?.spot?.id || null;
+  if (nextNowId && nextNowId !== prevNowId) {
+    recentPromotedNowSpotId = nextNowId;
+  }
+}
+
 function commitScheduleChangeWithDiff(spotId, nextState, toastMsg = '', options = {}) {
   const activeData = getActiveTripData();
   const targetDay = findDayBySpotId(activeData, spotId);
@@ -2295,8 +2376,9 @@ function applySpotVisitTime(spotId, time) {
 
 function switchTab(nextTab, { syncHash = true } = {}) {
   if (!nextTab) return;
+  stopAllSpeech();
   if (typeof window !== 'undefined' && state.activeTab) {
-    tabScrollPositions[state.activeTab] = window.scrollY || window.pageYOffset || 0;
+    tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
   }
   if (syncHash) {
     syncHashToTab(nextTab);
@@ -2460,8 +2542,7 @@ function renderOfflineStatusBanner() {
 }
 
 function getCurrentLocalMinutes() {
-  const now = new Date();
-  return now.getHours() * 60 + now.getMinutes();
+  return getJstTimeParts(Date.now()).totalMinutes;
 }
 
 function formatMinutesForTimeInput(min) {
@@ -2926,7 +3007,7 @@ function renderQuickIntroCardHtml() {
     {
       title: '1. 항공권 입력 · 자동 일정 세팅',
       desc: '항공권 사진이나 예약을 입력하면 날짜·공항 이동·숙소 동선이 자동으로 맞춰집니다.',
-      tag: '✈️ 시작 3초',
+      tag: '✈️ 빠른 시작',
     },
     {
       title: '2. Plan B·우천 교체 & 지출·면세',
@@ -3187,6 +3268,8 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       `
       : '';
 
+  const nowMapUrl = gpsState.coords ? buildGoogleMapsUrl(resolved.mapQuery, gpsState.coords) : resolved.mapUrl;
+
   return `
     <section class="now-card is-magazine ${isNowOverdue ? 'is-overdue' : ''} ${isEnteringNow ? 'is-entering' : ''}" aria-label="지금 갈 다음 스팟">
       ${nowMediaHtml}
@@ -3226,7 +3309,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       ${nowTransitOptionsHtml}
       <div class="now-actions">
         <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 완료</button>
-        <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
+        <a class="btn btn-primary" href="${escapeHtml(nowMapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
         <button type="button" class="btn btn-soft" data-action="toggle-now-details" aria-expanded="${String(nowDetailsExpanded)}" aria-controls="now-more-panel">${nowDetailsExpanded ? '접기 ▲' : '자세히 ▾'}</button>
       </div>
       ${(() => {
@@ -4705,7 +4788,7 @@ function renderScheduleTab(summary) {
             }</span>
             ${
               r.actualJpy !== null
-                ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (1인 ${formatJpy(r.perPersonActualJpy)})</span>`
+                ? `<span class="badge badge-matcha">실제 ${formatJpy(r.actualJpy)} (${formatKrw(toKrw(r.actualJpy))} · 1인 ${formatJpy(r.perPersonActualJpy)})</span>`
                 : ''
             }
           </div>
@@ -5168,7 +5251,7 @@ function renderQuickOnboardingCard(summaryData) {
         <div class="wizard-step-box quick-osaka-start-box">
           <div class="input-row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div>
-              <h2 class="section-title" style="margin:0;">⚡ 3초 만에 오사카 2박 3일 바로 시작</h2>
+              <h2 class="section-title" style="margin:0;">⚡ 오사카 2박 3일 3초 시작</h2>
               <p class="small muted" style="margin:2px 0 0;">출발일과 숙소 동네만 고르면 바로 내 일정·주변 맛집·회화가 열립니다.</p>
             </div>
           </div>
@@ -5217,8 +5300,11 @@ function renderQuickOnboardingCard(summaryData) {
 
         <details class="wizard-advanced-details" data-details-key="wizard-flight-advanced" ${flightAtts.length > 0 || flightOcr.status === 'running' || Boolean(flightOcr.parsed) ? 'open' : ''}>
           <summary class="wizard-advanced-summary">
-            <span>✈️ 항공권 사진 · 예약번호로 자세히 시작하기 (${flightAtts.length}/${MAX_FLIGHT_ATTACHMENTS}장)</span>
-            <span class="info-card-chevron" aria-hidden="true">▾</span>
+            <span>✈️ 항공권 사진·예약번호로 자세히 시작</span>
+            <span class="wizard-advanced-summary-right">
+              <span class="badge badge-accent">${flightAtts.length}/${MAX_FLIGHT_ATTACHMENTS}장</span>
+              <span class="info-card-chevron" aria-hidden="true">▾</span>
+            </span>
           </summary>
           <div class="wizard-advanced-body list-stack">
         <div class="input-row" style="justify-content:space-between;align-items:flex-start;gap:8px;margin-top:4px;">
@@ -5231,7 +5317,7 @@ function renderQuickOnboardingCard(summaryData) {
 
         <div class="wizard-step-box">
           <div class="input-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
-            <strong class="small">📷 항공권 이미지 여러 장 불러오기 · 동시 인식</strong>
+            <strong class="small">📷 항공권 사진 불러오기 · 자동 인식</strong>
             <div class="input-row">
               <label class="btn btn-sm btn-primary" style="cursor:pointer;">
                 📷 항공권 이미지 여러 장 불러오기
@@ -5425,7 +5511,9 @@ function renderQuickOnboardingCard(summaryData) {
     const routeStats = summarizeDayRouteStats(dayEval);
     const dayRouteUrl = buildDayRouteUrl(activeDaySpots, { originCoords: gpsState.coords || null });
     const dayRouteNames = activeDaySpots.map((s) => s.name || s.mapQuery || '').filter(Boolean).join(' → ');
-    const simpleDayRouteBarHtml = `
+    const simpleDayRouteBarHtml =
+      activeDaySpots.length > 0
+        ? `
       <div class="simple-day-route-bar" aria-label="오늘 동선 요약 및 공유">
         <span class="simple-day-route-stat">📍 ${escapeHtml(routeStats.summaryLabel)}</span>
         <div class="simple-day-route-actions">
@@ -5435,6 +5523,16 @@ function renderQuickOnboardingCard(summaryData) {
               : ''
           }
           <button type="button" class="btn btn-sm btn-ghost" data-action="share-or-copy-schedule">📤 공유</button>
+        </div>
+      </div>
+    `
+        : '';
+    const emptyDayScheduleHtml = `
+      <div class="empty-state-box is-compact empty-day-schedule-box">
+        <div class="small muted">아직 ${escapeHtml(currentDay.shortLabel)}에 등록된 일정이 없습니다. 아래에서 직접 추가하거나 주변 맛집·우천 추천에서 1탭으로 담아 보세요.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-action="jump-nearby-reco">🍽️ 주변 맛집 담기</button>
+          <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="details[data-details-key='custom-spot-add-${escapeHtml(currentDay.id)}'] summary">+ 일정 직접 추가</button>
         </div>
       </div>
     `;
@@ -5463,7 +5561,7 @@ function renderQuickOnboardingCard(summaryData) {
         <summary>🗓️ 전체 일정</summary>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
         ${simpleDayRouteBarHtml}
-        <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${dayEval.spots.filter((r) => !r.skipped).map(renderSpotCardItem).join('')}</section>
+        <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${activeDaySpots.length > 0 ? dayEval.spots.filter((r) => !r.skipped).map(renderSpotCardItem).join('') : emptyDayScheduleHtml}</section>
         ${customSpotAddHtml}
         ${skippedRowsHtml}
       </details>
@@ -5966,8 +6064,8 @@ function renderBudgetTab(summary) {
                   <strong>${formatJpy(item.amountJpy)}</strong>
                   ${
                     isPersonal
-                      ? '<span class="small muted">(개인 · 정산 제외)</span>'
-                      : `<span class="small muted">(1인 ${formatJpy(Math.round(item.amountJpy / count))})</span>`
+                      ? `<span class="small muted">(${formatKrw(toKrw(item.amountJpy))} · 개인 · 정산 제외)</span>`
+                      : `<span class="small muted">(${formatKrw(toKrw(item.amountJpy))} · 1인 ${formatJpy(Math.round(item.amountJpy / count))})</span>`
                   }
                 </span>
                 <div class="input-row" style="gap:6px;">
@@ -5984,7 +6082,7 @@ function renderBudgetTab(summary) {
         .join('')
     : `
       <div class="empty-state-box is-compact">
-        <div class="small muted">아직 추가 지출 내역이 없습니다. 숙소 2박 결제비, 병원 추가비, 편의점·ICOCA 충전 내역을 기록해 보세요.</div>
+        <div class="small muted">아직 기록된 지출이 없습니다. 위 빠른 칩(편의점·식사·교통)을 누르거나 아래에서 바로 입력해 보세요.</div>
         <div class="empty-state-actions">
           <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="form[data-form='extra-expense'] input[name='label']">+ 첫 지출 입력하기</button>
         </div>
@@ -6042,7 +6140,7 @@ function renderBudgetTab(summary) {
         .join('')
     : `
       <div class="empty-state-box is-compact">
-        <div class="small muted">아직 결제자별 지출이 없습니다. 누가 얼마를 냈는지 입력하면 1인당 더치페이 차액이 자동 계산됩니다.</div>
+        <div class="small muted">아직 결제자별 지출이 없습니다. 결제자 이름을 함께 남기면 1인당 더치페이 차액이 자동 계산됩니다.</div>
         <div class="empty-state-actions">
           <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="form[data-form='extra-expense'] input[name='payer']">+ 결제 내역 바로 입력</button>
         </div>
@@ -6256,7 +6354,7 @@ function renderBudgetTab(summary) {
         <div class="metric-box">
           <div class="metric-label">${count}인 총 환전금액</div>
           <div class="metric-value">${formatJpy(summary.totalBudgetJpy)}</div>
-          <div class="metric-sub">1인 ${formatJpy(summary.perPerson.budgetJpy)}</div>
+          <div class="metric-sub">1인 ${formatJpy(summary.perPerson.budgetJpy)}${summary.totalBudgetJpy > 0 ? ` · 약 ${formatKrw(toKrw(summary.totalBudgetJpy))}` : ''}</div>
         </div>
         <div class="metric-box">
           <div class="metric-label">${count}인 총 원화 금액</div>
@@ -7778,10 +7876,6 @@ function renderSpeechVoiceGenderBarHtml({ compact = false } = {}) {
   `;
 }
 
-let activePhraseAudio = null;
-let activePhraseBlobUrl = '';
-let speechPlaybackSeq = 0;
-
 function revokeActivePhraseBlobUrl() {
   if (!activePhraseBlobUrl) return;
   const targetUrl = activePhraseBlobUrl;
@@ -7797,13 +7891,35 @@ function revokeActivePhraseBlobUrl() {
 
 function stopAllSpeech() {
   speechPlaybackSeq += 1;
+  if (activePhraseFetchController) {
+    const controller = activePhraseFetchController;
+    activePhraseFetchController = null;
+    try {
+      controller.abort();
+    } catch {
+      // ignore abort error
+    }
+  }
   stopSpeech(typeof window !== 'undefined' ? window.speechSynthesis : globalThis?.speechSynthesis);
+  if (activePhraseAudioCleanup) {
+    const cleanup = activePhraseAudioCleanup;
+    activePhraseAudioCleanup = null;
+    try {
+      cleanup();
+    } catch {
+      // ignore cleanup error
+    }
+  }
   if (activePhraseAudio) {
     const prevAudio = activePhraseAudio;
     activePhraseAudio = null;
     try {
       prevAudio.pause?.();
       if ('currentTime' in prevAudio) prevAudio.currentTime = 0;
+      if (typeof prevAudio.removeAttribute === 'function') {
+        prevAudio.removeAttribute('src');
+        prevAudio.load?.();
+      }
     } catch {
       // ignore audio stop error
     }
@@ -7840,6 +7956,23 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
   };
 
   const wireAndPlay = (audio, sourceUrl, onAudioError) => {
+    if (playbackId !== speechPlaybackSeq) {
+      try {
+        audio.pause?.();
+      } catch {
+        // ignore stale pause error
+      }
+      return;
+    }
+    if (activePhraseAudioCleanup) {
+      const prevCleanup = activePhraseAudioCleanup;
+      activePhraseAudioCleanup = null;
+      try {
+        prevCleanup();
+      } catch {
+        // ignore cleanup error
+      }
+    }
     audio.preload = 'auto';
     audio.playsInline = true;
     audio.setAttribute?.('playsinline', '');
@@ -7849,24 +7982,34 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
     if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
     if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
     activePhraseAudio = audio;
+    let handledError = false;
+    let cleanup = () => {};
     const syncRate = () => {
+      if (playbackId !== speechPlaybackSeq || activePhraseAudio !== audio) return;
       audio.playbackRate = safeRate;
     };
     const handleEnded = () => {
-      if (activePhraseAudio === audio) {
-        activePhraseAudio = null;
-        revokeActivePhraseBlobUrl();
-      }
+      if (playbackId !== speechPlaybackSeq || activePhraseAudio !== audio) return;
+      if (activePhraseAudioCleanup === cleanup) activePhraseAudioCleanup = null;
+      cleanup();
+      activePhraseAudio = null;
+      revokeActivePhraseBlobUrl();
     };
-    let handledError = false;
     const handleError = () => {
-      if (handledError) return;
+      if (handledError || playbackId !== speechPlaybackSeq || activePhraseAudio !== audio) return;
       handledError = true;
-      if (activePhraseAudio === audio) {
-        activePhraseAudio = null;
-        onAudioError();
-      }
+      if (activePhraseAudioCleanup === cleanup) activePhraseAudioCleanup = null;
+      cleanup();
+      activePhraseAudio = null;
+      onAudioError();
     };
+    cleanup = () => {
+      audio.removeEventListener?.('loadedmetadata', syncRate);
+      audio.removeEventListener?.('playing', syncRate);
+      audio.removeEventListener?.('ended', handleEnded);
+      audio.removeEventListener?.('error', handleError);
+    };
+    activePhraseAudioCleanup = cleanup;
     audio.addEventListener('loadedmetadata', syncRate, { once: true });
     audio.addEventListener('playing', syncRate, { once: true });
     audio.addEventListener('ended', handleEnded, { once: true });
@@ -7876,11 +8019,23 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
       if (typeof audio.load === 'function') audio.load();
     }
     const playPromise = typeof audio.play === 'function' ? audio.play() : null;
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch((err) => {
-        if (err?.name === 'AbortError') return;
-        handleError();
-      });
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise.then(
+        () => {
+          if (playbackId !== speechPlaybackSeq || activePhraseAudio !== audio) {
+            try {
+              audio.pause?.();
+              if ('currentTime' in audio) audio.currentTime = 0;
+            } catch {
+              // ignore stale pause error
+            }
+          }
+        },
+        (err) => {
+          if (playbackId !== speechPlaybackSeq || err?.name === 'AbortError') return;
+          handleError();
+        },
+      );
     }
   };
 
@@ -7900,12 +8055,15 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
       fallbackToWebSpeech();
       return;
     }
-    fetch(phraseAudioUrl, { cache: 'no-store' })
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    activePhraseFetchController = controller;
+    fetch(phraseAudioUrl, { cache: 'no-store', ...(controller ? { signal: controller.signal } : {}) })
       .then((resp) => {
         if (!resp.ok) throw new Error('Audio fetch failed');
         return resp.blob();
       })
       .then((blob) => {
+        if (activePhraseFetchController === controller) activePhraseFetchController = null;
         if (playbackId !== speechPlaybackSeq) return;
         revokeActivePhraseBlobUrl();
         const blobUrl = URL.createObjectURL(blob);
@@ -7924,7 +8082,9 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
         }
         tryPlayAudioUrl(blobUrl, onBlobError);
       })
-      .catch(() => {
+      .catch((err) => {
+        if (activePhraseFetchController === controller) activePhraseFetchController = null;
+        if (playbackId !== speechPlaybackSeq || err?.name === 'AbortError') return;
         fallbackToWebSpeech();
       });
   };
@@ -8028,7 +8188,7 @@ function renderLockerMemosSection() {
           .join('')
       : `
         <div class="empty-state-box is-compact">
-          <div class="small muted">아직 등록된 코인라커 메모가 없습니다. 캐리어·쇼핑백을 맡긴 위치와 비밀번호를 기록하면 동행자 모두 바로 확인할 수 있습니다.</div>
+          <div class="small muted">아직 저장된 코인라커 메모가 없습니다. 캐리어·쇼핑백을 맡긴 위치와 비밀번호를 적어 두면 동행자와 바로 공유됩니다.</div>
           <div class="empty-state-actions">
             <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="form[data-form='locker-memo'] input[name='location']">🔐 첫 코인라커 바로 기록</button>
           </div>
@@ -8074,7 +8234,7 @@ function renderLockerMemosSection() {
             <input type="number" name="feeJpy" class="input" min="0" step="100" placeholder="예: 700" />
           </label>
           <label class="field-label" style="grid-column:1 / -1;">
-            추가 메모 (Enter 줄넘김 · Ctrl+Enter 저장)
+            추가 메모 (선택)
             <textarea name="memo" class="input note-textarea" rows="2" placeholder="예: 22시 이후 개찰구 닫힘 주의"></textarea>
           </label>
           <div style="display:flex;align-items:flex-end;grid-column:1 / -1;">
@@ -8759,12 +8919,14 @@ function renderPlanBSheet() {
   if (!planBSheetSpotId) {
     planBSheetEl.classList.add('hidden');
     planBSheetEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const found = findSpotById(planBSheetSpotId);
   if (!found) {
     planBSheetEl.classList.add('hidden');
     planBSheetEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const wasHidden = planBSheetEl.classList.contains('hidden');
@@ -9029,8 +9191,11 @@ function renderPlanBSheet() {
     skipSectionHtml;
   planBSheetEl.classList.remove('hidden');
   planBSheetEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   hydrateOfficialOgPhotosInDom(planBSheetBodyEl);
   if (wasHidden) {
+    const panel = planBSheetEl.querySelector('.sheet-panel');
+    if (panel) panel.scrollTop = 0;
     focusDialogPanel(planBSheetEl);
   }
 }
@@ -9041,6 +9206,7 @@ function renderResetConfirmModal() {
     resetModalBackedUp = false;
     resetModalEl.classList.add('hidden');
     resetModalEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const wasHidden = resetModalEl.classList.contains('hidden');
@@ -9073,6 +9239,7 @@ function renderResetConfirmModal() {
   `;
   resetModalEl.classList.remove('hidden');
   resetModalEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   if (wasHidden) {
     focusDialogPanel(resetModalEl);
   }
@@ -9083,6 +9250,7 @@ function renderBasicInfoSheet({ force = false } = {}) {
   if (!basicInfoSheetOpen) {
     basicInfoSheetEl.classList.add('hidden');
     basicInfoSheetEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const wasHidden = basicInfoSheetEl.classList.contains('hidden');
@@ -9168,8 +9336,11 @@ function renderBasicInfoSheet({ force = false } = {}) {
   basicInfoSheetEl.setAttribute('aria-label', '여행 기본정보 설정');
   basicInfoSheetEl.classList.remove('hidden');
   basicInfoSheetEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   hydrateBookingFormDraftsInDom(basicInfoSheetBodyEl);
   if (wasHidden) {
+    const panel = basicInfoSheetEl.querySelector('.sheet-panel');
+    if (panel) panel.scrollTop = 0;
     focusDialogPanel(basicInfoSheetEl);
   }
 }
@@ -9195,8 +9366,11 @@ function renderPhraseOverlay() {
   const overlayEl = ensurePhraseOverlayEl();
   if (!overlayEl) return;
   if (!activePhraseId && !activeCustomOverlay) {
+    const wasVisible = !overlayEl.classList.contains('hidden');
     overlayEl.classList.add('hidden');
     overlayEl.setAttribute('aria-hidden', 'true');
+    if (wasVisible) stopAllSpeech();
+    syncOverlayScrollLock();
     return;
   }
 
@@ -9285,6 +9459,7 @@ function renderPhraseOverlay() {
   overlayEl.setAttribute('aria-label', `${active.category}: ${active.ko}` || '큰 글씨 일본어 회화 카드');
   overlayEl.classList.remove('hidden');
   overlayEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   if (wasHidden) {
     focusDialogPanel(overlayEl);
   }
@@ -9399,6 +9574,7 @@ function renderImageViewerModal() {
   if (!imageViewerSlot) {
     imageViewerModalEl.classList.add('hidden');
     imageViewerModalEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const wasHidden = imageViewerModalEl.classList.contains('hidden');
@@ -9426,6 +9602,7 @@ function renderImageViewerModal() {
       imageViewerGalleryIndex = 0;
       imageViewerModalEl.classList.add('hidden');
       imageViewerModalEl.setAttribute('aria-hidden', 'true');
+      syncOverlayScrollLock();
       return;
     }
     const idx = Math.max(0, Math.min(list.length - 1, Number(imageViewerGalleryIndex || 0)));
@@ -9569,14 +9746,19 @@ function renderImageViewerModal() {
     }
   }
 
-  const activeThumb = imageViewerStageEl.querySelector('.image-viewer-thumb.is-active');
-  if (activeThumb && typeof activeThumb.scrollIntoView === 'function') {
-    activeThumb.scrollIntoView({ inline: 'center', block: 'nearest' });
+  const thumbsEl = imageViewerStageEl.querySelector('.image-viewer-thumbs');
+  const activeThumb = thumbsEl?.querySelector('.image-viewer-thumb.is-active');
+  if (thumbsEl && activeThumb) {
+    const targetLeft = Math.max(0, activeThumb.offsetLeft - (thumbsEl.clientWidth - activeThumb.clientWidth) / 2);
+    thumbsEl.scrollLeft = targetLeft;
   }
 
   imageViewerModalEl.classList.remove('hidden');
   imageViewerModalEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   if (wasHidden) {
+    imageViewerStageEl.scrollTop = 0;
+    imageViewerStageEl.scrollLeft = 0;
     focusDialogPanel(imageViewerModalEl);
   }
 }
@@ -9586,6 +9768,7 @@ function renderVjwQrModal() {
   if (!vjwModalOpen) {
     vjwModalEl.classList.add('hidden');
     vjwModalEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const wasHidden = vjwModalEl.classList.contains('hidden');
@@ -9614,37 +9797,28 @@ function renderVjwQrModal() {
             </label>
           `
       }
-      <div class="small muted">${escapeHtml(metaDesc)}</div>
+      <div class="small muted vjw-qr-meta">${escapeHtml(metaDesc)}</div>
     </div>
-    <div class="input-row" style="justify-content:space-between;flex-wrap:wrap;">
-      <div class="input-row">
-        ${
-          meta || previewUrl
-            ? `
-              <label class="btn btn-sm btn-primary" style="cursor:pointer;">
-                📷 QR 이미지 교체
-                <input type="file" accept="image/*" data-vjw-input="immigration" style="display:none;" />
-              </label>
-            `
-            : ''
-        }
-        ${
-          previewUrl
-            ? `<button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="${escapeHtml(storageSlot)}">🔍 크게 보기</button>`
-            : ''
-        }
-        ${
-          meta || previewUrl
-            ? `<button type="button" class="btn btn-sm btn-ghost" data-action="remove-vjw-qr" data-vjw-slot="${escapeHtml(slot)}">🗑️ 삭제</button>`
-            : ''
-        }
-      </div>
-      <a class="btn btn-sm btn-soft" href="https://www.vjw.digital.go.jp/" target="_blank" rel="noopener noreferrer">🌐 VJW 공식 사이트</a>
+    <div class="vjw-modal-actions">
+      ${
+        meta || previewUrl
+          ? `
+            <label class="btn btn-sm btn-primary" style="cursor:pointer;">
+              📷 QR 이미지 교체
+              <input type="file" accept="image/*" data-vjw-input="immigration" style="display:none;" />
+            </label>
+            <button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="${escapeHtml(storageSlot)}">🔍 크게 보기</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="remove-vjw-qr" data-vjw-slot="${escapeHtml(slot)}">🗑️ 삭제</button>
+          `
+          : ''
+      }
+      <a class="btn btn-sm btn-soft ${meta || previewUrl ? '' : 'is-full'}" href="https://www.vjw.digital.go.jp/" target="_blank" rel="noopener noreferrer">🌐 VJW 공식 사이트</a>
     </div>
   `;
   vjwModalEl.setAttribute('aria-label', 'Visit Japan Web 통합 QR 보관함');
   vjwModalEl.classList.remove('hidden');
   vjwModalEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   if (wasHidden) {
     focusDialogPanel(vjwModalEl);
   }
@@ -9655,6 +9829,7 @@ function renderArrivalConfirmModal() {
   if (!pendingArrivalSpot) {
     arrivalModalEl.classList.add('hidden');
     arrivalModalEl.setAttribute('aria-hidden', 'true');
+    syncOverlayScrollLock();
     return;
   }
   const wasHidden = arrivalModalEl.classList.contains('hidden');
@@ -9685,6 +9860,7 @@ function renderArrivalConfirmModal() {
   `;
   arrivalModalEl.classList.remove('hidden');
   arrivalModalEl.setAttribute('aria-hidden', 'false');
+  syncOverlayScrollLock();
   if (wasHidden) {
     focusDialogPanel(arrivalModalEl);
   }
@@ -10491,7 +10667,8 @@ function render() {
 
     const hasSkeleton = Boolean(mainEl.querySelector('.boot-skeleton'));
     const isSameTab = !hasSkeleton && lastRenderedTab === state.activeTab;
-    const shouldPreserveScroll = isSameTab && !skipNextScrollRestore && typeof window !== 'undefined';
+    const shouldPreserveScroll =
+      isSameTab && !skipNextScrollRestore && !overlayScrollLocked && typeof window !== 'undefined';
     const openDetailsKeys = isSameTab
       ? new Set(
           Array.from(mainEl.querySelectorAll('details[data-details-key][open]')).map(
@@ -11675,7 +11852,7 @@ document.addEventListener('click', (event) => {
     if (estJpy > 0) {
       triggerActionFeedback('expense');
       commitState(
-        updateSettings(state, { totalBudgetJpy: estJpy }),
+        updateSettings(state, { totalBudgetJpy: estJpy, totalBudgetKrw: null }),
         `코스 예상 총액 ${formatJpy(estJpy)}으로 예산을 자동 채웠습니다.`,
       );
     }
@@ -11691,17 +11868,21 @@ document.addEventListener('click', (event) => {
         parentDetails.open = true;
         parentDetails = parentDetails.parentElement?.closest('details') || null;
       }
+      const focusTarget =
+        targetEl.tagName === 'SUMMARY'
+          ? targetEl.parentElement?.querySelector('input:not([type="hidden"]), textarea, select') || targetEl
+          : targetEl;
       if (typeof targetEl.scrollIntoView === 'function') {
         targetEl.scrollIntoView({
           behavior: prefersReducedMotion() ? 'auto' : 'smooth',
           block: 'center',
         });
       }
-      if (typeof targetEl.focus === 'function') {
+      if (typeof focusTarget.focus === 'function') {
         try {
-          targetEl.focus({ preventScroll: true });
+          focusTarget.focus({ preventScroll: true });
         } catch {
-          targetEl.focus();
+          focusTarget.focus();
         }
       }
     }
@@ -12412,6 +12593,7 @@ document.addEventListener('click', (event) => {
     const activeData = getActiveTripData();
     const spotDay = findDayBySpotId(activeData, spotId);
     const nextState = toggleSpotSkip(state, spotId);
+    trackPromotedNowSpot(activeData, state, nextState);
     if (!wasSkipped) {
       openSpotDetails.delete(spotId);
       openSpotDrawers.delete(spotId);
@@ -12483,11 +12665,14 @@ document.addEventListener('click', (event) => {
 
   if (action === 'reset-day-order') {
     const { dayId } = actionEl.dataset;
-    const targetDay = getActiveTripData().days.find((d) => d.id === dayId);
+    const activeData = getActiveTripData();
+    const targetDay = activeData.days.find((d) => d.id === dayId);
     const anchorId = (targetDay ? getDayAllSpots(targetDay, state)[0]?.id : '') || '';
+    const nextState = resetDaySpotOrder(state, dayId);
+    trackPromotedNowSpot(activeData, state, nextState);
     commitScheduleChangeWithDiff(
       anchorId,
-      resetDaySpotOrder(state, dayId),
+      nextState,
       '일정 순서를 기본 추천 순서로 초기화했습니다.',
     );
     return;
@@ -12583,6 +12768,7 @@ document.addEventListener('click', (event) => {
     const activeData = getActiveTripData();
     const spotDay = findDayBySpotId(activeData, spotId);
     const nextState = toggleSpotSkip(state, spotId);
+    trackPromotedNowSpot(activeData, state, nextState);
     if (!wasSkipped) {
       openSpotDetails.delete(spotId);
       openSpotDrawers.delete(spotId);
@@ -12739,6 +12925,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'swap-translate-dir') {
+    stopAllSpeech();
     translatorUiState = {
       ...translatorUiState,
       direction: translatorUiState.direction === 'ja-ko' ? 'ko-ja' : 'ja-ko',
@@ -12848,6 +13035,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'open-translated-overlay') {
     if (!translatorUiState.translatedText) return;
+    stopAllSpeech();
     if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     const isJaToKo = translatorUiState.direction === 'ja-ko';
     activePhraseId = null;
@@ -12866,6 +13054,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-phrase-overlay') {
+    stopAllSpeech();
     if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     activeCustomOverlay = null;
     activePhraseId = actionEl.dataset.phraseId || null;
@@ -12876,6 +13065,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-quick-phrase') {
+    stopAllSpeech();
     if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     const activeData = getActiveTripData();
     const nowInfo = getNowSpot(activeData, state);
@@ -12912,6 +13102,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'open-taxi-hotel-card') {
+    stopAllSpeech();
     if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     const activeData = getActiveTripData();
     const card = buildTaxiHotelCardData(activeData, state);
@@ -13722,7 +13913,7 @@ document.addEventListener('submit', (event) => {
     const flightCostKrw = flightConv ? flightConv.totalKrw : undefined;
     const exchangeRate = Number.isFinite(krwPer100) && krwPer100 > 0 ? krwPer100 / 100 : state.settings.exchangeRate;
     editingInfoSections.delete('budget-settings');
-    clearBookingFormDrafts(['budget-settings', 'basic-info-sheet']);
+    clearBookingFormDrafts(['budget-settings', 'basic-info-sheet', 'integrated-settings', 'quick-onboarding']);
     commitState(
       updateSettings(state, { exchangeRate, totalBudgetJpy, totalBudgetKrw, travelerCount, flightCostKrw }),
       '인원·환율·환전 금액·전체 예산·항공권 설정을 저장했습니다.',
@@ -14649,7 +14840,10 @@ document.addEventListener('input', (event) => {
 });
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('pagehide', flushVisibleBookingFormDrafts);
+  window.addEventListener('pagehide', () => {
+    stopAllSpeech();
+    flushVisibleBookingFormDrafts();
+  });
   window.addEventListener('beforeunload', flushVisibleBookingFormDrafts);
 }
 
@@ -14877,6 +15071,19 @@ if (typeof window !== 'undefined') {
   window.addEventListener('popstate', () => {
     if (ignoreNextOverlayPopstate) {
       ignoreNextOverlayPopstate = false;
+      const restoreY = pendingOverlayHistoryScrollY;
+      pendingOverlayHistoryScrollY = null;
+      if (restoreY !== null && !overlayScrollLocked && !hasBlockingOverlayOpen()) {
+        window.scrollTo({ top: restoreY, behavior: 'auto' });
+      }
+      if (
+        !hasOverlayHistoryGuard &&
+        overlayHistoryPrevScrollRestoration !== null &&
+        'scrollRestoration' in window.history
+      ) {
+        window.history.scrollRestoration = overlayHistoryPrevScrollRestoration;
+        overlayHistoryPrevScrollRestoration = null;
+      }
       return;
     }
     const target = resolveNextOverlayToClose({
@@ -14960,6 +15167,16 @@ if (initialQueryDay) {
   state = setActiveDay(state, initialQueryDay);
   if (!initialHashTab) {
     state = setActiveTab(state, 'schedule');
+  }
+} else if (state.activeDayId === 'day1') {
+  const bootTrip = getActiveTripData();
+  const bootJst = getJstTimeParts(Date.now());
+  const isDuringTrip = (bootTrip?.days || []).some((d) => d?.isoDate === bootJst.isoDate);
+  if (isDuringTrip) {
+    const autoDayId = resolveAutoActiveDayId(bootTrip, state);
+    if (autoDayId && autoDayId !== state.activeDayId) {
+      state = setActiveDay(state, autoDayId);
+    }
   }
 }
 if (initialHashTab) {
@@ -15228,6 +15445,13 @@ if (typeof document !== 'undefined') {
     (event) => {
       if (activeDrag) {
         event.preventDefault();
+        return;
+      }
+      if (
+        overlayScrollLocked &&
+        event.target?.closest?.('.sheet-backdrop, .modal-backdrop, .phrase-overlay-backdrop, .image-viewer-backdrop')
+      ) {
+        event.preventDefault();
       }
     },
     { passive: false },
@@ -15272,9 +15496,11 @@ if (typeof document !== 'undefined') {
     if (nextOrder.every((id, idx) => id === currentOrder[idx])) return;
 
     const savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const nextState = reorderDaySpots(state, dragState.dayId, nextOrder, getDayAllSpots(day, state));
+    trackPromotedNowSpot(activeData, state, nextState);
     commitScheduleChangeWithDiff(
       dragState.spotId,
-      reorderDaySpots(state, dragState.dayId, nextOrder, getDayAllSpots(day, state)),
+      nextState,
       '일정 순서를 변경하고 시각·이동 경로를 자동 재계산했습니다!',
       { undoable: true },
     );
@@ -15299,7 +15525,7 @@ function saveResumeViewState() {
         ts: Date.now(),
         tab: state.activeTab,
         dayId: state.activeDayId,
-        scrollY: Math.round(window.scrollY || 0),
+        scrollY: getEffectiveWindowScrollY(),
         openSpotIds: Array.from(openSpotDetails),
         forceRain: Boolean(weatherUiState.forceRain),
       }),
@@ -15386,6 +15612,7 @@ if (typeof window !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         hiddenAtMs = Date.now();
+        stopAllSpeech();
         flushVisibleBookingFormDrafts();
         return;
       }

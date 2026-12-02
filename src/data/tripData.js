@@ -33,10 +33,10 @@ function parseClosedDaysFromText(text = '') {
   const raw = typeof text === 'string' ? text.trim() : '';
   if (!raw) return [];
   const days = new Set();
-  const regex = /([일월화수목금토](?:요일)?(?:\s*[·,/]\s*[일월화수목금토](?:요일)?)*)\s*(?:정기\s*)?(?:휴무|휴관|휴장)/g;
+  const regex = /([일월화수목금토](?:요일)?(?:\s*[·,/]\s*[일월화수목금토](?:요일)?)*)\s*(?:정기\s*)?(?:휴무|휴관|휴장)(?!\s*없음)/g;
   let m;
   while ((m = regex.exec(raw)) !== null) {
-    const tokens = m[1].match(/[일월화수목금토]/g) || [];
+    const tokens = m[1].replace(/요일/g, '').match(/[일월화수목금토]/g) || [];
     for (const ch of tokens) {
       if (Object.prototype.hasOwnProperty.call(KO_WEEKDAY_TO_INDEX, ch)) {
         days.add(KO_WEEKDAY_TO_INDEX[ch]);
@@ -49,7 +49,7 @@ function parseClosedDaysFromText(text = '') {
 function parseOpenHoursTextToBusinessHours(openHoursText = '', fallbackCloseTime = '') {
   const raw = typeof openHoursText === 'string' ? openHoursText.trim() : '';
   const closedDays = parseClosedDaysFromText(raw);
-  const match = raw.match(/(\d{1,2}:\d{2})\s*[~-]\s*(\d{1,2}:\d{2})/);
+  const match = raw.match(/(\d{1,2}:\d{2})\s*[~-]\s*(?:익일\s*)?(\d{1,2}:\d{2})/);
   if (match) {
     return {
       is24Hours: false,
@@ -337,7 +337,7 @@ const RAW_NEARBY_FOOD_POOL = {
       area: '도톤보리 메인',
       foodCategory: 'okonomi',
       walkHint: '도보 3분',
-      signature: '모단야키 · 네기야키 3인',
+      signature: '모던야키 · 네기야키 3인',
       estimatedJpy: 7500,
       closeTime: '22:00',
       peakNote: '저녁 피크 대기 15~30분',
@@ -604,7 +604,7 @@ const RAW_NEARBY_FOOD_POOL = {
       area: '우메다 스카이빌딩 B1',
       foodCategory: 'okonomi',
       walkHint: '우메다 스카이빌딩 내',
-      signature: '모단야키 · 스지야키 3인',
+      signature: '모던야키 · 스지야키 3인',
       estimatedJpy: 5700,
       closeTime: '21:30',
       peakNote: '저녁 피크 대기 30~40분',
@@ -715,7 +715,7 @@ const RAW_NEARBY_FOOD_POOL = {
     },
     {
       id: 'nf-cs-morinomiya-katsu',
-      name: '큐즈몰 모리노미야 푸드코드 · 돈카츠',
+      name: '큐즈몰 모리노미야 푸드코트 · 돈카츠',
       area: '모리노미야역 큐즈몰 2층',
       foodCategory: 'meat',
       walkHint: '오사카성 공원 도보 6분',
@@ -1019,9 +1019,23 @@ const AWARD_ZONE_PHOTO_KEYS = {
   shinsekai: 'tsutenkaku',
 };
 
+const INDEX_TO_KO_WEEKDAY = ['일', '월', '화', '수', '목', '금', '토'];
+
+function formatAwardHolidayNote(closedIndices = [], offDays = '') {
+  const trimmedOff = typeof offDays === 'string' ? offDays.trim() : '';
+  if (trimmedOff) {
+    return trimmedOff.length === 1 ? `${trimmedOff}요일 휴무` : `${trimmedOff} 휴무`;
+  }
+  if (!Array.isArray(closedIndices) || closedIndices.length === 0) return '';
+  const names = closedIndices.map((idx) => INDEX_TO_KO_WEEKDAY[idx]).filter(Boolean);
+  if (names.length === 0) return '';
+  return names.length === 1 ? `${names[0]}요일 휴무` : `${names.join('·')} 휴무`;
+}
+
 function buildAwardFoodItem([zone, id, name, foodCategory, station, award, lat, lng, mapQuery, hours = '', offDays = '']) {
   const [ranges, ...closed] = hours.split('#');
   const spans = ranges ? ranges.split(',').map((r) => r.split('-')) : [];
+  const closedDays = closed.filter(Boolean).map(Number);
   const photos = PLACE_MEDIA_CATALOG.categoryPhotos;
   return {
     id,
@@ -1033,7 +1047,8 @@ function buildAwardFoodItem([zone, id, name, foodCategory, station, award, lat, 
     estimatedJpy: 0,
     priceUnknown: true,
     hoursUnknown: spans.length === 0,
-    holidayNote: offDays ? `${offDays} 휴무` : '',
+    closeTime: spans.length ? spans[spans.length - 1][1] : '',
+    holidayNote: formatAwardHolidayNote(closedDays, offDays),
     tip: '가격은 미확인. 영업시간·휴무는 방문 전 지도 앱에서 확인.',
     mapQuery,
     coords: { lat, lng },
@@ -1044,7 +1059,7 @@ function buildAwardFoodItem([zone, id, name, foodCategory, station, award, lat, 
           open: spans[0][0],
           close: spans[spans.length - 1][1],
           breaks: spans.length > 1 ? [{ start: spans[0][1], end: spans[1][0] }] : [],
-          closedDays: closed.map(Number),
+          closedDays,
         }
       : null,
     media: {
@@ -8280,7 +8295,7 @@ const RAW_NEARBY_SIGHTSEEING_POOL = {
       area: '난바 그랜드 카게츠 옆',
       sightCategory: 'walk',
       walkHint: '난바역 도보 3분',
-      highlight: '다코야키 팬·일본 주방칼·음식 모형(샘플) 전문 아케이드',
+      highlight: '타코야키 팬·일본 주방칼·음식 모형(샘플) 전문 아케이드',
       bestTime: '오전 10:30~17:30',
       estimatedJpy: 0,
       openHours: '10:00~18:00 (지붕 있음)',
@@ -8413,7 +8428,7 @@ const RAW_NEARBY_SIGHTSEEING_POOL = {
       highlight: '10층 유리창에서 내려다보는 오사카성 파노라마 뷰',
       bestTime: '오전·우천 실내 대안',
       estimatedJpy: 1800,
-      openHours: '09:30~17:00 (화 휴관)',
+      openHours: '09:30~17:00 (화요일 휴관)',
       tip: '비가 오거나 너무 추울 때 실내에서 쾌적하게 오사카성 뷰와 역사를 구경하기 좋습니다.',
       mapQuery: 'Osaka Museum of History',
       durationMin: 60,
@@ -8779,7 +8794,7 @@ const RAW_TRIP_DATA = {
   ],
   clinicNotice: [
     '특정 병원의 당일 처방·재고·가격은 시점에 따라 달라질 수 있으므로, 방문 전 외국인 진료 가능 여부·당일 재고·용량별 가격을 반드시 사전 예약으로 확인하세요.',
-    '처방 직후 마운자로는 숙소 냉장고(2~8°C, 동결 금지)에 보관하고, 귀국 날에는 보냉백에 넣어 기내 수하물로 휴대하세요(위탁수하물 수화물칸 동결/분실 금지).',
+    '처방 직후 마운자로는 숙소 냉장고(2~8°C, 동결 금지)에 보관하고, 귀국 날에는 보냉백에 넣어 기내 수하물로 휴대하세요(위탁수하물 화물칸 동결/분실 금지).',
     '한국 입국 시 전문의약품 자가사용 반입 규정(처방전·진료영수증 지참 및 허용 수량)을 출국 전에 반드시 확인하세요.',
   ],
   defaultClinicBooking: {
@@ -8853,7 +8868,7 @@ const RAW_TRIP_DATA = {
           details: {
             address: 'Kansai International Airport Terminal 1 → Nankai Namba Station',
             hours: '진에어 LJ0367 16:35 T1 도착 예정',
-            priceBreakdown: '라피트 1인 ¥1,490(3인 ¥4,470) / 공항급행 1인 ¥970(3인 ¥2,910) / 리무진 ¥1,300',
+            priceBreakdown: '라피트 1인 ¥1,490(3인 ¥4,470) / 공항급행 1인 ¥970(3인 ¥2,910) / 리무진 1인 ¥1,300',
             highlights: [
               '입국심사 후 2층 연결통로 건너 간사이공항역(난카이선) 매표소·게이트 이동',
               '라피트는 지정석이라 3명 캐리어 적재 및 착석이 편리',
@@ -8922,7 +8937,8 @@ const RAW_TRIP_DATA = {
               signature: 'ICOCA 태그 탑승 3인 합계 (1인 ¥970, 약 45분)',
               estimatedJpy: 2910,
               tip: '교통카드만 찍고 바로 타는 급행이라 3명이 나란히 앉아 편하게 이동하기 좋음.',
-              mapQuery: 'Nankai Airport Express Kansai Airport',
+              coords: { lat: 34.4347, lng: 135.244 },
+              mapQuery: 'Kansai Airport Station Nankai Osaka',
             },
           ],
         },
@@ -9058,6 +9074,7 @@ const RAW_TRIP_DATA = {
               name: '난바 파크스 루프탑 가든 산책',
               area: '난카이 난바역 직결',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6615, lng: 135.5018 },
               durationMin: 35,
               walkHint: '유람선 매진·우천 시',
               signature: '무료 옥상 야경 정원 산책',
@@ -9072,6 +9089,7 @@ const RAW_TRIP_DATA = {
               name: '호젠지 골목 · 에비스바시 야경 산책',
               area: '도톤보리 호젠지',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6679, lng: 135.5026 },
               durationMin: 30,
               walkHint: '대기 없이 가볍게 산책할 때',
               signature: '이끼 부처·전통 골목 산책 & 글리코상 인증샷',
@@ -9148,6 +9166,7 @@ const RAW_TRIP_DATA = {
               name: '치보 도톤보리 본점 (대형 좌석)',
               area: '도톤보리 중심',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6688, lng: 135.5039 },
               durationMin: 60,
               foodCategory: 'okonomi',
               walkHint: '도보 4분 거리 · 3인석 회전 빠름',
@@ -9164,6 +9183,7 @@ const RAW_TRIP_DATA = {
               name: '미즈노 (美津の)',
               area: '도톤보리 메인',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6684, lng: 135.5032 },
               durationMin: 60,
               foodCategory: 'okonomi',
               walkHint: '도보 3분 거리',
@@ -9185,7 +9205,7 @@ const RAW_TRIP_DATA = {
           closeTime: '21:00',
           businessHours: { open: '10:30', close: '21:00', breaks: [] },
           peakNote: '20:00 전후 줄 10~15분',
-          holidayNote: '21:00 마감 · 재료소진 주의',
+          holidayNote: '21:00 마감 · 재료 소진 주의',
           category: '간식',
           costCategory: 'food',
           isFoodSpot: true,
@@ -9243,6 +9263,7 @@ const RAW_TRIP_DATA = {
               name: '쿠쿠루 도톤보리 본점',
               area: '도톤보리 강변',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6688, lng: 135.5009 },
               durationMin: 35,
               foodCategory: 'cafe',
               walkHint: '도보 5분 거리',
@@ -9258,6 +9279,7 @@ const RAW_TRIP_DATA = {
               name: '아카오니 도톤보리 본점',
               area: '도톤보리 남쪽',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6682, lng: 135.5025 },
               durationMin: 35,
               foodCategory: 'cafe',
               walkHint: '도보 4분 거리',
@@ -9333,7 +9355,7 @@ const RAW_TRIP_DATA = {
               perPersonJpy: 733,
               costType: 'flat',
               detail: '헨나 호텔 → 오테몬 입구 정문 하차 (도보 시간 절약)',
-              timetableNote: '상시 승차 · 추운 아침 걷기 줄이기 좋음 (3인 N빵 ¥733)',
+              timetableNote: '상시 승차 · 추운 아침 걷기 줄이기 좋음 (3인 1인당 ¥733)',
             },
           ],
           planBs: [
@@ -9342,6 +9364,7 @@ const RAW_TRIP_DATA = {
               name: '오사카 역사박물관 (실내 관람)',
               area: '다니마치욘초메역 바로 앞',
               zone: 'castle',
+              coords: { lat: 34.682, lng: 135.5207 },
               durationMin: 60,
               walkHint: '우천·추위 피할 때',
               signature: '10층 오사카성 파노라마 뷰 + 역사 전시 3인',
@@ -9357,6 +9380,7 @@ const RAW_TRIP_DATA = {
               name: '아메무라 · 호리에 모닝 커피 산책 (숙소 주변)',
               area: '니시신사이바시 · 아메무라',
               zone: 'shinsaibashi-horie',
+              coords: { lat: 34.6741, lng: 135.4982 },
               durationMin: 60,
               walkHint: '오전 여유롭게 쉬고 싶을 때',
               signature: '릴로 커피 로스터스 드립커피 + 동네 산책 3인',
@@ -9433,6 +9457,7 @@ const RAW_TRIP_DATA = {
               name: '다이키 수산 신사이바시점 (회전초밥)',
               area: '신사이바시 · 미나미센바',
               zone: 'shinsaibashi-horie',
+              coords: { lat: 34.6733, lng: 135.5014 },
               durationMin: 60,
               foodCategory: 'sushi',
               walkHint: '슬림클리닉 도보 4분 거리',
@@ -9448,6 +9473,7 @@ const RAW_TRIP_DATA = {
               name: '이치란 신사이바시점',
               area: '신사이바시역 도보 3분',
               zone: 'shinsaibashi-horie',
+              coords: { lat: 34.6703, lng: 135.4998 },
               durationMin: 45,
               foodCategory: 'ramen',
               walkHint: '도보 4분 거리',
@@ -9523,6 +9549,7 @@ const RAW_TRIP_DATA = {
               name: '슬림클리닉 우메다점 (AND미용외과 · 코프레 우메다 B2F)',
               area: '히가시우메다역 도보 1분 (지하 2층)',
               zone: 'umeda',
+              coords: { lat: 34.7009, lng: 135.5016 },
               durationMin: 80,
               walkHint: '우메다점 예약일 경우 1탭 전환',
               signature: '12/9(수) 13:00 3명 진료·처방 (코프레 우메다 B2F)',
@@ -9612,8 +9639,8 @@ const RAW_TRIP_DATA = {
           mapQuery: 'Umeda Sky Building Kuchu Teien Observatory',
           details: {
             address: '1-1-88 Oyodonaka, Kita-ku, Osaka',
-            hours: '09:30~22:30 (최종 입장 22:00 · 12월 일몰 16:50경)',
-            priceBreakdown: '어른 1인 ¥2,000 × 3명 = ¥6,000',
+            hours: '09:30~22:30 (입장 마감 22:00 · 12월 일몰 16:50경)',
+            priceBreakdown: '성인 1인 ¥2,000 × 3명 = ¥6,000',
             highlights: [
               '39~40층 야외 루프탑 회랑에서 360도 오사카 노을·야경 감상',
               '지하 1층 타키미코지(레트로 식당가) 구경 가능',
@@ -9652,6 +9679,7 @@ const RAW_TRIP_DATA = {
               name: 'HEP FIVE 관람차 (우메다)',
               area: '우메다역 도보 3분',
               zone: 'umeda',
+              coords: { lat: 34.7039, lng: 135.5002 },
               durationMin: 45,
               walkHint: '걷기 피곤하거나 바람 강할 때',
               signature: '붉은 대관람차 3인 탑승 (1인 ¥600)',
@@ -9666,6 +9694,7 @@ const RAW_TRIP_DATA = {
               name: '신세카이 츠텐카쿠 산책 & 다루마 쿠시카츠 (1차)',
               area: '신세카이 · 에비스초',
               zone: 'shinsekai',
+              coords: { lat: 34.652, lng: 135.5063 },
               durationMin: 90,
               walkHint: '우메다 대신 레트로 먹자골목 원할 때',
               signature: '츠텐카쿠 거리 + 쿠시카츠·생맥주 3인',
@@ -9742,6 +9771,7 @@ const RAW_TRIP_DATA = {
               name: '야키니쿠 리키마루 난바/도톤보리점',
               area: '난바 · 도톤보리',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6686, lng: 135.5015 },
               durationMin: 90,
               foodCategory: 'meat',
               walkHint: '도보 4분 · 3인 배부르게 먹기 최적',
@@ -9757,6 +9787,7 @@ const RAW_TRIP_DATA = {
               name: '호젠지 요코초 숯불 이자카야',
               area: '도톤보리 호젠지',
               zone: 'dotonbori-namba',
+              coords: { lat: 34.6679, lng: 135.5026 },
               durationMin: 75,
               foodCategory: 'izakaya',
               walkHint: '도보 5분 거리',
@@ -9925,6 +9956,7 @@ const RAW_TRIP_DATA = {
               name: '오사카 키즈 도매시장 (카이센동 3인)',
               area: '다이코쿠초 (난바 남쪽)',
               zone: 'kuromon-namba',
+              coords: { lat: 34.6552, lng: 135.4979 },
               durationMin: 55,
               foodCategory: 'sushi',
               walkHint: '도보 12분 · 가성비 최고',
@@ -9941,6 +9973,7 @@ const RAW_TRIP_DATA = {
               name: '마루후쿠 커피 센니치마에 본점',
               area: '센니치마에',
               zone: 'kuromon-namba',
+              coords: { lat: 34.6662, lng: 135.5039 },
               durationMin: 45,
               foodCategory: 'cafe',
               walkHint: '도보 6분 거리',
@@ -10020,6 +10053,7 @@ const RAW_TRIP_DATA = {
               name: '551 호라이 난바 본점 (부타만)',
               area: '난바 에비스바시스지',
               zone: 'kuromon-namba',
+              coords: { lat: 34.6656, lng: 135.5015 },
               durationMin: 20,
               foodCategory: 'meat',
               walkHint: '도보 3분 · 빠른 포장',
@@ -10035,6 +10069,7 @@ const RAW_TRIP_DATA = {
               name: '난바 CITY · 다카시마야 지하 선물 쇼핑',
               area: '난카이 난바역 직결',
               zone: 'kuromon-namba',
+              coords: { lat: 34.6639, lng: 135.5017 },
               durationMin: 30,
               foodCategory: 'cafe',
               walkHint: '역 직결 · 이동시간 최소화',
@@ -10070,7 +10105,7 @@ const RAW_TRIP_DATA = {
           details: {
             address: '난카이 난바역 3층 특급 플랫폼 → 간사이공항역',
             hours: '12:20 공항 도착 마감 (출국 2시간 30분 전)',
-            priceBreakdown: '라피트 1인 ¥1,490(3인 ¥4,470) / 급행 1인 ¥970(3인 ¥2,910) / 버스 ¥1,300',
+            priceBreakdown: '라피트 1인 ¥1,490(3인 ¥4,470) / 공항급행 1인 ¥970(3인 ¥2,910) / 리무진 1인 ¥1,300',
             highlights: [
               '코인라커에서 짐 회수 후 3층 난카이 특급 플랫폼으로 이동',
               '매시 00·30분 라피트(38분 소요) 기준 11:30 탑승 시 12:08 공항역 도착',
@@ -10133,12 +10168,13 @@ const RAW_TRIP_DATA = {
               name: 'OCAT(난바) 리무진 버스 3인 → 간사이공항 T1',
               area: 'JR 난바 OCAT',
               zone: 'kuromon-namba',
+              coords: { lat: 34.6666, lng: 135.4955 },
               durationMin: 55,
               walkHint: '짐이 무거울 때',
               signature: '공항 리무진 3인 (1인 ¥1,300 · 약 50분)',
               estimatedJpy: 3900,
               tip: '트렁크에 3인 캐리어 싣고 앉아 가기 편함(11:15 버스 권장).',
-              mapQuery: 'OCAT Namba Airport Limousine Bus Osaka',
+              mapQuery: 'OCAT Osaka City Air Terminal Namba',
             },
           ],
         },
@@ -10262,7 +10298,7 @@ const RAW_TRIP_DATA = {
       id: 'phrase-takeout',
       category: '포장',
       icon: '🥡',
-      ko: '포장 해주세요',
+      ko: '포장해 주세요',
       jp: 'テイクアウトで\nお願いします',
       pron: '테이쿠아우토데 오네가이시마스',
       note: '타코야키·리쿠로·카페 포장 요청',
@@ -10484,7 +10520,7 @@ const RAW_TRIP_DATA = {
       '간사이 T1 ↔ 난카이 난바: 라피트 38분(¥1,490) · 공항급행 45분(¥970)',
       '헨나 호텔 ↔ 신사이바시역·도톤보리: 도보 5~7분 · 난카이 난바역: 도보 13분(택시 5분)',
       '난바 ↔ 신사이바시: 미도스지선 1정거장(2분) · 도보 12분',
-      '난바 ↔ 우메다: 미도스지선 직결 9분 (¥240)',
+      '난바 ↔ 우메다: 미도스지선 직결 9분(¥240)',
     ],
     emergency: [
       { label: '일본 경찰', number: '110' },

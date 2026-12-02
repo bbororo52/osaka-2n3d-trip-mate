@@ -916,7 +916,11 @@ export function escapeHtml(value) {
 }
 
 export function buildGoogleMapsUrl(query, originCoords = null) {
-  const trimmed = typeof query === 'string' ? query.trim() : '';
+  const trimmed = isValidCoord(query)
+    ? `${Number(query.lat).toFixed(6)},${Number(query.lng).toFixed(6)}`
+    : typeof query === 'string'
+      ? query.trim()
+      : '';
   if (!trimmed) {
     return 'https://www.google.com/maps';
   }
@@ -930,7 +934,8 @@ export function buildGoogleMapsUrl(query, originCoords = null) {
       // 잘못된 URL 형식이면 아래 Google Maps 검색 경로로 폴백한다.
     }
   }
-  let url = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(trimmed)}`;
+  const normalizedQuery = trimmed.replace(/\s+/g, ' ');
+  let url = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(normalizedQuery)}`;
   if (isValidCoord(originCoords)) {
     url += `&origin=${Number(originCoords.lat).toFixed(6)},${Number(originCoords.lng).toFixed(6)}`;
   }
@@ -985,12 +990,22 @@ function resolveSpotRouteToken(spot) {
   if (rawQuery && !/^https?:\/\//i.test(rawQuery)) {
     return rawQuery;
   }
+  if (rawQuery) {
+    const parsedPlace = parseGoogleMapsPlaceInput(rawQuery);
+    if (parsedPlace?.name) {
+      return parsedPlace.name;
+    }
+  }
+  const cleanName = typeof spot.name === 'string' ? spot.name.trim() : '';
+  if ((spot.isCustomEdited || (spot.isPlanBApplied && !isValidCoord(spot.activePlanB?.coords))) && cleanName) {
+    return cleanName;
+  }
   if (isValidCoord(spot.coords)) {
     return `${Number(spot.coords.lat).toFixed(6)},${Number(spot.coords.lng).toFixed(6)}`;
   }
   const addr = typeof spot.details?.address === 'string' ? spot.details.address.trim() : '';
   if (addr) return addr;
-  return typeof spot.name === 'string' ? spot.name.trim() : '';
+  return cleanName;
 }
 
 const VALID_ROUTE_TRAVEL_MODES = new Set(['walking', 'transit', 'driving', 'bicycling']);
@@ -1078,9 +1093,16 @@ export function getJstTimeParts(now = Date.now()) {
   const rawMs = now instanceof Date ? now.getTime() : Number(now);
   const safeMs = Number.isFinite(rawMs) ? rawMs : Date.now();
   const jst = new Date(safeMs + 9 * 60 * 60 * 1000);
+  const year = jst.getUTCFullYear();
+  const month = jst.getUTCMonth() + 1;
+  const day = jst.getUTCDate();
   const hours = jst.getUTCHours();
   const minutes = jst.getUTCMinutes();
   return {
+    year,
+    month,
+    day,
+    isoDate: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
     hours,
     minutes,
     totalMinutes: hours * 60 + minutes,
@@ -1115,10 +1137,10 @@ function parseClosedDaysFromText(text = '') {
   const raw = typeof text === 'string' ? text.trim() : '';
   if (!raw) return [];
   const days = new Set();
-  const regex = /([일월화수목금토](?:요일)?(?:\s*[·,/]\s*[일월화수목금토](?:요일)?)*)\s*(?:정기\s*)?(?:휴무|휴관|휴장)/g;
+  const regex = /([일월화수목금토](?:요일)?(?:\s*[·,/]\s*[일월화수목금토](?:요일)?)*)\s*(?:정기\s*)?(?:휴무|휴관|휴장)(?!\s*없음)/g;
   let m;
   while ((m = regex.exec(raw)) !== null) {
-    const tokens = m[1].match(/[일월화수목금토]/g) || [];
+    const tokens = m[1].replace(/요일/g, '').match(/[일월화수목금토]/g) || [];
     for (const ch of tokens) {
       if (Object.prototype.hasOwnProperty.call(KO_WEEKDAY_TO_INDEX, ch)) {
         days.add(KO_WEEKDAY_TO_INDEX[ch]);
@@ -1126,6 +1148,16 @@ function parseClosedDaysFromText(text = '') {
     }
   }
   return [...days].sort((a, b) => a - b);
+}
+
+function isBusinessHours24h(bh) {
+  return Boolean(bh && (bh.is24Hours || (bh.open === '00:00' && bh.close === '24:00')));
+}
+
+function normalizeCloseMinutes(openMin, closeMin) {
+  if (closeMin === null) return null;
+  if (openMin !== null && closeMin <= openMin) return closeMin + 1440;
+  return closeMin;
 }
 
 export function sanitizeBusinessHours(raw) {
@@ -1169,7 +1201,7 @@ function resolveFallbackBusinessHours(target) {
     if (/(진에어|체크인|예약\s*확정|출발\s*목표|진료\s*완료)/.test(openHours)) {
       return null;
     }
-    const rangeMatch = openHours.match(/(\d{1,2}:\d{2})\s*[~-]\s*(\d{1,2}:\d{2})/);
+    const rangeMatch = openHours.match(/(\d{1,2}:\d{2})\s*[~-]\s*(?:익일\s*)?(\d{1,2}:\d{2})/);
     if (rangeMatch) {
       return sanitizeBusinessHours({ open: rangeMatch[1], close: rangeMatch[2], breaks: [], closedDays });
     }
@@ -1191,8 +1223,16 @@ export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMi
 
   const jst = getJstTimeParts(now);
   const nowMin = jst.totalMinutes;
+  const is24h = isBusinessHours24h(bh);
+  const openMin = !is24h ? parseTimeToMinutes(bh.open) : null;
+  const rawCloseMin = !is24h ? parseTimeToMinutes(bh.close) : null;
+  const closeMin = normalizeCloseMinutes(openMin, rawCloseMin);
+  const isPastMidnightSpillover = !is24h && closeMin !== null && closeMin > 1440 && nowMin < closeMin - 1440;
+  const prevDow = (jst.dayOfWeek + 6) % 7;
 
-  if (Array.isArray(bh.closedDays) && bh.closedDays.includes(jst.dayOfWeek)) {
+  if (isPastMidnightSpillover && Array.isArray(bh.closedDays) && !bh.closedDays.includes(prevDow)) {
+    // 전날 정상 영업의 새벽 연장 영업 중이면 오늘이 휴무여도 영업 중/마감 임박으로 판정
+  } else if (Array.isArray(bh.closedDays) && bh.closedDays.includes(jst.dayOfWeek)) {
     const weekday = KO_WEEKDAYS[jst.dayOfWeek] || '';
     return {
       status: 'closed-day',
@@ -1204,7 +1244,7 @@ export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMi
     };
   }
 
-  if (bh.is24Hours || (bh.open === '00:00' && bh.close === '24:00')) {
+  if (is24h) {
     const label = bh.isAlwaysOpen ? '🟢 상시 개방' : '🟢 24시간 영업';
     const detail = bh.isAlwaysOpen ? '상시 개방' : '24시간 영업';
     return {
@@ -1216,14 +1256,12 @@ export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMi
     };
   }
 
-  const openMin = parseTimeToMinutes(bh.open);
-  const closeMin = parseTimeToMinutes(bh.close);
   if (openMin === null || closeMin === null) return null;
 
   let activeNowMin = null;
   if (nowMin >= openMin && nowMin < closeMin) {
     activeNowMin = nowMin;
-  } else if (closeMin > 1440 && nowMin < closeMin - 1440) {
+  } else if (isPastMidnightSpillover && !bh.closedDays.includes(prevDow)) {
     activeNowMin = nowMin + 1440;
   }
 
@@ -1349,16 +1387,18 @@ export function evaluateSpotBusinessSchedule(
       detail: `${weekdayLabel}요일 정기휴무 · 방문 요일 변경 또는 Plan B 전환 권장`,
     });
   } else if (effectiveMin !== null) {
-    const openMin = bh && !bh.is24Hours ? parseTimeToMinutes(bh.open) : null;
-    const rawCloseStr = closeTime || (bh && !bh.is24Hours ? bh.close : '');
-    const closeMin = rawCloseStr ? parseTimeToMinutes(rawCloseStr) : null;
+    const is24h = isBusinessHours24h(bh);
+    const openMin = bh && !is24h ? parseTimeToMinutes(bh.open) : null;
+    const rawCloseStr = closeTime || (bh && !is24h ? bh.close : '');
+    const rawCloseMin = rawCloseStr ? parseTimeToMinutes(rawCloseStr) : null;
+    const closeMin = normalizeCloseMinutes(openMin, rawCloseMin);
 
     let activeMin = effectiveMin;
     if (openMin !== null && closeMin !== null && closeMin > 1440 && activeMin < openMin && activeMin < closeMin - 1440) {
       activeMin += 1440;
     }
 
-    if (bh && !bh.is24Hours && openMin !== null && activeMin < openMin) {
+    if (bh && !is24h && openMin !== null && activeMin < openMin) {
       isBeforeOpen = true;
       warnings.push({
         spotId,
@@ -1368,7 +1408,7 @@ export function evaluateSpotBusinessSchedule(
         label: `🕒 영업 전 (${bh.open}~)`,
         detail: `${scheduledHhmm} 도착 예상 (오픈 ${bh.open})`,
       });
-    } else if (bh && !bh.is24Hours && Array.isArray(bh.breaks) && bh.breaks.length > 0) {
+    } else if (bh && !is24h && Array.isArray(bh.breaks) && bh.breaks.length > 0) {
       for (const brk of bh.breaks) {
         const bStart = parseTimeToMinutes(brk.start);
         const bEnd = parseTimeToMinutes(brk.end);
@@ -1387,7 +1427,7 @@ export function evaluateSpotBusinessSchedule(
       }
     }
 
-    if (!skipCloseCheck && closeMin !== null && !(bh && bh.is24Hours)) {
+    if (!skipCloseCheck && closeMin !== null && !is24h) {
       if (activeMin >= closeMin) {
         isAfterClose = true;
         warnings.push({
@@ -2079,11 +2119,15 @@ function extractSpotContent(spot, state, tripData = null) {
     : activePlanB
       ? activePlanB.tip
       : spot.tip;
+  const cleanMapText = (val) => (typeof val === 'string' ? val.trim() : '');
+  const baseMapFallback =
+    cleanMapText(spot.mapQuery) || cleanMapText(spot.details?.address) || cleanMapText(spot.name);
   const activeMapQuery = customOverride
-    ? customOverride.mapQuery || (customOverride.name === spot.name ? spot.mapQuery : customOverride.name)
+    ? cleanMapText(customOverride.mapQuery) ||
+      (customOverride.name === spot.name ? baseMapFallback : cleanMapText(customOverride.name))
     : activePlanB
-      ? activePlanB.mapQuery
-      : spot.mapQuery;
+      ? cleanMapText(activePlanB.mapQuery) || cleanMapText(activePlanB.name) || baseMapFallback
+      : baseMapFallback;
   const activeCloseTime = customOverride ? null : (activePlanB && activePlanB.closeTime) || spot.closeTime || null;
   // 공항 이동 일정의 직접 정한 시간은 입국·짐 회수에만 쓴다.
   const durationOverride = spot.travelLeg ? null : getSpotDuration(state, spot.id);
@@ -2334,10 +2378,17 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
         detail: `${effectiveTime} 체크아웃 예상 (마감 ${formatMinutesToTime(spot.latestMin)})`,
       });
     }
-    if (c.activeCloseTime) {
-      const closeMin = parseTimeToMinutes(c.activeCloseTime);
+    const is24hBiz = isBusinessHours24h(resolvedBusinessHours);
+    if (c.activeCloseTime && !is24hBiz) {
+      const rawCloseMin = parseTimeToMinutes(c.activeCloseTime);
+      const openMin = resolvedBusinessHours && !is24hBiz ? parseTimeToMinutes(resolvedBusinessHours.open) : null;
+      const closeMin = normalizeCloseMinutes(openMin, rawCloseMin);
       if (closeMin !== null) {
-        if (effectiveMin >= closeMin) {
+        let cmpMin = effectiveMin;
+        if (openMin !== null && closeMin > 1440 && cmpMin < openMin && cmpMin < closeMin - 1440) {
+          cmpMin += 1440;
+        }
+        if (cmpMin >= closeMin) {
           warnings.push({
             spotId: spot.id,
             spotName: c.activeName,
@@ -2346,7 +2397,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
             label: '영업 마감 초과',
             detail: `${effectiveTime} 도착 예상 (마감 ${c.activeCloseTime})`,
           });
-        } else if (closeMin - effectiveMin <= 30) {
+        } else if (closeMin - cmpMin <= 30) {
           warnings.push({
             spotId: spot.id,
             spotName: c.activeName,
@@ -2410,6 +2461,20 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     hotelName: hasConfiguredAccommodation(state) ? state.accommodation.name : '',
   });
 
+  const resolvedCoords =
+    !c.isCustomEdited && isValidCoord(c.activePlanB?.coords)
+      ? c.activePlanB.coords
+      : c.isPlanBApplied || (c.isCustomEdited && c.activeName !== spot.name)
+        ? getSpotCoords({ zone: c.activeZone }, tripData)
+        : getSpotCoords({ ...spot, zone: c.activeZone }, tripData);
+  const resolvedMapTarget =
+    (typeof c.activeMapQuery === 'string' && c.activeMapQuery.trim()) ||
+    (typeof details?.address === 'string' && details.address.trim()) ||
+    (typeof c.activeName === 'string' && c.activeName.trim()) ||
+    (isValidCoord(resolvedCoords)
+      ? `${Number(resolvedCoords.lat).toFixed(6)},${Number(resolvedCoords.lng).toFixed(6)}`
+      : '');
+
   return {
     id: spot.id,
     time: spot.time || autoTime || '',
@@ -2427,10 +2492,7 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     durationMin: effectiveDurationMin,
     defaultDurationMin: c.defaultDurationMin,
     zone: c.activeZone,
-    coords:
-      !c.isCustomEdited && isValidCoord(c.activePlanB?.coords)
-        ? c.activePlanB.coords
-        : getSpotCoords({ ...spot, zone: c.activeZone }, tripData),
+    coords: resolvedCoords,
     isFixedTime: Boolean(spot.isFixedTime),
     closeTime: c.activeCloseTime,
     businessHours: resolvedBusinessHours,
@@ -2471,8 +2533,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     estimatedJpy: resolvedEstimatedJpy,
     perPersonEstimatedJpy: Math.round(resolvedEstimatedJpy / travelerCount),
     tip: c.activeTip,
-    mapQuery: c.activeMapQuery,
-    mapUrl: buildGoogleMapsUrl(c.activeMapQuery),
+    mapQuery: resolvedMapTarget,
+    mapUrl: buildGoogleMapsUrl(resolvedMapTarget),
     isFoodSpot: Boolean(spot.isFoodSpot),
     isCustomAdded: Boolean(spot.isCustomAdded),
     sourceRecoId: typeof spot.sourceRecoId === 'string' ? spot.sourceRecoId : '',
@@ -2732,6 +2794,14 @@ export function getAccommodationMapQuery(acc) {
   return name || address;
 }
 
+export function getClinicMapQuery(clinic) {
+  const name = typeof clinic?.name === 'string' ? clinic.name.trim() : '';
+  const address = typeof clinic?.address === 'string' ? clinic.address.trim() : '';
+  if (address && /\d/.test(address)) return address;
+  if (name && address) return name.includes(address) ? name : `${name} ${address}`;
+  return name || address;
+}
+
 // 숙소 예약에 시각을 적지 않았을 때 쓰는 일반적인 기준
 const HOTEL_CHECKIN_FROM = '15:00';
 const HOTEL_CHECKOUT_UNTIL = '11:00';
@@ -2836,7 +2906,7 @@ function hydrateDynamicBookingSpot(spot, state, flex = false) {
       estimatedJpy,
       signature: clinic.visitTime ? `예약 일시 ${clinic.visitTime}` : `${visitTime} 병원 방문 예약`,
       tip: clinic.memo ? `병원 메모: ${clinic.memo}` : '여권 원본과 예약 확인서를 지참해 10분 전까지 도착하세요.',
-      mapQuery: clinicAddress,
+      mapQuery: getClinicMapQuery(clinic) || clinicAddress,
       details: {
         ...(spot.details || {}),
         address: clinicAddress,
@@ -4098,7 +4168,69 @@ export function computeScheduleTimeDiffs(prevEval, nextEval) {
   return diffs;
 }
 
-export function getNowSpot(tripData, state) {
+export function resolveAutoActiveDayId(tripData, state = null, nowMs = Date.now()) {
+  const effectiveTrip = state ? resolveEffectiveTripData(tripData, state) : tripData;
+  const days = Array.isArray(effectiveTrip?.days) ? effectiveTrip.days : [];
+  if (days.length === 0) return state?.activeDayId || 'day1';
+
+  const rawMs = nowMs instanceof Date ? nowMs.getTime() : Number(nowMs);
+  const safeNowMs = Number.isFinite(rawMs) ? rawMs : Date.now();
+  const jst = getJstTimeParts(safeNowMs);
+
+  const datedDays = days
+    .map((day, idx) => {
+      if (!day) return null;
+      const rawDays = Array.isArray(tripData?.days) ? tripData.days : [];
+      const rawDay = rawDays.find((d) => d && d.id === day.id) || rawDays[idx];
+      const isoDate = isIsoDateString(day.isoDate)
+        ? day.isoDate.trim()
+        : resolveDayIsoDate(day, state, effectiveTrip) ||
+          (isIsoDateString(rawDay?.isoDate) ? rawDay.isoDate.trim() : '');
+      return isIsoDateString(isoDate) ? { day: { ...day, isoDate }, isoDate } : null;
+    })
+    .filter(Boolean);
+
+  if (datedDays.length === 0) {
+    return state?.activeDayId || days[0]?.id || 'day1';
+  }
+
+  const matchedIdx = datedDays.findIndex((entry) => entry.isoDate === jst.isoDate);
+  if (matchedIdx >= 0) {
+    if (matchedIdx > 0 && jst.totalMinutes < 300) {
+      const prevEntry = datedDays[matchedIdx - 1];
+      const prevEvaluated = evaluateDaySchedule(prevEntry.day, state, effectiveTrip);
+      const hasActiveOvernightSpot = (prevEvaluated?.spots || []).some((sp) => {
+        if (!sp || sp.completed || sp.skipped) return false;
+        const effMin = Number.isFinite(sp.effectiveMin) ? sp.effectiveMin : resolveSpotEffectiveMinutes(sp);
+        if (!Number.isFinite(effMin) || effMin < 1440) return false;
+        const targetMs = getSpotTargetTimestampMs(prevEntry.day, effMin);
+        const durMs = Math.max(30, Number(sp.durationMin) || 60) * 60000;
+        return targetMs !== null && safeNowMs < targetMs + durMs;
+      });
+      if (hasActiveOvernightSpot) {
+        return prevEntry.day.id;
+      }
+    }
+    return datedDays[matchedIdx].day.id;
+  }
+
+  if (jst.isoDate < datedDays[0].isoDate) {
+    return datedDays[0].day.id;
+  }
+  if (jst.isoDate > datedDays[datedDays.length - 1].isoDate) {
+    return datedDays[datedDays.length - 1].day.id;
+  }
+
+  let fallback = datedDays[0];
+  for (const entry of datedDays) {
+    if (entry.isoDate <= jst.isoDate) {
+      fallback = entry;
+    }
+  }
+  return fallback.day.id;
+}
+
+export function getNowSpot(tripData, state, options = null) {
   const days = Array.isArray(tripData?.days) ? tripData.days : [];
   const manualSpotId = typeof state?.manualNowSpotId === 'string' && state.manualNowSpotId.trim() ? state.manualNowSpotId.trim() : null;
 
@@ -4122,6 +4254,80 @@ export function getNowSpot(tripData, state) {
         };
       }
       break;
+    }
+  }
+
+  if (options && options.nowMs !== undefined && options.nowMs !== null) {
+    const rawNow = options.nowMs instanceof Date ? options.nowMs.getTime() : Number(options.nowMs);
+    if (Number.isFinite(rawNow) && days.length > 0) {
+      const jst = getJstTimeParts(rawNow);
+      const effectiveTrip = resolveEffectiveTripData(tripData, state);
+      const effectiveDays = Array.isArray(effectiveTrip?.days) ? effectiveTrip.days : days;
+      const autoDayId = resolveAutoActiveDayId(tripData, state, rawNow);
+      const autoIdx = effectiveDays.findIndex((d) => d && d.id === autoDayId);
+
+      if (autoIdx >= 0) {
+        const autoDay = effectiveDays[autoIdx];
+        const rawAutoDay = days.find((d) => d && d.id === autoDay.id) || days[autoIdx];
+        const autoIso = isIsoDateString(autoDay?.isoDate)
+          ? autoDay.isoDate.trim()
+          : resolveDayIsoDate(autoDay, state, effectiveTrip) ||
+            (isIsoDateString(rawAutoDay?.isoDate) ? rawAutoDay.isoDate.trim() : '');
+        const datedAutoDay = isIsoDateString(autoIso) ? { ...autoDay, isoDate: autoIso } : autoDay;
+
+        if (isIsoDateString(autoIso) && autoIso < jst.isoDate) {
+          const orderedAuto = getOrderedDaySpots(autoDay, state);
+          const evaluatedAuto = evaluateDaySchedule(datedAutoDay, state, effectiveTrip);
+          for (let idx = 0; idx < orderedAuto.length; idx += 1) {
+            const spot = orderedAuto[idx];
+            const resolved = evaluatedAuto.spots[idx];
+            if (!resolved || resolved.completed || resolved.skipped) continue;
+            const effMin = Number.isFinite(resolved.effectiveMin)
+              ? resolved.effectiveMin
+              : resolveSpotEffectiveMinutes(resolved);
+            if (!Number.isFinite(effMin) || effMin < 1440) continue;
+            const targetMs = getSpotTargetTimestampMs(datedAutoDay, effMin);
+            const durMs = Math.max(30, Number(resolved.durationMin) || 60) * 60000;
+            if (targetMs !== null && rawNow < targetMs + durMs) {
+              return {
+                dayId: autoDay.id,
+                dayShortLabel: autoDay.shortLabel,
+                dayDateLabel: autoDay.dateLabel,
+                dayTitle: autoDay.title,
+                spot,
+                resolved,
+                isManualNow: false,
+              };
+            }
+          }
+        }
+
+        const searchOrder = [
+          ...effectiveDays.slice(autoIdx),
+          ...effectiveDays.slice(0, autoIdx),
+        ];
+        for (const day of searchOrder) {
+          if (!day) continue;
+          const ordered = getOrderedDaySpots(day, state);
+          const evaluated = evaluateDaySchedule(day, state, effectiveTrip);
+          for (let idx = 0; idx < ordered.length; idx += 1) {
+            const spot = ordered[idx];
+            const resolved = evaluated.spots[idx];
+            if (resolved && !resolved.completed && !resolved.skipped) {
+              return {
+                dayId: day.id,
+                dayShortLabel: day.shortLabel,
+                dayDateLabel: day.dateLabel,
+                dayTitle: day.title,
+                spot,
+                resolved,
+                isManualNow: false,
+              };
+            }
+          }
+        }
+        return null;
+      }
     }
   }
 
@@ -4497,6 +4703,22 @@ export function formatCountdownLabel(diffMs) {
   return `${overdueMin}분 지연 중`;
 }
 
+function resolveSpotEffectiveMinutes(resolvedSpot) {
+  if (Number.isFinite(resolvedSpot?.effectiveMin)) {
+    return resolvedSpot.effectiveMin;
+  }
+  const raw = String(resolvedSpot?.effectiveTime ?? resolvedSpot?.time ?? '').trim();
+  const overnightMatch = raw.match(/^익일\s*(\d{1,2}):(\d{2})$/);
+  if (overnightMatch) {
+    const hours = Number(overnightMatch[1]);
+    const mins = Number(overnightMatch[2]);
+    if (Number.isInteger(hours) && Number.isInteger(mins) && hours >= 0 && hours < 24 && mins >= 0 && mins <= 59) {
+      return (hours + 24) * 60 + mins;
+    }
+  }
+  return parseTimeToMinutes(raw);
+}
+
 export function getSpotTimingStatus(day, resolvedSpot, nowMs = Date.now()) {
   const inactive = {
     status: 'inactive',
@@ -4512,9 +4734,7 @@ export function getSpotTimingStatus(day, resolvedSpot, nowMs = Date.now()) {
     return inactive;
   }
 
-  const effMin = Number.isFinite(resolvedSpot.effectiveMin)
-    ? resolvedSpot.effectiveMin
-    : parseTimeToMinutes(resolvedSpot.effectiveTime ?? resolvedSpot.time);
+  const effMin = resolveSpotEffectiveMinutes(resolvedSpot);
   const targetMs = getSpotTargetTimestampMs(day, effMin);
   if (targetMs === null || !Number.isFinite(nowMs)) {
     return inactive;
@@ -4569,9 +4789,7 @@ export function getNextSpotDepartureCountdown(day, resolvedSpot, nowMs = Date.no
     return inactive;
   }
 
-  const effMin = Number.isFinite(resolvedSpot.effectiveMin)
-    ? resolvedSpot.effectiveMin
-    : parseTimeToMinutes(resolvedSpot.effectiveTime ?? resolvedSpot.time);
+  const effMin = resolveSpotEffectiveMinutes(resolvedSpot);
   if (!Number.isFinite(effMin)) {
     return inactive;
   }
@@ -4589,8 +4807,9 @@ export function getNextSpotDepartureCountdown(day, resolvedSpot, nowMs = Date.no
   } else {
     const jst = getJstTimeParts(nowMs);
     const jstNowMin = Number.isFinite(jst.totalMinutes) ? jst.totalMinutes : jst.hours * 60 + jst.minutes;
+    const adjustedJstNowMin = effMin >= 1440 && jstNowMin < effMin - 1440 + 180 ? jstNowMin + 1440 : jstNowMin;
     mode = 'clock-only';
-    diffMs = (effMin - jstNowMin) * 60000;
+    diffMs = (effMin - adjustedJstNowMin) * 60000;
   }
 
   if (diffMs < 0) {
@@ -5439,7 +5658,9 @@ export function toggleSpotComplete(state, spotId, options = null) {
     }
   } else if (options && options.autoRecordTime) {
     const dt = options.now !== undefined ? new Date(options.now) : new Date();
-    const autoMin = Number.isNaN(dt.getTime()) ? null : sanitizeCompletedAtMinutes(dt.getHours() * 60 + dt.getMinutes());
+    const autoMin = Number.isNaN(dt.getTime())
+      ? null
+      : sanitizeCompletedAtMinutes(getJstTimeParts(dt.getTime()).totalMinutes);
     if (autoMin !== null) {
       nextSpotCompletedAt[spotId] = autoMin;
     }
@@ -7843,9 +8064,10 @@ export function computeSummary(tripData, state) {
       : Math.round(remainingBudgetJpy * rate);
   const remainingEstimatedKrw = Math.round(remainingEstimatedJpy * rate);
   const projectedBalanceJpy = remainingBudgetJpy - remainingEstimatedJpy;
-  const projectedBalanceKrw = hasExplicitBudgetKrw
-    ? remainingBudgetKrw - remainingEstimatedKrw
-    : Math.round(projectedBalanceJpy * rate);
+  const projectedBalanceKrw =
+    hasExplicitBudgetKrw || fixedKrwCosts > 0
+      ? remainingBudgetKrw - remainingEstimatedKrw
+      : Math.round(projectedBalanceJpy * rate);
   const isProjectedShortfall = hasExplicitBudgetKrw ? projectedBalanceKrw < 0 : projectedBalanceJpy < 0;
   const remainingDaysCount = rawDays.filter((d) => d.remainingSpotsCount > 0).length;
   let dailyRecommendedJpy = 0;
@@ -12879,10 +13101,9 @@ export function buildTripSummaryReport(state, tripData, { now = Date.now() } = {
 
   const generatedDate = new Date(now);
   if (!Number.isNaN(generatedDate.getTime())) {
-    const hh = String(generatedDate.getHours()).padStart(2, '0');
-    const mm = String(generatedDate.getMinutes()).padStart(2, '0');
+    const jst = getJstTimeParts(generatedDate.getTime());
     lines.push('');
-    lines.push(`작성 시각 ${hh}:${mm}`);
+    lines.push(`작성 시각 ${jst.hhmm}`);
   }
 
   return {
