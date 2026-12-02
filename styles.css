@@ -6527,22 +6527,13 @@ textarea {
   gap: 2px;
   padding: 12px 8px;
 }
-.simple-section-title,
-.simple-day > summary {
-  display: block;
-  list-style: none;
-  margin: 0 0 10px;
+/* 간편모드 섹션 제목은 카드 밖에 둔다. 카드 안 summary는 숨긴다. */
+.simple-section-title {
+  margin: 14px 4px 8px;
   font-size: 1.1rem;
   font-weight: 800;
 }
-.simple-section-title {
-  margin: 14px 4px 8px;
-}
-/* 간편모드 전체 일정 제목은 누르면 접히지 않게 한다. */
 .simple-day > summary {
-  pointer-events: none;
-}
-.simple-day > summary::-webkit-details-marker {
   display: none;
 }
 .simple-skipped {
