@@ -4074,6 +4074,48 @@ function renderRainySpotAltStripHtml(spot, activeData) {
   `;
 }
 
+// 간편모드 "전체 일정" 제목 줄. 오른쪽에 우천모드 버튼을 두고, 켜면 비 올 때 갈 실내 추천을 보여 준다.
+function renderSimpleTimelineHeadHtml(activeData) {
+  const dest = activeData?.destination || resolveTripDestination(state);
+  const alts = Array.isArray(activeData?.decemberWeatherGuide?.indoorAlternatives)
+    ? activeData.decemberWeatherGuide.indoorAlternatives
+    : [];
+  const canRain = !(dest && dest.isOsaka === false) && alts.length > 0;
+  const isRainOn = canRain && Boolean(weatherUiState.forceRain);
+  const buttonHtml = canRain
+    ? `<button type="button" class="btn btn-sm ${isRainOn ? 'btn-primary' : 'btn-soft'}" data-action="toggle-rain-mode" aria-pressed="${String(isRainOn)}">☔ 우천모드${isRainOn ? ' ON' : ''}</button>`
+    : '';
+  const panelHtml = isRainOn
+    ? `
+      <section class="card simple-rain-panel" aria-label="비 올 때 실내 추천">
+        <p class="small muted">비 맞지 않고 다닐 수 있는 실내 코스입니다.</p>
+        ${alts
+          .map((alt) => {
+            const mapUrl = buildGoogleMapsUrl(alt.mapQuery || alt.name, gpsState.coords);
+            return `
+              <article class="simple-rain-row">
+                <strong>🏛️ ${escapeHtml(alt.name)}</strong>
+                <div class="small muted">${escapeHtml(alt.area || '실내')}</div>
+                <div class="simple-rain-actions">
+                  <a class="btn btn-sm btn-soft" href="${escapeHtml(mapUrl)}" ${renderMapLinkAttributes({ name: alt.name, mapQuery: alt.mapQuery || alt.name, area: alt.area || '' })} target="_blank" rel="noopener noreferrer">📍 지도</a>
+                  <button type="button" class="btn btn-sm btn-primary" data-action="add-rainy-reco-spot" data-alt-id="${escapeHtml(alt.id)}">➕ 일정에 추가</button>
+                </div>
+              </article>
+            `;
+          })
+          .join('')}
+      </section>
+    `
+    : '';
+  return `
+    <div class="simple-section-head">
+      <h2 class="simple-section-title">🗓️ 전체 일정</h2>
+      ${buttonHtml}
+    </div>
+    ${panelHtml}
+  `;
+}
+
 function renderRainyModeBarAndPanelHtml(activeData, currentDay, summary = null) {
   const dest = activeData?.destination || resolveTripDestination(state);
   const alts = Array.isArray(activeData?.decemberWeatherGuide?.indoorAlternatives)
@@ -4181,6 +4223,117 @@ function renderRainyModeBarAndPanelHtml(activeData, currentDay, summary = null) 
   `;
 }
 
+// 일정 보조 도구(GPS·도착 알림·시각 일괄 조정·카톡 공지). 고급모드 설정 탭에서 보여 준다.
+function renderScheduleToolsCardHtml() {
+  const activeData = getActiveTripData();
+  const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
+  const dayEval = evaluateDaySchedule(currentDay, state, activeData);
+  const timeShiftBarHtml = `
+    <section class="time-shift-bar" aria-label="남은 일정 시각 일괄 조정">
+      <div>
+        <strong class="small">⏱️ 남은 일정 일괄 조정 (적용 대상 ${dayEval.shiftedCount}곳)</strong>
+        <div class="small muted">완료·건너뛴 스팟은 원래 시각을 유지합니다.</div>
+      </div>
+      <div class="time-shift-controls">
+        <button type="button" class="btn btn-sm btn-ghost" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="-30">-30분</button>
+        <span class="badge ${dayEval.offsetMin !== 0 ? 'badge-accent' : ''}">${escapeHtml(dayEval.offsetLabel)}</span>
+        <button type="button" class="btn btn-sm btn-soft" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="30">+30분</button>
+        ${
+          dayEval.offsetMin !== 0 || dayEval.hasSpotTimeShifts
+            ? `<button type="button" class="btn btn-sm btn-ghost" data-action="reset-day-time" data-day-id="${escapeHtml(currentDay.id)}">정시 초기화</button>`
+            : ''
+        }
+        ${
+          dayEval.isCustomOrder
+            ? `<button type="button" class="btn btn-sm btn-soft" data-action="reset-day-order" data-day-id="${escapeHtml(currentDay.id)}">↺ 순서 초기화</button>`
+            : ''
+        }
+      </div>
+    </section>
+  `;
+
+  const nearestSpots =
+    gpsState.coords ? findNearestSpots(activeData, state, gpsState.coords, { limit: 1 }) : [];
+  const nearest = nearestSpots[0] || null;
+  const gpsToolbarHtml = `
+    <section class="gps-toolbar" aria-label="내 위치 GPS 거리 안내">
+      <div class="gps-toolbar-head">
+        <span class="small"><strong>📍 내 위치 기반 거리 · 가까운 일정</strong>${
+          gpsState.coords ? ' <span class="badge gps-dist-badge">위치 확인됨</span>' : ''
+        }</span>
+        <div class="gps-toolbar-actions">
+          <button type="button" class="btn btn-sm btn-soft" data-action="request-gps" ${gpsState.status === 'loading' ? 'disabled' : ''}>
+            ${gpsState.status === 'loading' ? '위치 확인 중...' : gpsState.coords ? '↻ 위치 새로고침' : '📍 가까운 스팟 찾기'}
+          </button>
+          ${gpsState.coords ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-gps">초기화</button>' : ''}
+        </div>
+      </div>
+      <div class="arrival-watch-bar">
+        <div style="min-width:0;flex:1 1 190px;">
+          <div class="small"><strong>🔔 도착 자동 알림 · 완료 연동</strong></div>
+          <div class="small muted">${escapeHtml(
+            arrivalWatchStatusText || '브라우저에서 이 페이지가 열려 있는 동안 반경 120m 도착 시 푸시 알림과 완료 확인 창을 띄웁니다.',
+          )}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-soft arrival-watch-btn ${arrivalWatchEnabled ? 'is-active' : ''}" data-action="toggle-arrival-watch" aria-pressed="${String(arrivalWatchEnabled)}">
+          ${arrivalWatchEnabled ? '🟢 도착 감지 중 · 끄기' : '🔔 도착 자동 알림 켜기'}
+        </button>
+      </div>
+      <div class="arrival-watch-bar">
+        <div style="min-width:0;flex:1 1 190px;">
+          <div class="small"><strong>🍽️ 근처 맛집·볼거리 알림 (${sanitizeNearbyCriteria(state?.settings?.nearbyCriteria).alertRadiusMeters}m)</strong></div>
+          <div class="small muted">오사카 주요 권역 근처에 들어가면 추천 맛집·구경거리를 알림으로 띄웁니다.</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-soft ${nearbyRecoAlertsEnabled ? 'is-active' : ''}" data-action="toggle-nearby-reco-alerts" aria-pressed="${String(nearbyRecoAlertsEnabled)}">
+          ${nearbyRecoAlertsEnabled ? '🟢 근처 맛집·볼거리 알림 켜짐' : '🍽️ 근처 맛집·볼거리 알림 켜기'}
+        </button>
+      </div>
+      ${gpsState.error ? `<div class="small" style="color:var(--danger);">⚠️ ${escapeHtml(gpsState.error)}</div>` : ''}
+      ${
+        nearest
+          ? `
+            <div class="gps-nearest-box">
+              <div>
+                <div class="small muted">가장 가까운 남은 일정 · ${escapeHtml(nearest.dayShortLabel)} ${escapeHtml(nearest.effectiveTime)}</div>
+                <strong>${escapeHtml(nearest.name)}</strong>
+                <div class="small" style="color:#0369a1;font-weight:700;">${escapeHtml(nearest.distanceLabel)}</div>
+              </div>
+              <div class="gps-toolbar-actions">
+                <button type="button" class="btn btn-sm btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(nearest.dayId)}" data-spot-id="${escapeHtml(nearest.spotId)}">카드 보기</button>
+                <a class="btn btn-sm btn-primary" href="${escapeHtml(nearest.mapUrl)}" ${renderMapLinkAttributes({ name: nearest.name, address: nearest.address || '', mapQuery: nearest.mapQuery || nearest.name, area: nearest.area || '' })} target="_blank" rel="noopener noreferrer">📍 내 위치 출발</a>
+              </div>
+            </div>
+          `
+          : ''
+      }
+    </section>
+  `;
+
+  const activeToolBadges = [];
+  if (gpsState.coords) activeToolBadges.push('GPS 켜짐');
+  if (dayEval.offsetMin !== 0) activeToolBadges.push(`시각 ${dayEval.offsetLabel}`);
+  if (dayEval.isCustomOrder) activeToolBadges.push('순서 변경됨');
+
+  return `
+    <details class="card schedule-tools-accordion" data-details-key="schedule-tools">
+      <summary class="schedule-tools-summary">
+        <span>🛠️ 보조 도구 · ${escapeHtml(currentDay.shortLabel)} 기준</span>
+        <span class="info-card-summary-right">
+          ${activeToolBadges.length > 0 ? `<span class="badge badge-accent">${escapeHtml(activeToolBadges.join(' · '))}</span>` : ''}
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </span>
+      </summary>
+      <div class="schedule-tools-body">
+        ${gpsToolbarHtml}
+        ${timeShiftBarHtml}
+        <div>
+          <button type="button" class="btn btn-sm btn-soft kakao-copy-btn" data-action="copy-kakao-notice">💬 카톡 일정 공지 복사</button>
+        </div>
+      </div>
+    </details>
+  `;
+}
+
 function renderScheduleTab(summary) {
   const nowMs = Date.now();
   const activeData = getActiveTripData();
@@ -4244,30 +4397,6 @@ function renderScheduleTab(summary) {
     currentDay.id === 'day3'
       ? renderDay3ReturnCountdownCard(activeData, { variant: 'banner', airportTransitHtml })
       : '';
-
-  const timeShiftBarHtml = `
-    <section class="time-shift-bar" aria-label="남은 일정 시각 일괄 조정">
-      <div>
-        <strong class="small">⏱️ 남은 일정 일괄 조정 (적용 대상 ${dayEval.shiftedCount}곳)</strong>
-        <div class="small muted">완료·건너뛴 스팟은 원래 시각을 유지합니다.</div>
-      </div>
-      <div class="time-shift-controls">
-        <button type="button" class="btn btn-sm btn-ghost" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="-30">-30분</button>
-        <span class="badge ${dayEval.offsetMin !== 0 ? 'badge-accent' : ''}">${escapeHtml(dayEval.offsetLabel)}</span>
-        <button type="button" class="btn btn-sm btn-soft" data-action="shift-day-time" data-day-id="${escapeHtml(currentDay.id)}" data-delta="30">+30분</button>
-        ${
-          dayEval.offsetMin !== 0 || dayEval.hasSpotTimeShifts
-            ? `<button type="button" class="btn btn-sm btn-ghost" data-action="reset-day-time" data-day-id="${escapeHtml(currentDay.id)}">정시 초기화</button>`
-            : ''
-        }
-        ${
-          dayEval.isCustomOrder
-            ? `<button type="button" class="btn btn-sm btn-soft" data-action="reset-day-order" data-day-id="${escapeHtml(currentDay.id)}">↺ 순서 초기화</button>`
-            : ''
-        }
-      </div>
-    </section>
-  `;
 
   const conflictBannerHtml =
     dayEval.warnings.length > 0
@@ -4671,63 +4800,6 @@ function renderScheduleTab(summary) {
           }
         </div>`;
 
-  const nearestSpots =
-    gpsState.coords ? findNearestSpots(activeData, state, gpsState.coords, { limit: 1 }) : [];
-  const nearest = nearestSpots[0] || null;
-  const gpsToolbarHtml = `
-    <section class="gps-toolbar" aria-label="내 위치 GPS 거리 안내">
-      <div class="gps-toolbar-head">
-        <span class="small"><strong>📍 내 위치 기반 거리 · 가까운 일정</strong>${
-          gpsState.coords ? ' <span class="badge gps-dist-badge">위치 확인됨</span>' : ''
-        }</span>
-        <div class="gps-toolbar-actions">
-          <button type="button" class="btn btn-sm btn-soft" data-action="request-gps" ${gpsState.status === 'loading' ? 'disabled' : ''}>
-            ${gpsState.status === 'loading' ? '위치 확인 중...' : gpsState.coords ? '↻ 위치 새로고침' : '📍 가까운 스팟 찾기'}
-          </button>
-          ${gpsState.coords ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-gps">초기화</button>' : ''}
-        </div>
-      </div>
-      <div class="arrival-watch-bar">
-        <div style="min-width:0;flex:1 1 190px;">
-          <div class="small"><strong>🔔 도착 자동 알림 · 완료 연동</strong></div>
-          <div class="small muted">${escapeHtml(
-            arrivalWatchStatusText || '브라우저에서 이 페이지가 열려 있는 동안 반경 120m 도착 시 푸시 알림과 완료 확인 창을 띄웁니다.',
-          )}</div>
-        </div>
-        <button type="button" class="btn btn-sm btn-soft arrival-watch-btn ${arrivalWatchEnabled ? 'is-active' : ''}" data-action="toggle-arrival-watch" aria-pressed="${String(arrivalWatchEnabled)}">
-          ${arrivalWatchEnabled ? '🟢 도착 감지 중 · 끄기' : '🔔 도착 자동 알림 켜기'}
-        </button>
-      </div>
-      <div class="arrival-watch-bar">
-        <div style="min-width:0;flex:1 1 190px;">
-          <div class="small"><strong>🍽️ 근처 맛집·볼거리 알림 (${sanitizeNearbyCriteria(state?.settings?.nearbyCriteria).alertRadiusMeters}m)</strong></div>
-          <div class="small muted">오사카 주요 권역 근처에 들어가면 추천 맛집·구경거리를 알림으로 띄웁니다.</div>
-        </div>
-        <button type="button" class="btn btn-sm btn-soft ${nearbyRecoAlertsEnabled ? 'is-active' : ''}" data-action="toggle-nearby-reco-alerts" aria-pressed="${String(nearbyRecoAlertsEnabled)}">
-          ${nearbyRecoAlertsEnabled ? '🟢 근처 맛집·볼거리 알림 켜짐' : '🍽️ 근처 맛집·볼거리 알림 켜기'}
-        </button>
-      </div>
-      ${gpsState.error ? `<div class="small" style="color:var(--danger);">⚠️ ${escapeHtml(gpsState.error)}</div>` : ''}
-      ${
-        nearest
-          ? `
-            <div class="gps-nearest-box">
-              <div>
-                <div class="small muted">가장 가까운 남은 일정 · ${escapeHtml(nearest.dayShortLabel)} ${escapeHtml(nearest.effectiveTime)}</div>
-                <strong>${escapeHtml(nearest.name)}</strong>
-                <div class="small" style="color:#0369a1;font-weight:700;">${escapeHtml(nearest.distanceLabel)}</div>
-              </div>
-              <div class="gps-toolbar-actions">
-                <button type="button" class="btn btn-sm btn-ghost" data-action="focus-day-spot" data-day-id="${escapeHtml(nearest.dayId)}" data-spot-id="${escapeHtml(nearest.spotId)}">카드 보기</button>
-                <a class="btn btn-sm btn-primary" href="${escapeHtml(nearest.mapUrl)}" ${renderMapLinkAttributes({ name: nearest.name, address: nearest.address || '', mapQuery: nearest.mapQuery || nearest.name, area: nearest.area || '' })} target="_blank" rel="noopener noreferrer">📍 내 위치 출발</a>
-              </div>
-            </div>
-          `
-          : ''
-      }
-    </section>
-  `;
-
   const scheduleViewBarHtml = `
     <section class="schedule-view-bar" aria-label="화면 보기 모드 전환">
       <span class="small muted">남은 일정 <strong>${remainingView.activeCount}곳</strong>${
@@ -4898,11 +4970,6 @@ function renderQuickOnboardingCard(summaryData) {
       </details>
     `
     : '';
-
-  const activeToolBadges = [];
-  if (gpsState.coords) activeToolBadges.push('GPS 켜짐');
-  if (dayEval.offsetMin !== 0) activeToolBadges.push(`시각 ${dayEval.offsetLabel}`);
-  if (dayEval.isCustomOrder) activeToolBadges.push('순서 변경됨');
 
   const needsFlightStartWizard =
     !state.quickGuideDismissed && (!hasConfiguredFlightBooking(state) || keepFlightWizardOpen);
@@ -5193,7 +5260,7 @@ function renderQuickOnboardingCard(summaryData) {
         const nowHtml = renderNowBanner(nowInfo, summary, activeData, nowMs);
         return nowHtml ? `<h2 class="simple-section-title">📍 현재 일정</h2>${nowHtml}` : '';
       })()}
-      <h2 class="simple-section-title">🗓️ 전체 일정</h2>
+      ${renderSimpleTimelineHeadHtml(activeData)}
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
         <summary>🗓️ 전체 일정</summary>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
@@ -5293,22 +5360,6 @@ function renderQuickOnboardingCard(summaryData) {
     ${renderDay3ReturnCountdownCard(activeData, { variant: 'accordion', detailsKey: 'sched-day3-return-card' })}
     ${renderWeatherGuideCard(activeData)}
     ${setupSummarySectionHtml}
-    <details class="schedule-tools-accordion" data-details-key="schedule-tools">
-      <summary class="schedule-tools-summary">
-        <span>🛠️ 보조 도구</span>
-        <span class="info-card-summary-right">
-          ${activeToolBadges.length > 0 ? `<span class="badge badge-accent">${escapeHtml(activeToolBadges.join(' · '))}</span>` : ''}
-          <span class="info-card-chevron" aria-hidden="true">▾</span>
-        </span>
-      </summary>
-      <div class="schedule-tools-body">
-        ${gpsToolbarHtml}
-        ${timeShiftBarHtml}
-        <div>
-          <button type="button" class="btn btn-sm btn-soft kakao-copy-btn" data-action="copy-kakao-notice">💬 카톡 일정 공지 복사</button>
-        </div>
-      </div>
-    </details>
   `;
 }
 
@@ -7242,7 +7293,6 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       </div>
     </details>
 
-    ${renderDay3ReturnCountdownCard(activeData, { variant: 'accordion', detailsKey: 'flight-day3-return-card' })}
 
     ${dest.isOsaka && hasDestinationInput ? renderTransitPassComparisonCard(activeData, state) : ''}
 
@@ -7862,6 +7912,8 @@ function renderChecklistTab() {
       </div>
       <p class="small muted" style="margin:8px 0 0;">이 폰에만 저장됩니다. 숨긴 내용은 지워지지 않습니다.</p>
     </section>
+
+    ${isSimpleMode() ? '' : renderScheduleToolsCardHtml()}
 
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
@@ -10605,8 +10657,25 @@ document.addEventListener('click', (event) => {
     render();
     showToast(
       weatherUiState.forceRain
-        ? '☔ 우천 모드를 켰습니다. 야외 스팟을 인근 실내 맛집·쇼핑으로 바로 바꿀 수 있습니다.'
+        ? isSimpleMode()
+          ? '☔ 우천모드를 켰습니다. 비 올 때 갈 실내 추천을 보여 줍니다.'
+          : '☔ 우천 모드를 켰습니다. 야외 스팟을 인근 실내 맛집·쇼핑으로 바로 바꿀 수 있습니다.'
         : '☀️ 우천 모드를 껐습니다.',
+    );
+    return;
+  }
+
+  if (action === 'add-rainy-reco-spot') {
+    const alts = getActiveTripData()?.decemberWeatherGuide?.indoorAlternatives || [];
+    const alt = alts.find((a) => a.id === actionEl.dataset.altId);
+    if (!alt) return;
+    const targetDayId = state.activeDayId || 'day1';
+    const targetDay = getActiveTripData()?.days?.find((d) => d.id === targetDayId);
+    pendingOpenDetailsKeys.add('sched-full-timeline');
+    commitState(
+      addCustomAddedSpot(state, targetDayId, { name: alt.name, spotType: 'shopping', durationMin: 90, mapQuery: alt.mapQuery || alt.name }),
+      `➕ "${alt.name}"을(를) ${targetDay?.shortLabel || '현재 일차'} 일정에 추가했습니다.`,
+      { undoable: true },
     );
     return;
   }

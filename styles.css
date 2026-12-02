@@ -6536,6 +6536,31 @@ textarea {
 .simple-day > summary {
   display: none;
 }
+/* 간편모드 전체 일정 제목 줄. 우천모드 버튼은 오른쪽 정렬. */
+.simple-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 14px 4px 8px;
+}
+.simple-section-head .simple-section-title {
+  margin: 0;
+}
+.simple-rain-panel {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.simple-rain-row {
+  display: grid;
+  gap: 4px;
+}
+.simple-rain-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
 .simple-skipped {
   margin-top: 12px;
 }
