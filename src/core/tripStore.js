@@ -14068,3 +14068,99 @@ export function applyQuickOsakaStart(state, options = {}, _tripData = null) {
   next = setActiveTab(next, 'schedule');
   return setActiveDay(next, 'day1');
 }
+
+function resolveTransitIconFromText(text = '') {
+  if (/도보|걸어/.test(text)) return '🚶';
+  if (/택시/.test(text)) return '🚕';
+  if (/버스|리무진/.test(text)) return '🚌';
+  return '🚇';
+}
+
+/** 이전 스팟에서 현재 스팟까지의 이동 아이콘·시간(분)을 추출해 타임라인 커넥터용 데이터를 반환한다. */
+export function extractSpotTransitConnector(resolvedSpot, prevSpot = null) {
+  if (!prevSpot || !resolvedSpot) return null;
+
+  const activeTransit = resolvedSpot.activeTransit;
+  const activeMin = Number(activeTransit?.durationMin);
+  if (Number.isFinite(activeMin) && activeMin > 0) {
+    const durationMin = Math.round(activeMin);
+    const icon = activeTransit.icon || '🚇';
+    const prefix = activeTransit.label ? `${activeTransit.label} ` : '';
+    return {
+      icon,
+      durationMin,
+      shortLabel: `${durationMin}분`,
+      detailText: `${prefix}${durationMin}분`,
+    };
+  }
+
+  const transitText = typeof resolvedSpot.transitFromPrev === 'string' ? resolvedSpot.transitFromPrev.trim() : '';
+  if (transitText) {
+    const hourMatch = transitText.match(/(\d+)\s*시간(?:\s*(\d+)\s*분)?/);
+    const minMatch = transitText.match(/(\d+)\s*분/);
+    let parsedMin = 0;
+    if (hourMatch) {
+      parsedMin = Number(hourMatch[1]) * 60 + Number(hourMatch[2] || 0);
+    } else if (minMatch) {
+      parsedMin = Number(minMatch[1]);
+    }
+    if (Number.isFinite(parsedMin) && parsedMin > 0) {
+      const durationMin = Math.round(parsedMin);
+      return {
+        icon: resolveTransitIconFromText(transitText),
+        durationMin,
+        shortLabel: `${durationMin}분`,
+        detailText: transitText,
+      };
+    }
+  }
+
+  const prevCoord = getSpotCoords(prevSpot);
+  const currCoord = getSpotCoords(resolvedSpot);
+  const distMeters = prevCoord && currCoord ? calculateDistanceMeters(prevCoord, currCoord) : null;
+  if (Number.isFinite(distMeters) && distMeters >= 0) {
+    if (distMeters <= 900) {
+      const durationMin = Math.max(3, Math.round(distMeters / 75));
+      return {
+        icon: '🚶',
+        durationMin,
+        shortLabel: `${durationMin}분`,
+        detailText: `도보 약 ${durationMin}분`,
+      };
+    }
+    const durationMin = Math.max(8, Math.round(distMeters / 280) + 6);
+    return {
+      icon: '🚇',
+      durationMin,
+      shortLabel: `${durationMin}분`,
+      detailText: `전철 약 ${durationMin}분`,
+    };
+  }
+
+  return null;
+}
+
+/** 일차의 활성 스팟 수·체류시간·예상 이동시간 합계를 요약한다. */
+export function summarizeDayRouteStats(dayEval) {
+  const spots = Array.isArray(dayEval?.spots) ? dayEval.spots.filter((sp) => sp && !sp.skipped) : [];
+  const spotCount = spots.length;
+  const completedCount = spots.filter((sp) => sp.completed).length;
+  const totalStayMin = spots.reduce((sum, sp) => sum + Math.max(0, Number(sp.durationMin) || 0), 0);
+
+  let totalTransitMin = 0;
+  for (let i = 1; i < spots.length; i += 1) {
+    const conn = extractSpotTransitConnector(spots[i], spots[i - 1]);
+    if (conn && conn.durationMin > 0) {
+      totalTransitMin += conn.durationMin;
+    }
+  }
+
+  const summaryLabel = totalTransitMin > 0 ? `${spotCount}곳 · 이동 약 ${totalTransitMin}분` : `${spotCount}곳`;
+  return {
+    spotCount,
+    completedCount,
+    totalStayMin,
+    totalTransitMin,
+    summaryLabel,
+  };
+}

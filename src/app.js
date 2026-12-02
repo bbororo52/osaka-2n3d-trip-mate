@@ -92,6 +92,7 @@ import {
   evaluateSpotBusinessSchedule,
   exportStateJson,
   extractSafeBackupJson,
+  extractSpotTransitConnector,
   filterAllDaysRemainingSpots,
   filterDaySpotsForRemainingView,
   findNearestSpots,
@@ -217,6 +218,7 @@ import {
   shouldProtectLocalBookingsFromEmptyRemote,
   speakText,
   stopSpeech,
+  summarizeDayRouteStats,
   toggleChecklistItem,
   isPersonalChecklistItem,
   isFoodStampSpot,
@@ -3216,7 +3218,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       ${renderRainySpotAltStripHtml(resolved, activeData)}
       ${nowTransitOptionsHtml}
       <div class="now-actions">
-        <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 방문 완료</button>
+        <button type="button" class="btn btn-matcha" data-action="toggle-complete" data-spot-id="${escapeHtml(resolved.id)}">✓ 완료</button>
         <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
         <button type="button" class="btn btn-soft" data-action="toggle-now-details" aria-expanded="${String(nowDetailsExpanded)}" aria-controls="now-more-panel">${nowDetailsExpanded ? '접기 ▲' : '자세히 ▾'}</button>
       </div>
@@ -4460,7 +4462,7 @@ function renderScheduleTab(summary) {
       `
       : '';
 
-  const renderSpotCardItem = (r) => {
+  const renderSpotCardItem = (r, spotIndex = 0, visibleList = []) => {
     const isNow = nowInfo && nowInfo.spot.id === r.id;
     const isDrawerOpen = openSpotDrawers.has(r.id);
     const showRichSections = isCompactView ? openSpotDetails.has(r.id) : !collapsedSpotDetails.has(r.id);
@@ -4473,10 +4475,15 @@ function renderScheduleTab(summary) {
       gpsState.coords && spotCoords ? calculateDistanceMeters(gpsState.coords, spotCoords) : null;
     const distLabel = distMeters !== null ? formatDistanceLabel(distMeters) : '';
     const effectiveMapUrl = gpsState.coords ? buildGoogleMapsUrl(r.mapQuery, gpsState.coords) : r.mapUrl;
+    const simpleMode = isSimpleMode();
+    const prevSpot = spotIndex > 0 && Array.isArray(visibleList) ? visibleList[spotIndex - 1] : null;
+    const connector = prevSpot ? extractSpotTransitConnector(r, prevSpot) : null;
+    const hasNextItem = Array.isArray(visibleList) && spotIndex < visibleList.length - 1;
 
     const reducedMotion = prefersReducedMotion();
     const cardClass = [
       'spot-card',
+      simpleMode ? 'is-compact-row' : '',
       !showRichSections ? 'is-compact' : '',
       isNow ? 'is-now' : '',
       isClinic ? 'is-clinic' : '',
@@ -4502,7 +4509,11 @@ function renderScheduleTab(summary) {
 
     const conflictBadgesHtml = renderScheduleBizWarningBadgesHtml(r.warnings);
 
-    const compactSummaryLine = r.note ? `${r.area} · 📝` : r.area;
+    const compactSummaryLine = simpleMode
+      ? `${r.area}${r.durationMin ? ` · 약 ${r.durationMin}분` : ''}${r.note ? ' · 📝' : ''}`
+      : r.note
+        ? `${r.area} · 📝`
+        : r.area;
     const expandedMetaChipsHtml = `
       <div class="spot-expanded-meta">
         <span class="badge ${isClinic ? 'badge-clinic' : ''}">${escapeHtml(r.category)}</span>
@@ -4776,35 +4787,67 @@ function renderScheduleTab(summary) {
       `
       : '';
 
+    const connectorHtml = connector
+      ? `
+        <div class="timeline-transit-connector" aria-label="이전 일정에서 이동 시간">
+          <span class="timeline-transit-pill">${escapeHtml(connector.icon)} ${escapeHtml(connector.shortLabel)}</span>
+        </div>
+      `
+      : '';
+    const railHtml = `
+      <div class="timeline-rail" aria-hidden="true">
+        <span class="timeline-pin day-pin-${escapeHtml(currentDay.id)} ${r.completed ? 'is-done' : r.skipped ? 'is-skipped' : ''}">${r.completed ? '✓' : spotIndex + 1}</span>
+        ${hasNextItem ? '<span class="timeline-line"></span>' : ''}
+      </div>
+    `;
+    const dragHandleHtml =
+      !r.completed && !r.skipped
+        ? `<button type="button" class="spot-drag-handle" data-drag-handle="true" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" aria-label="드래그해 일정 순서 변경" title="드래그해 순서 변경">⠿</button>`
+        : '';
+
     return `
       <div class="timeline-item" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" data-row-name="${escapeHtml(r.name)}" data-row-custom="${r.isCustomAdded ? '1' : ''}" data-row-skipped="${r.skipped ? '1' : ''}">
-        <article class="${cardClass} is-magazine" id="spot-card-${escapeHtml(r.id)}">
-          ${spotMediaHtml}
-          <div class="spot-head">
-            <div style="flex:1;min-width:0;">
-              ${headerSummaryTriggerHtml}
-            </div>
+        ${connectorHtml}
+        <div class="timeline-item-row">
+          ${railHtml}
+          <article class="${cardClass} is-magazine" id="spot-card-${escapeHtml(r.id)}" style="flex:1;min-width:0;">
             ${
-              !r.completed && !r.skipped
-                ? `<button type="button" class="spot-drag-handle" data-drag-handle="true" data-spot-id="${escapeHtml(r.id)}" data-day-id="${escapeHtml(currentDay.id)}" aria-label="드래그해 일정 순서 변경" title="드래그해 순서 변경">⠿</button>`
+              simpleMode
+                ? `
+                  <div class="spot-compact-top">
+                    <div class="spot-compact-thumb">${spotMediaHtml}</div>
+                    <div style="flex:1;min-width:0;">
+                      ${headerSummaryTriggerHtml}
+                    </div>
+                    ${dragHandleHtml}
+                  </div>
+                `
+                : `
+                  ${spotMediaHtml}
+                  <div class="spot-head">
+                    <div style="flex:1;min-width:0;">
+                      ${headerSummaryTriggerHtml}
+                    </div>
+                    ${dragHandleHtml}
+                  </div>
+                `
+            }
+            ${
+              r.warnings.length > 0
+                ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
                 : ''
             }
-          </div>
-          ${
-            r.warnings.length > 0
-              ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
-              : ''
-          }
-          ${!r.completed && !r.skipped ? renderRainySpotAltStripHtml(r, activeData) : ''}
-          <div class="spot-actions is-simple">
-            <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
-              ${r.completed ? '✓ 완료됨' : '✓ 완료'}
-            </button>
-            <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
-          </div>
-          ${reviewSectionHtml}
-          ${expandedBodyHtml}
-        </article>
+            ${!r.completed && !r.skipped ? renderRainySpotAltStripHtml(r, activeData) : ''}
+            <div class="spot-actions is-simple">
+              <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
+                ${r.completed ? '✓ 완료됨' : '✓ 완료'}
+              </button>
+              <a class="btn btn-primary" href="${escapeHtml(effectiveMapUrl)}" ${renderMapLinkAttributes({ name: r.name, address: r.details?.address || '', mapQuery: r.mapQuery, area: r.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
+            </div>
+            ${reviewSectionHtml}
+            ${expandedBodyHtml}
+          </article>
+        </div>
       </div>
     `;
   };
@@ -4815,7 +4858,7 @@ function renderScheduleTab(summary) {
   const pastExpanded = expandedPastDays.has(currentDay.id);
   const pastSpotsHtml =
     remainingView.showPastSection && pastExpanded
-      ? `<div class="past-spots-list">${remainingView.pastSpots.map(renderSpotCardItem).join('')}</div>`
+      ? `<div class="past-spots-list">${remainingView.pastSpots.map((sp, idx, arr) => renderSpotCardItem(sp, idx, arr)).join('')}</div>`
       : '';
   const pastBarPulseClass =
     recentPastBarPulsedDayId === currentDay.id && !prefersReducedMotion() ? 'is-just-pulsed' : '';
@@ -4834,7 +4877,7 @@ function renderScheduleTab(summary) {
 
   const timelineHtml =
     remainingView.activeCount > 0
-      ? remainingView.visibleSpots.map(renderSpotCardItem).join('')
+      ? remainingView.visibleSpots.map((sp, idx, arr) => renderSpotCardItem(sp, idx, arr)).join('')
       : `<div class="small muted" style="margin:6px 0;">
           <p style="margin:0 0 6px;">${
             hideCompletedSpots && remainingView.pastCount > 0
@@ -5345,6 +5388,23 @@ function renderQuickOnboardingCard(summaryData) {
 
   if (isSimpleMode()) {
     // 뺀 일정은 목록에서 감추고 복구할 수 있게만 접어 둔다
+    const activeDaySpots = dayEval.spots.filter((r) => !r.skipped);
+    const routeStats = summarizeDayRouteStats(dayEval);
+    const dayRouteUrl = buildDayRouteUrl(activeDaySpots, { originCoords: gpsState.coords || null });
+    const dayRouteNames = activeDaySpots.map((s) => s.name || s.mapQuery || '').filter(Boolean).join(' → ');
+    const simpleDayRouteBarHtml = `
+      <div class="simple-day-route-bar" aria-label="오늘 동선 요약 및 공유">
+        <span class="simple-day-route-stat">📍 ${escapeHtml(routeStats.summaryLabel)}</span>
+        <div class="simple-day-route-actions">
+          ${
+            dayRouteUrl
+              ? `<a class="btn btn-sm btn-soft" href="${escapeHtml(dayRouteUrl)}" ${renderMapLinkAttributes({ name: `${currentDay.shortLabel} 하루 동선`, address: dayRouteNames, mapQuery: dayRouteNames, area: currentDay.areaSummary || '' })} target="_blank" rel="noopener noreferrer">🗺️ 동선 지도</a>`
+              : ''
+          }
+          <button type="button" class="btn btn-sm btn-ghost" data-action="share-or-copy-schedule">📤 공유</button>
+        </div>
+      </div>
+    `;
     const skippedRows = dayEval.spots.filter((r) => r.skipped);
     const skippedRowsHtml = skippedRows.length
       ? `<details class="simple-skipped" data-details-key="simple-skipped-${escapeHtml(currentDay.id)}">
@@ -5369,7 +5429,8 @@ function renderQuickOnboardingCard(summaryData) {
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
         <summary>🗓️ 전체 일정</summary>
         <section class="day-tabs" aria-label="일자 선택">${dayTabsHtml}</section>
-        <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${dayEval.spots.filter((r) => !r.skipped).map(renderSpotCardItem).join('')}</section>
+        ${simpleDayRouteBarHtml}
+        <section class="timeline" data-day-id="${escapeHtml(currentDay.id)}" aria-label="시간대별 동선">${activeDaySpots.map((sp, idx, arr) => renderSpotCardItem(sp, idx, arr)).join('')}</section>
         ${customSpotAddHtml}
         ${skippedRowsHtml}
       </details>
@@ -11296,6 +11357,32 @@ document.addEventListener('click', (event) => {
       text,
       '💬 Day 1~3 전체 일정(시간·이동 수단)을 카톡 공유용으로 복사했습니다!',
       '아래 전체 일정 텍스트를 복사해 카카오톡에 붙여넣으세요.',
+    );
+    return;
+  }
+
+  if (action === 'share-or-copy-schedule') {
+    const scheduleText = buildKakaoFullScheduleText(getActiveTripData(), state);
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      navigator
+        .share({
+          title: (typeof document !== 'undefined' && document.title) || '오사카 2박 3일 여행 일정',
+          text: scheduleText,
+        })
+        .catch((err) => {
+          if (err && err.name === 'AbortError') return;
+          copyWithFeedback(
+            scheduleText,
+            '📋 2박 3일 일정표를 복사했습니다! 카톡에 바로 붙여넣으세요.',
+            '아래 일정표를 복사해 공유하세요.',
+          );
+        });
+      return;
+    }
+    copyWithFeedback(
+      scheduleText,
+      '📋 2박 3일 일정표를 복사했습니다! 카톡에 바로 붙여넣으세요.',
+      '아래 일정표를 복사해 공유하세요.',
     );
     return;
   }
