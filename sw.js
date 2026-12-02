@@ -1,18 +1,72 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v40';
+const CACHE_NAME = 'osaka-trip-mate-static-v41';
+const NETWORK_TIMEOUT_MS = 3500;
 const PRECACHE_ASSETS = [
   './',
   './index.html',
   './styles.css',
+  './manifest.json',
   './src/app.js',
   './src/core/tripStore.js',
   './src/data/tripData.js',
 ];
+
+function raceNetworkWithTimeout(networkPromise, timeoutMs = NETWORK_TIMEOUT_MS) {
+  if (typeof setTimeout !== 'function') {
+    return networkPromise;
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('NETWORK_TIMEOUT'));
+    }, timeoutMs);
+    Promise.resolve(networkPromise).then(
+      (response) => {
+        if (settled) return;
+        settled = true;
+        if (typeof clearTimeout === 'function') clearTimeout(timerId);
+        resolve(response);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        if (typeof clearTimeout === 'function') clearTimeout(timerId);
+        reject(err);
+      },
+    );
+  });
+}
+
+function safeCachePut(key, response) {
+  if (typeof caches === 'undefined' || !caches || typeof caches.open !== 'function') {
+    return Promise.resolve();
+  }
+  return caches
+    .open(CACHE_NAME)
+    .then((cache) => cache.put(key, response))
+    .catch(() => {
+      // 저장 공간 부족(QuotaExceededError) 또는 캐시 접근 제한 시 조용히 무시
+    });
+}
+
+function safeCacheMatch(key, options = undefined) {
+  if (typeof caches === 'undefined' || !caches || typeof caches.match !== 'function') {
+    return Promise.resolve(undefined);
+  }
+  return Promise.resolve()
+    .then(() => (options ? caches.match(key, options) : caches.match(key)))
+    .catch(() => undefined);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
       .then((cache) => cache.addAll(PRECACHE_ASSETS.map((path) => new Request(path, { cache: 'no-cache' }))))
+      .catch(() => {
+        // 저장 공간 부족 시 프리캐시 실패로 SW 설치가 영구 차단되지 않도록 방어
+      })
       .then(() => self.skipWaiting()),
   );
 });
@@ -26,6 +80,9 @@ self.addEventListener('activate', (event) => {
           keys.filter((key) => key !== CACHE_NAME).map((staleKey) => caches.delete(staleKey)),
         ),
       )
+      .catch(() => {
+        // 캐시 조회·정리 제한 환경에서도 활성화 완료 유지
+      })
       .then(() => self.clients.claim()),
   );
 });
@@ -52,30 +109,34 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate') {
+    const networkFetch = fetch(request, { cache: 'no-cache' }).then((response) => {
+      if (response && response.status === 200 && response.type === 'basic') {
+        const copy = response.clone();
+        safeCachePut('./index.html', copy);
+      }
+      return response;
+    });
+    networkFetch.catch(() => {});
     event.respondWith(
-      fetch(request, { cache: 'no-cache' })
-        .then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
-          }
-          return response;
-        })
-        .catch(() => caches.match('./index.html').then((cached) => cached || caches.match('./'))),
+      raceNetworkWithTimeout(networkFetch).catch(() =>
+        safeCacheMatch('./index.html').then((cached) => cached || safeCacheMatch('./') || networkFetch),
+      ),
     );
     return;
   }
 
+  const networkFetch = fetch(request, { cache: 'no-cache' }).then((response) => {
+    if (response && response.status === 200 && response.type === 'basic') {
+      const copy = response.clone();
+      safeCachePut(request, copy);
+    }
+    return response;
+  });
+  networkFetch.catch(() => {});
   event.respondWith(
-    fetch(request, { cache: 'no-cache' })
-      .then((response) => {
-        if (response && response.status === 200 && response.type === 'basic') {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-        }
-        return response;
-      })
-      .catch(() => caches.match(request)),
+    raceNetworkWithTimeout(networkFetch).catch(() =>
+      safeCacheMatch(request).then((cached) => cached || safeCacheMatch(request, { ignoreSearch: true }) || networkFetch),
+    ),
   );
 });
 

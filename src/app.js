@@ -34,6 +34,7 @@ import {
   buildExternalTranslateLinks,
   buildFoodStampRally,
   buildGoogleMapsUrl,
+  buildGoogleMapsPlaceUrl,
   buildGoogleMapsSearchUrl,
   parseGoogleMapsPlaceInput,
   getAccommodationMapQuery,
@@ -262,6 +263,7 @@ let storageHealth = {
   bannerDismissed: false,
 };
 let inAppBannerDismissed = false;
+let vjwUploadErrorMessage = '';
 let lastUndoSnapshot = null;
 const spotExpenseErrors = {};
 const spotExpenseDrafts = {};
@@ -287,7 +289,6 @@ const flightAttachmentBlobs = new Map();
 const vjwPreviewUrls = { immigration: '', customs: '' };
 const vjwBlobs = { immigration: null, customs: null };
 let vjwModalOpen = false;
-let activeVjwSlot = 'immigration';
 let weatherUiState = { status: 'idle', liveData: null, forceRain: false, errorMessage: '' };
 const revealedLockerPins = new Set();
 let yenPayTargetInput = '';
@@ -677,7 +678,6 @@ const planBSheetEl = document.getElementById('planb-sheet');
 const planBSheetBodyEl = document.getElementById('planb-sheet-body');
 const planBSheetEyebrowEl = document.getElementById('planb-sheet-eyebrow');
 const planBSheetTitleEl = document.getElementById('planb-sheet-title');
-const jumpNowFabEl = document.getElementById('jump-now-fab');
 const resetModalEl = document.getElementById('reset-confirm-modal');
 const resetModalTitleEl = document.getElementById('reset-modal-title');
 const resetModalBodyEl = document.getElementById('reset-modal-body');
@@ -884,6 +884,8 @@ function setDragScrollLock(locked) {
 
 let overlayScrollLocked = false;
 let overlayLockedScrollY = 0;
+let manualCopyModalOpen = false;
+let manualCopyModalCleanup = null;
 
 function hasBlockingOverlayOpen() {
   return Boolean(
@@ -894,7 +896,8 @@ function hasBlockingOverlayOpen() {
     activeCustomOverlay ||
     pendingResetScope ||
     basicInfoSheetOpen ||
-    planBSheetSpotId,
+    planBSheetSpotId ||
+    manualCopyModalOpen,
   );
 }
 
@@ -1657,7 +1660,11 @@ async function compressImageFileToJpegBlob(file, maxEdge = 1400, quality = 0.82)
   const lowerName = String(file.name || '').toLowerCase();
   const mime = String(file.type || '').toLowerCase();
   const isSvg = mime === 'image/svg+xml' || lowerName.endsWith('.svg');
-  const isSupportedImage = Boolean(mime && mime.startsWith('image/') && !isSvg);
+  const hasSupportedImageExt = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(lowerName);
+  const isHeic = mime === 'image/heic' || mime === 'image/heif' || /\.(heic|heif)$/i.test(lowerName);
+  const isSupportedImage = Boolean(
+    !isSvg && ((mime && mime.startsWith('image/')) || ((!mime || mime === 'application/octet-stream') && hasSupportedImageExt)),
+  );
   if (!isSupportedImage) {
     throw new Error(
       isSvg
@@ -1682,23 +1689,59 @@ async function compressImageFileToJpegBlob(file, maxEdge = 1400, quality = 0.82)
   let srcHeight = 0;
   try {
     if (typeof createImageBitmap === 'function') {
-      source = await createImageBitmap(file);
-      srcWidth = source.width;
-      srcHeight = source.height;
-    } else {
-      objectUrl = URL.createObjectURL(file);
-      source = await new Promise((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error('손상되었거나 지원하지 않는 이미지입니다.'));
-        img.src = objectUrl;
-      });
-      srcWidth = source.naturalWidth || source.width;
-      srcHeight = source.naturalHeight || source.height;
+      try {
+        source = await createImageBitmap(file);
+        srcWidth = source.width;
+        srcHeight = source.height;
+      } catch {
+        source = null;
+      }
+    }
+    if (!source && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        objectUrl = URL.createObjectURL(file);
+        source = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error('이미지 ObjectURL 로드 실패'));
+          img.src = objectUrl;
+        });
+        srcWidth = source.naturalWidth || source.width;
+        srcHeight = source.naturalHeight || source.height;
+      } catch {
+        source = null;
+      }
+    }
+    if (!source && typeof FileReader !== 'undefined') {
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === 'string' && reader.result) resolve(reader.result);
+            else reject(new Error('FileReader 결과가 비어 있습니다.'));
+          };
+          reader.onerror = () => reject(new Error('FileReader 읽기 실패'));
+          reader.readAsDataURL(file);
+        });
+        source = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error('DataURL 이미지 로드 실패'));
+          img.src = dataUrl;
+        });
+        srcWidth = source.naturalWidth || source.width;
+        srcHeight = source.naturalHeight || source.height;
+      } catch {
+        source = null;
+      }
     }
 
-    if (!srcWidth || !srcHeight) {
-      throw new Error('이미지 크기를 확인할 수 없습니다.');
+    if (!source || !srcWidth || !srcHeight) {
+      throw new Error(
+        isHeic
+          ? 'HEIC 형식은 일부 인앱 브라우저에서 변환되지 않을 수 있습니다. JPG·PNG 스크린샷을 선택하거나 외부 브라우저에서 등록해 주세요.'
+          : '이미지를 불러오지 못했습니다. 다른 사진·스크린샷을 선택하거나 외부 브라우저에서 시도해 주세요.',
+      );
     }
 
     const scale = Math.min(1, maxEdge / Math.max(srcWidth, srcHeight));
@@ -1716,18 +1759,44 @@ async function compressImageFileToJpegBlob(file, maxEdge = 1400, quality = 0.82)
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(source, 0, 0, width, height);
 
+    const canvasDataUrlToBlob = () => {
+      if (typeof canvas.toDataURL !== 'function' || typeof atob !== 'function') {
+        return null;
+      }
+      try {
+        const encoded = canvas.toDataURL('image/jpeg', quality);
+        const commaIdx = encoded.indexOf(',');
+        if (commaIdx < 0) return null;
+        const bin = atob(encoded.slice(commaIdx + 1));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        return new Blob([bytes], { type: 'image/jpeg' });
+      } catch {
+        return null;
+      }
+    };
+
     const blob = await new Promise((resolve, reject) => {
       if (typeof canvas.toBlob === 'function') {
         canvas.toBlob(
           (result) => {
-            if (result) resolve(result);
+            if (result) {
+              resolve(result);
+              return;
+            }
+            const fallbackBlob = canvasDataUrlToBlob();
+            if (fallbackBlob) resolve(fallbackBlob);
             else reject(new Error('이미지 JPEG 변환에 실패했습니다.'));
           },
           'image/jpeg',
           quality,
         );
       } else {
-        reject(new Error('이 브라우저는 이미지 저장 변환을 지원하지 않습니다.'));
+        const fallbackBlob = canvasDataUrlToBlob();
+        if (fallbackBlob) resolve(fallbackBlob);
+        else reject(new Error('이 브라우저는 이미지 저장 변환을 지원하지 않습니다.'));
       }
     });
 
@@ -2358,7 +2427,14 @@ function applySpotVisitTime(spotId, time) {
   const found = findSpotById(spotId);
   if (!found) return;
   const nextState = setSpotVisitTime(state, found.day.id, spotId, time);
-  const view = evaluateDaySchedule(found.day, nextState, getActiveTripData()).spots.find((r) => r.id === spotId);
+  const spots = evaluateDaySchedule(found.day, nextState, getActiveTripData()).spots;
+  const viewIdx = spots.findIndex((r) => r.id === spotId);
+  const view = viewIdx >= 0 ? spots[viewIdx] : null;
+  const prevView = viewIdx > 0 ? spots.slice(0, viewIdx).reverse().find((r) => !r.skipped) : null;
+  const hasVisitWarning = Boolean(
+    view?.warnings?.some((w) => ['early-checkin', 'checkout-exceeded', 'airport-exceeded', 'close-exceeded', 'before-open'].includes(w.type)) ||
+      prevView?.warnings?.some((w) => w.type === 'user-time-conflict'),
+  );
   planBSheetSpotId = null;
   syncOverlayHistoryGuard();
   commitScheduleChangeWithDiff(
@@ -2366,9 +2442,9 @@ function applySpotVisitTime(spotId, time) {
     nextState,
     !time
       ? '방문 시각을 자동으로 되돌렸습니다.'
-      : view?.effectiveTime.endsWith(time)
-        ? `방문 시각을 ${time}로 정했습니다. 일정을 다시 계산했습니다.`
-        : `${time}에는 도착할 수 없거나 하루 시각을 옮겨 둔 상태라 ${view?.effectiveTime || time}로 배치했습니다.`,
+      : hasVisitWarning
+        ? `방문 시각을 ${time}로 정했습니다. 시간·영업 경고를 확인해 주세요.`
+        : `방문 시각을 ${time}로 정했습니다. 일정을 다시 계산했습니다.`,
     { undoable: true },
   );
   restoreOverlayFocus('planb');
@@ -2503,7 +2579,7 @@ function renderScheduleTopSummaryHtml(summary) {
         ).join('')
       : '';
   return `
-    <section class="schedule-top-summary" data-hero-bg="1" data-section-key="schedule-top-summary" data-action="open-photo-gallery" data-gallery-source="hero" role="button" tabindex="0" aria-label="여행 요약 및 현황 · 배경 풍경 사진 크게 보기">
+    <section class="schedule-top-summary" data-hero-bg="1" data-section-key="schedule-top-summary" aria-label="여행 요약 및 현황">
       <div class="schedule-hero-backdrop" aria-hidden="true">${slidesHtml}</div>
       <div class="schedule-hero-fade" aria-hidden="true"></div>
       <div class="schedule-hero-content">
@@ -2653,17 +2729,40 @@ function renderStorageBadge() {
   return '<span class="badge badge-danger">⚠️ 임시 메모리 모드</span>';
 }
 
+function getCurrentExternalBrowserUrl() {
+  return typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.href)
+    ? window.location.href
+    : 'https://bbororo52.github.io/osaka-2n3d-trip-mate/';
+}
+
+function buildKakaoExternalOpenUrl(targetUrl = '') {
+  const raw = String(targetUrl || getCurrentExternalBrowserUrl()).trim();
+  if (!/^https?:\/\//i.test(raw)) return '';
+  return `kakaotalk://web/openExternal?url=${encodeURIComponent(raw)}`;
+}
+
+function getInAppBrowserGuideText() {
+  if (inAppBrowserInfo.isIos) {
+    return '카카오톡 인앱 브라우저에서는 구글맵 열기, 일정 복사, 입국 QR 사진 업로드가 제한될 수 있습니다. 아래 버튼으로 Safari에서 열어 주세요.';
+  }
+  if (inAppBrowserInfo.isAndroid) {
+    return '카카오톡 인앱 브라우저에서는 구글맵 열기, 일정 복사, 입국 QR 사진 업로드가 제한될 수 있습니다. 아래 버튼으로 Chrome에서 열어 주세요.';
+  }
+  return '카카오톡 인앱 브라우저에서는 구글맵 열기, 일정 복사, 입국 QR 사진 업로드가 제한될 수 있습니다. 아래 버튼으로 크롬·사파리에서 열어 주세요.';
+}
+
 function renderInAppBrowserBanner() {
   if (!inAppBrowserInfo.isKakaoTalk || inAppBannerDismissed) {
     return '';
   }
-  const externalBtnHtml = inAppBrowserInfo.externalOpenUrl
-    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(inAppBrowserInfo.externalOpenUrl)}" rel="noopener noreferrer">🌐 외부 브라우저로 열기</a>`
+  const externalOpenUrl = buildKakaoExternalOpenUrl() || inAppBrowserInfo.externalOpenUrl || '';
+  const externalBtnHtml = externalOpenUrl
+    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(externalOpenUrl)}" rel="noopener noreferrer">🌐 외부 브라우저로 열기</a>`
     : '';
   return `
     <section class="inapp-browser-banner" role="region" aria-label="외부 브라우저 이용 안내">
       <div><strong>💬 카카오톡 인앱 브라우저 안내</strong></div>
-      <div class="small">${escapeHtml(inAppBrowserInfo.guideMessage)}</div>
+      <div class="small">${escapeHtml(getInAppBrowserGuideText())}</div>
       <div class="inapp-browser-actions">
         ${externalBtnHtml}
         <button type="button" class="btn btn-sm btn-soft" data-action="copy-external-url">🔗 주소 복사</button>
@@ -2846,6 +2945,8 @@ function renderMagazinePhotoHtml({
   category = '',
   zone = '',
   area = '',
+  mapQuery = '',
+  address = '',
   variant = 'spot',
   topBadgeHtml = '',
   overlayLeftHtml = '',
@@ -2868,17 +2969,27 @@ function renderMagazinePhotoHtml({
 
   const photoTitle = title || category || '대표 사진';
   const photoCaption = category && category !== title ? category : '';
+  const resolvedMapQuery = String(mapQuery || address || title || area || '').trim();
+  const placeInfoUrl = buildGoogleMapsPlaceUrl(resolvedMapQuery);
+  const placeMapAttrs = renderMapLinkAttributes({
+    name: photoTitle,
+    address,
+    mapQuery: resolvedMapQuery,
+    area,
+  });
 
   return `
-    <div
+    <a
       class="magazine-card-media is-${escapeHtml(variant)}${useFallbackInitially ? ' is-photo-fallback' : ''}"
+      href="${escapeHtml(placeInfoUrl)}"
+      ${placeMapAttrs}
+      data-place-photo-link="true"
       data-zone-theme="${escapeHtml(zoneTheme.key)}"
-      data-action="open-photo-gallery"
       data-photo-title="${escapeHtml(photoTitle)}"
       data-photo-caption="${escapeHtml(photoCaption)}"
-      role="button"
-      tabindex="0"
-      aria-label="${escapeHtml(`${photoTitle} 사진 크게 보기`)}"
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="${escapeHtml(`${photoTitle} 구글맵 장소 정보 보기`)}"
     >
       <img
         class="magazine-photo-img"
@@ -2915,7 +3026,7 @@ function renderMagazinePhotoHtml({
           `
           : ''
       }
-    </div>
+    </a>
   `;
 }
 
@@ -2929,6 +3040,28 @@ function applyMagazinePhotoFallback(img) {
     img.dataset.fallbackApplied = '1';
     img.src = img.dataset.fallbackSrc;
   }
+}
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timerId =
+    controller && typeof setTimeout === 'function'
+      ? setTimeout(() => {
+          try {
+            controller.abort();
+          } catch {
+            // ignore abort error
+          }
+        }, timeoutMs)
+      : null;
+  const fetchOptions = controller ? { ...options, signal: controller.signal } : options;
+  return Promise.resolve()
+    .then(() => fetch(url, fetchOptions))
+    .finally(() => {
+      if (timerId !== null && typeof clearTimeout === 'function') {
+        clearTimeout(timerId);
+      }
+    });
 }
 
 function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
@@ -2970,7 +3103,7 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
     }
     if (ogPhotoInFlight.has(siteUrl)) continue;
     ogPhotoInFlight.add(siteUrl);
-    fetch(`${apiBase}?url=${encodeURIComponent(siteUrl)}`)
+    fetchWithTimeout(`${apiBase}?url=${encodeURIComponent(siteUrl)}`, {}, 7000)
       .then((res) => (res && res.ok ? res.json() : null))
       .then((data) => {
         const ogUrl = data?.ok && typeof data.imageUrl === 'string' ? data.imageUrl : '';
@@ -3129,17 +3262,51 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   `;
 
   if (!nowInfo) {
+    const destLabel = activeData?.destination?.cityLabel || '오사카';
+    const hasClinic = hasConfiguredClinic(state);
+    const hasFlight = hasConfiguredFlightBooking(state);
+    const inbound = activeData?.flights?.inbound || {};
+    const inboundCode = [inbound.airline, inbound.flightNo].filter(Boolean).join(' ').trim();
+    const isAllSkipped = summary.completedCount === 0 && summary.skippedCount > 0;
+    const postIntroParts = ['예산·정산 탭에서 1인당 더치페이를 확인하고, 여행 요약 리포트로 기록을 보관하세요.'];
+    if (hasFlight && inboundCode && inbound.depTime) {
+      postIntroParts.push(
+        `귀국편 ${inboundCode}(${inbound.depTime} ${inbound.depCode || 'KIX'}) 정보는 항공 탭에서 다시 확인할 수 있습니다.`,
+      );
+    }
+    if (hasClinic) {
+      postIntroParts.push('처방 물품 기내 수하물도 함께 확인하세요.');
+    }
+    if (isAllSkipped) {
+      return `
+        <section class="now-card" aria-label="남은 일정 없음">
+          <div class="now-top">
+            <span class="now-pill">🗓️ ${travelerCount}명 ${escapeHtml(destLabel)} 일정</span>
+            <span class="badge badge-amber">모든 일정 건너뜀</span>
+          </div>
+          ${nowProgressHtml}
+          <h2 class="now-name">현재 남은 일정이 없습니다</h2>
+          <p class="small muted">아래 전체 일정에서 뺀 일정을 복구하거나, 숙소 근처 맛집·볼거리를 새로 담아 보세요.</p>
+          <div class="input-row" style="margin-top:8px;flex-wrap:wrap;gap:8px;">
+            <button type="button" class="btn btn-primary" data-action="jump-nearby-reco">🍽️ 주변 맛집 담기</button>
+            <button type="button" class="btn btn-soft" data-action="open-full-timeline">🗓️ 전체 일정 보기</button>
+          </div>
+        </section>
+      `;
+    }
     return `
       <section class="now-card" aria-label="여행 진행 완료">
         <div class="now-top">
-          <span class="now-pill">🎉 ${travelerCount}명 오사카 일정 완주</span>
-          <span class="badge badge-matcha">모든 스팟 완료</span>
+          <span class="now-pill">🎉 ${travelerCount}명 ${escapeHtml(destLabel)} 일정 완주</span>
+          <span class="badge badge-matcha">모든 일정 완료</span>
         </div>
         ${nowProgressHtml}
-        <h2 class="now-name">2박 3일 먹방 · 클리닉 동선 완료!</h2>
-        <p class="small muted">예산·정산 탭에서 1인당 더치페이를 확인하고, 항공·숙소·병원 탭에서 귀국편 LJ0330(14:50 KIX)과 보냉백 기내 수하물을 확인하세요.</p>
-        <div class="input-row" style="margin-top:8px;">
+        <h2 class="now-name">${escapeHtml(destLabel)} 2박 3일 여행 완료!</h2>
+        <p class="small muted">${escapeHtml(postIntroParts.join(' '))}</p>
+        <div class="input-row" style="margin-top:8px;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn btn-primary" data-action="copy-trip-summary-report">📋 여행 요약 리포트 복사</button>
+          <button type="button" class="btn btn-matcha" data-action="go-budget-tab">💴 예산·정산 확인</button>
+          <button type="button" class="btn btn-soft" data-action="jump-nearby-reco">🍽️ 주변 맛집 보기</button>
         </div>
       </section>
     `;
@@ -3148,10 +3315,17 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
   const { dayId, dayShortLabel, dayDateLabel, resolved } = nowInfo;
   const nowDay = activeData?.days?.find((d) => d.id === dayId) || null;
   const nowDayExec = getDayExecutionSummary(nowDay, state, activeData);
+  const tripEndDate =
+    typeof state?.tripPeriod?.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(state.tripPeriod.endDate.trim())
+      ? state.tripPeriod.endDate.trim()
+      : '';
+  const isPostTripEnded = Boolean(tripEndDate && getJstTimeParts(nowMs).isoDate > tripEndDate);
   const nowTiming = getSpotTimingStatus(nowDay, resolved, nowMs);
   const departureCountdown = getNextSpotDepartureCountdown(nowDay, resolved, nowMs);
-  const isNowOverdue = departureCountdown.isOverdue || nowTiming.isOverdue;
-  const delayBadgeText = departureCountdown.delayBadgeLabel || (nowTiming.isOverdue ? '⏰ 지연' : '');
+  const isNowOverdue = !isPostTripEnded && (departureCountdown.isOverdue || nowTiming.isOverdue);
+  const delayBadgeText = isPostTripEnded
+    ? ''
+    : departureCountdown.delayBadgeLabel || (nowTiming.isOverdue ? '⏰ 지연' : '');
   const keyDeadlines = getUpcomingKeyDeadlines(activeData, state, nowMs, resolved.id);
   const countdownVariant = isNowOverdue ? 'is-overdue' : nowTiming.isUrgent || departureCountdown.isUrgent ? 'is-urgent' : 'is-upcoming';
   const countdownMainText = departureCountdown.departureText ||
@@ -3224,6 +3398,8 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
     category: resolved.category,
     zone: resolved.zone || '',
     area: resolved.area || '',
+    mapQuery: resolved.mapQuery || resolved.name || '',
+    address: resolved.details?.address || '',
     variant: 'hero',
     topBadgeHtml: `<span class="media-float-pill is-coral">${escapeHtml(resolved.isFoodSpot ? '현재 맛집' : '지금 일정')} · ${escapeHtml(dayShortLabel)}</span>`,
     overlayLeftHtml: `<span class="now-pill">지금 · ${escapeHtml(dayShortLabel)}</span>`,
@@ -3287,18 +3463,28 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
       </div>
       <h2 class="now-name">${escapeHtml(resolved.name)}</h2>
       ${
-        departureCountdown.status !== 'inactive'
+        isPostTripEnded
           ? `
-            <div class="now-departure-strip is-${escapeHtml(departureCountdown.status === 'overdue' ? 'overdue' : departureCountdown.isUrgent ? 'urgent' : 'upcoming')}" data-countdown-status="${escapeHtml(departureCountdown.status)}" aria-live="polite">
+            <div class="now-departure-strip is-upcoming" data-countdown-status="post-trip" aria-live="polite">
               <div class="now-departure-main">
-                <span class="now-departure-icon" aria-hidden="true">${departureCountdown.isOverdue ? '🚨' : departureCountdown.isUrgent ? '⚡' : '⏱️'}</span>
-                <strong>${escapeHtml(departureCountdown.countdownLabel)}</strong>
-                ${departureCountdown.isOverdue ? `<span class="badge badge-danger now-overdue-badge">${escapeHtml(departureCountdown.delayBadgeLabel)}</span>` : ''}
+                <span class="now-departure-icon" aria-hidden="true">🏁</span>
+                <strong>여행 기간(${escapeHtml(formatHeaderPeriodLabel(state.tripPeriod))})이 지났습니다</strong>
               </div>
-              <div class="now-departure-sub small muted">목표 ${escapeHtml(departureCountdown.targetTime)}${departureCountdown.suggestedDepartTime ? ` · 권장 출발 ${escapeHtml(departureCountdown.suggestedDepartTime)}` : ''}</div>
+              <div class="now-departure-sub small muted">남은 일정이 있다면 완료 처리하거나 예산·정산과 요약 리포트를 확인해 보세요.</div>
             </div>
           `
-          : ''
+          : departureCountdown.status !== 'inactive'
+            ? `
+              <div class="now-departure-strip is-${escapeHtml(departureCountdown.status === 'overdue' ? 'overdue' : departureCountdown.isUrgent ? 'urgent' : 'upcoming')}" data-countdown-status="${escapeHtml(departureCountdown.status)}" aria-live="polite">
+                <div class="now-departure-main">
+                  <span class="now-departure-icon" aria-hidden="true">${departureCountdown.isOverdue ? '🚨' : departureCountdown.isUrgent ? '⚡' : '⏱️'}</span>
+                  <strong>${escapeHtml(departureCountdown.countdownLabel)}</strong>
+                  ${departureCountdown.isOverdue ? `<span class="badge badge-danger now-overdue-badge">${escapeHtml(departureCountdown.delayBadgeLabel)}</span>` : ''}
+                </div>
+                <div class="now-departure-sub small muted">목표 ${escapeHtml(departureCountdown.targetTime)}${departureCountdown.suggestedDepartTime ? ` · 권장 출발 ${escapeHtml(departureCountdown.suggestedDepartTime)}` : ''}</div>
+              </div>
+            `
+            : ''
       }
       ${
         resolved.warnings.length > 0
@@ -3639,6 +3825,8 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
               category: catLabel,
               zone: item.zone || ctx.zone || '',
               area: item.area || '',
+              mapQuery: item.mapQuery || item.name || '',
+              address: item.address || '',
               variant: 'reco-split',
               topBadgeHtml: `<span class="media-float-pill is-mint">${escapeHtml(item.isMapListing ? '지도 등록' : isFood ? '추천 맛집' : '추천 스팟')}</span>`,
             });
@@ -4495,7 +4683,9 @@ function renderScheduleToolsCardHtml() {
 function renderScheduleTab(summary) {
   const nowMs = Date.now();
   const activeData = getActiveTripData();
-  const nowInfo = getNowSpot(activeData, state);
+  const nowJstDate = getJstTimeParts(nowMs).isoDate;
+  const isDuringTripNow = (activeData?.days || []).some((d) => d?.isoDate === nowJstDate);
+  const nowInfo = getNowSpot(activeData, state, isDuringTripNow ? { nowMs } : null);
   const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
   const daySummaryMap = new Map(summary.days.map((d) => [d.dayId, d]));
   const count = summary.travelerCount;
@@ -4854,6 +5044,8 @@ function renderScheduleTab(summary) {
       category: r.category,
       zone: r.zone || '',
       area: r.area || '',
+      mapQuery: r.mapQuery || r.name || '',
+      address: r.details?.address || '',
       variant: 'spot',
       topBadgeHtml: `<span class="media-float-pill ${r.completed ? 'is-mint' : r.isFoodSpot ? 'is-coral' : 'is-indigo'}">${escapeHtml(r.completed ? '✓ 완료' : r.isFoodSpot ? '맛집' : r.category || '일정')}</span>`,
       overlayLeftHtml: `<span class="badge">${escapeHtml(r.effectiveTime || '')}</span>${isNow ? '<span class="badge badge-accent">NOW</span>' : ''}`,
@@ -5321,7 +5513,7 @@ function renderQuickOnboardingCard(summaryData) {
             <div class="input-row">
               <label class="btn btn-sm btn-primary" style="cursor:pointer;">
                 📷 항공권 이미지 여러 장 불러오기
-                <input type="file" multiple accept="image/*" data-attachment-input="flight" data-attachment-mode="add" style="display:none;" />
+                <input type="file" multiple accept="image/*" data-attachment-input="flight" data-attachment-mode="add" class="sr-only-file" />
               </label>
               ${
                 flightAtts.length > 0
@@ -7626,6 +7818,8 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           category: '숙소',
           zone: acc.zone || '',
           area: acc.area || acc.address || '',
+          mapQuery: accMapQuery || acc.name || acc.address || '',
+          address: acc.address || '',
           variant: 'acc',
           eyebrow: accConfigured ? acc.area || '예약 숙소' : '추천 숙소',
         })}
@@ -8882,6 +9076,8 @@ function renderPlanBOptionCardsHtml({
         category: catMeta?.label || pb.area || '대체 추천',
         zone: pb.zone || spot.zone || '',
         area: pb.area || '',
+        mapQuery: pb.mapQuery || pb.name || '',
+        address: pb.address || '',
         variant: 'planb-thumb',
         topBadgeHtml: `<span class="media-float-pill ${isSelected ? 'is-indigo' : 'is-mint'}">${isSelected ? '적용 중' : isFoodSpot ? '대체 맛집' : '대체 추천'}</span>`,
       });
@@ -8954,6 +9150,8 @@ function renderPlanBSheet() {
     category: resolved.category || (isFoodSpot ? '맛집' : '일정'),
     zone: resolved.zone || '',
     area: resolved.area || '',
+    mapQuery: resolved.mapQuery || resolved.name || '',
+    address: resolved.details?.address || '',
     variant: 'hero',
     topBadgeHtml: `<span class="media-float-pill is-coral">${isFoodSpot ? '현재 맛집' : '현재 일정'}</span>`,
     overlayRightHtml: `<span class="badge">${escapeHtml(resolved.effectiveTime || '')} · 약 ${Number(resolved.durationMin || 45)}분</span>`,
@@ -9052,15 +9250,16 @@ function renderPlanBSheet() {
     ? resolved.travelLeg === 'arrival'
       ? '입국심사·수하물 시간 (분)'
       : '짐 회수 시간 (분)'
-    : '이 일정에 머무는 시간 (분)';
+    : spot.id === 'd3-departure'
+      ? '출국 수속·공항 머무는 시간 (분)'
+      : '이 일정에 머무는 시간 (분)';
   const defaultDuration = isAirportLeg
     ? resolved.travelLeg === 'arrival'
       ? TRAVEL_BUFFERS.immigration
       : TRAVEL_BUFFERS.luggage
     : Number(resolved.defaultDurationMin || 45);
   const durationPresets = isAirportLeg ? [20, 30, 45, 60, 90] : [30, 60, 90, 120, 180];
-  // 출국 수속은 비행기 시각, 직접 바꾼 공항 이동은 아래 양식의 시간으로 정해진다
-  const canEditDuration = spot.id !== 'd3-departure' && (!resolved.travelLeg || isAirportLeg);
+  const canEditDuration = !resolved.travelLeg || isAirportLeg;
   const durationSectionHtml = canEditDuration
     ? `
     <section class="sheet-section" id="spot-duration-section">
@@ -9086,21 +9285,40 @@ function renderPlanBSheet() {
       <p class="small muted" style="margin:0;">${isAirportLeg ? '열차·도보 시간은 시간표로 자동 계산합니다.' : '뒤 일정의 시각이 자동으로 다시 계산됩니다.'}</p>
     </section>
   `
-    : spot.id === 'd3-departure'
-      ? '<p class="small muted">⏱️ 출국 수속 시간은 비행기 시각에 맞춰 자동으로 정해집니다.</p>'
-      : '';
+    : '';
 
   const visitMin = Number.isFinite(resolved.effectiveMin) ? resolved.effectiveMin : null;
   const toClock = (min) => formatMinutesToTime(((min % 1440) + 1440) % 1440);
-  const visitSectionHtml =
-    spot.isFixedTime || spot.travelLeg
-      ? `<p class="small muted">🕒 방문 시각은 ${spot.id === 'd2-clinic' ? '병원 예약' : '항공편'} 시각에 맞춰 정해집니다. 항공 탭에서 바꿀 수 있습니다.</p>`
-      : `
+  const visitInputLabel =
+    spot.id === 'd1-airport'
+      ? '공항 도착(착륙) 시각'
+      : spot.id === 'd3-airport-move'
+        ? '공항 이동 시작(짐 회수) 시각'
+        : spot.id === 'd3-checkout'
+          ? '체크아웃하는 시각'
+          : spot.id === 'd2-clinic'
+            ? '병원 방문 시각'
+            : spot.id === 'd3-departure'
+              ? '공항 수속 시작 시각'
+              : '이 일정을 시작하는 시각';
+  const visitHintText =
+    spot.id === 'd1-airport' || spot.id === 'd3-airport-move' || spot.id === 'd3-departure'
+      ? '항공편 기준으로 자동 계산되지만 원하는 시각으로 직접 바꿀 수 있습니다. 열차·버스 이동 시간은 자동 계산되며, 늦으면 경고가 뜹니다.'
+      : spot.id === 'd2-clinic'
+        ? '병원 예약 시각이 기본값이지만 여기서 직접 바꿀 수 있습니다. 앞 일정과 겹치면 경고를 띄웁니다.'
+        : resolved.flexTime === 'checkin'
+          ? `숙소 기준 체크인 가능 시각은 ${resolved.flexLimit}부터지만, 짐 보관·얼리 체크인 등 원하는 시각으로 직접 정할 수 있습니다.`
+          : resolved.flexTime === 'checkout'
+            ? `${resolved.flexLimit}까지 아무 때나 됩니다. 정하지 않으면 앞뒤 일정에 맞춰 자동으로 정해지며, 카드를 끌어 순서도 바꿀 수 있습니다.`
+            : spot.isCustomAdded
+              ? '정한 시각을 그대로 유지하며 순서도 자동으로 맞춥니다. 앞 일정과 겹치면 경고가 뜹니다.'
+              : '정한 시각을 그대로 유지하며 이동 시간만 자동 계산합니다. 앞 일정과 겹치면 경고가 뜹니다.';
+  const visitSectionHtml = `
     <section class="sheet-section" id="spot-visit-section">
       <h3 class="sheet-section-title">🕒 방문 시각</h3>
       <form data-form="spot-visit-time" data-spot-id="${escapeHtml(spot.id)}">
         <label class="field-label">
-          ${spot.id === 'd3-checkout' ? '체크아웃하는 시각' : '이 일정을 시작하는 시각'}
+          ${visitInputLabel}
           <span class="input-row">
             <input type="time" name="time" class="input" value="${visitMin === null ? '' : toClock(visitMin)}" required style="flex:1;min-width:0;" />
             <button type="submit" class="btn btn-primary">저장</button>
@@ -9121,15 +9339,7 @@ function renderPlanBSheet() {
           : ''
       }
       ${resolved.isUserTime ? `<button type="button" class="btn btn-sm btn-ghost" data-action="clear-spot-visit-time" data-spot-id="${escapeHtml(spot.id)}">자동 시각으로 되돌리기</button>` : ''}
-      <p class="small muted" style="margin:0;">${
-        resolved.flexTime === 'checkin'
-          ? `${resolved.flexLimit} 이후 아무 때나 됩니다. 정하지 않으면 도착·이동 시간에 맞춰 자동으로 바뀝니다.`
-          : resolved.flexTime === 'checkout'
-            ? `${resolved.flexLimit}까지 아무 때나 됩니다. 정하지 않으면 앞뒤 일정에 맞춰 자동으로 바뀝니다. 카드를 끌어 순서를 바꾸면 다른 곳에 들렀다 체크아웃할 수 있습니다.`
-            : spot.isCustomAdded
-              ? '정한 시각에 맞춰 순서도 자동으로 옮깁니다.'
-              : '앞 일정에서 올 수 없는 시각이면 뒤로 밀립니다.'
-      }</p>
+      <p class="small muted" style="margin:0;">${visitHintText}</p>
     </section>
   `;
 
@@ -9538,7 +9748,6 @@ function closeImageViewerModal() {
   imageViewerZoomed = false;
   imageViewerTouchStart = null;
   renderImageViewerModal();
-  updateJumpNowFab();
   syncOverlayHistoryGuard();
   restoreOverlayFocus('image-viewer');
 }
@@ -9766,6 +9975,7 @@ function renderImageViewerModal() {
 function renderVjwQrModal() {
   if (!vjwModalEl || !vjwModalBodyEl) return;
   if (!vjwModalOpen) {
+    vjwUploadErrorMessage = '';
     vjwModalEl.classList.add('hidden');
     vjwModalEl.setAttribute('aria-hidden', 'true');
     syncOverlayScrollLock();
@@ -9783,8 +9993,24 @@ function renderVjwQrModal() {
   const metaDesc = meta
     ? [meta.fileName, formatAttachmentByteSize(meta.sizeBytes)].filter(Boolean).join(' · ')
     : '아직 등록된 QR 스크린샷이 없습니다.';
+  const externalOpenUrl = buildKakaoExternalOpenUrl() || inAppBrowserInfo.externalOpenUrl || '';
+  const inAppVjwHintHtml = inAppBrowserInfo.isKakaoTalk
+    ? `
+      <div class="inapp-browser-banner" role="note" style="margin-bottom:10px;">
+        <div class="small"><strong>💬 카카오톡 인앱 브라우저 안내</strong><br />사진 선택 창이 열리지 않거나 QR 저장이 제한되면 외부 브라우저(크롬·사파리)에서 등록해 주세요.</div>
+        <div class="inapp-browser-actions">
+          ${externalOpenUrl ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(externalOpenUrl)}" rel="noopener noreferrer">🌐 외부 브라우저로 열기</a>` : ''}
+          <button type="button" class="btn btn-sm btn-soft" data-action="copy-external-url">🔗 주소 복사</button>
+        </div>
+      </div>
+    `
+    : '';
+  const vjwErrorHtml = vjwUploadErrorMessage
+    ? `<div class="small" role="alert" style="margin-top:6px;color:var(--danger);font-weight:600;">⚠️ ${escapeHtml(vjwUploadErrorMessage)}</div>`
+    : '';
 
   vjwModalBodyEl.innerHTML = `
+    ${inAppVjwHintHtml}
     <div class="vjw-qr-stage ${previewUrl ? '' : 'is-empty'}">
       ${
         previewUrl
@@ -9793,11 +10019,12 @@ function renderVjwQrModal() {
             <p class="small muted" style="margin:0;">Visit Japan Web에서 발급받은 <strong>입국심사·세관 통합 QR</strong> 1장을 등록해 두면 공항에서 바로 크게 띄울 수 있습니다.</p>
             <label class="btn btn-sm btn-primary" style="cursor:pointer;">
               📷 지금 QR 스크린샷 등록
-              <input type="file" accept="image/*" data-vjw-input="immigration" style="display:none;" />
+              <input type="file" accept="image/*" data-vjw-input="immigration" class="sr-only-file" />
             </label>
           `
       }
       <div class="small muted vjw-qr-meta">${escapeHtml(metaDesc)}</div>
+      ${vjwErrorHtml}
     </div>
     <div class="vjw-modal-actions">
       ${
@@ -9805,7 +10032,7 @@ function renderVjwQrModal() {
           ? `
             <label class="btn btn-sm btn-primary" style="cursor:pointer;">
               📷 QR 이미지 교체
-              <input type="file" accept="image/*" data-vjw-input="immigration" style="display:none;" />
+              <input type="file" accept="image/*" data-vjw-input="immigration" class="sr-only-file" />
             </label>
             <button type="button" class="btn btn-sm btn-soft" data-action="open-image-viewer" data-slot="${escapeHtml(storageSlot)}">🔍 크게 보기</button>
             <button type="button" class="btn btn-sm btn-ghost" data-action="remove-vjw-qr" data-vjw-slot="${escapeHtml(slot)}">🗑️ 삭제</button>
@@ -9876,7 +10103,6 @@ function openArrivalConfirmModal(arrived) {
     detectedAtMin: getCurrentLocalMinutes(),
   };
   renderArrivalConfirmModal();
-  updateJumpNowFab();
   syncOverlayHistoryGuard();
 }
 
@@ -9887,7 +10113,6 @@ function snoozeArrivalModal(spotId = '') {
   }
   pendingArrivalSpot = null;
   renderArrivalConfirmModal();
-  updateJumpNowFab();
   syncOverlayHistoryGuard();
   restoreOverlayFocus('arrival');
 }
@@ -10358,72 +10583,6 @@ function highlightJumpNowTarget(el) {
   }, 1150);
 }
 
-function updateJumpNowFab() {
-  if (!jumpNowFabEl) return;
-  if (
-    state.activeTab !== 'schedule' ||
-    imageViewerSlot ||
-    vjwModalOpen ||
-    pendingArrivalSpot ||
-    basicInfoSheetOpen ||
-    planBSheetSpotId ||
-    pendingResetScope ||
-    activePhraseId ||
-    activeCustomOverlay
-  ) {
-    jumpNowFabEl.classList.add('hidden');
-    jumpNowFabEl.setAttribute('aria-hidden', 'true');
-    return;
-  }
-  const activeData = getActiveTripData();
-  const nowInfo = getNowSpot(activeData, state);
-  if (!nowInfo) {
-    jumpNowFabEl.classList.add('hidden');
-    jumpNowFabEl.setAttribute('aria-hidden', 'true');
-    return;
-  }
-  const nowCardEl = document.querySelector('.now-card');
-  const spotCardEl = document.getElementById(`spot-card-${nowInfo.spot.id}`);
-  const isSpotVisibleInDom = Boolean(
-    spotCardEl && !spotCardEl.closest('details:not([open])') && spotCardEl.getClientRects().length > 0,
-  );
-  const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
-  const nowHeroPast = !nowCardEl || nowCardEl.getBoundingClientRect().bottom < 64;
-
-  let shouldShow = false;
-  let directionArrow = '↑';
-  if (isSpotVisibleInDom) {
-    const spotRect = spotCardEl.getBoundingClientRect();
-    const spotOnScreen = spotRect.top < vh - 80 && spotRect.bottom > 64;
-    shouldShow = nowHeroPast && !spotOnScreen;
-    directionArrow = spotRect.top >= vh - 80 ? '↓' : '↑';
-  } else {
-    shouldShow = Boolean(nowCardEl) && nowHeroPast;
-    directionArrow = '↑';
-  }
-
-  if (!shouldShow) {
-    jumpNowFabEl.classList.add('hidden');
-    jumpNowFabEl.setAttribute('aria-hidden', 'true');
-    return;
-  }
-
-  const spotName = String(nowInfo.resolved?.name || nowInfo.spot?.name || '현재 일정').trim();
-  const fabKey = `${directionArrow}|${nowInfo.spot.id}|${spotName}`;
-  if (jumpNowFabEl.dataset.fabKey !== fabKey) {
-    jumpNowFabEl.dataset.fabKey = fabKey;
-    jumpNowFabEl.dataset.nowSpotId = String(nowInfo.spot.id || '');
-    jumpNowFabEl.innerHTML = `<span class="jump-now-fab-icon" aria-hidden="true">📍</span><span class="jump-now-fab-label">지금 · ${escapeHtml(spotName)}</span><span class="jump-now-fab-arrow" aria-hidden="true">${directionArrow}</span>`;
-    jumpNowFabEl.setAttribute('aria-label', `현재 진행 중인 일정(${spotName})으로 이동`);
-    jumpNowFabEl.setAttribute(
-      'title',
-      `${nowInfo.dayShortLabel || ''} ${nowInfo.resolved?.effectiveTime || ''} ${spotName}`.trim(),
-    );
-  }
-  jumpNowFabEl.classList.remove('hidden');
-  jumpNowFabEl.setAttribute('aria-hidden', 'false');
-}
-
 function readFallbackBackupInfo() {
   return extractSafeBackupJson({
     state,
@@ -10460,7 +10619,7 @@ function renderFatalErrorFallback(err) {
     activeCustomOverlay = null;
     stopAllSpeech();
     if (typeof document !== 'undefined') {
-      for (const elId of ['image-viewer-modal', 'vjw-qr-modal', 'arrival-confirm-modal', 'basic-info-sheet', 'planb-sheet', 'reset-confirm-modal', 'phrase-overlay', 'jump-now-fab']) {
+      for (const elId of ['image-viewer-modal', 'vjw-qr-modal', 'arrival-confirm-modal', 'basic-info-sheet', 'planb-sheet', 'reset-confirm-modal', 'phrase-overlay']) {
         const el = document.getElementById(elId);
         if (el) el.classList.add('hidden');
       }
@@ -10768,7 +10927,6 @@ function render() {
     renderImageViewerModal();
     renderVjwQrModal();
     renderArrivalConfirmModal();
-    updateJumpNowFab();
     hydrateOfficialOgPhotosInDom();
     syncScheduleHeroRotation();
     recentCompletedSpotId = null;
@@ -10785,20 +10943,202 @@ function render() {
   }
 }
 
+function openManualCopyFallbackModal(text, promptLabel = '') {
+  if (typeof document === 'undefined' || !document.body) return false;
+  const str = String(text ?? '');
+  if (typeof manualCopyModalCleanup === 'function') {
+    manualCopyModalCleanup({ preserveScrollLock: true });
+  }
+  const existing = document.getElementById('manual-copy-fallback-modal');
+  if (existing) existing.remove();
+
+  const externalOpenUrl = buildKakaoExternalOpenUrl() || inAppBrowserInfo.externalOpenUrl || '';
+  const hintBase = promptLabel || '아래 내용을 전체 선택한 뒤 복사해 주세요.';
+  const hintText = inAppBrowserInfo.isKakaoTalk
+    ? `${hintBase} 카카오톡 인앱 브라우저에서 자동 복사가 제한되었습니다. [전체 선택] 후 길게 눌러 복사하거나 외부 브라우저로 열어 주세요.`
+    : hintBase;
+
+  const modalEl = document.createElement('div');
+  modalEl.id = 'manual-copy-fallback-modal';
+  modalEl.className = 'modal';
+  modalEl.setAttribute('role', 'dialog');
+  modalEl.setAttribute('aria-modal', 'true');
+  modalEl.setAttribute('aria-label', '직접 복사하기');
+  modalEl.innerHTML = `
+    <div class="modal-backdrop" data-manual-copy-close="true"></div>
+    <div class="modal-panel" tabindex="-1">
+      <div class="input-row" style="justify-content:space-between;align-items:center;">
+        <h2 class="section-title" style="margin:0;">📋 직접 복사하기</h2>
+        <button type="button" class="btn btn-sm btn-ghost" data-manual-copy-close="true">✕ 닫기</button>
+      </div>
+      <div class="list-stack" style="gap:10px;">
+        <div class="small muted">${escapeHtml(hintText)}</div>
+        <textarea readonly class="input" rows="8" style="width:100%;box-sizing:border-box;font-size:13px;line-height:1.45;resize:vertical;" data-manual-copy-textarea="true"></textarea>
+        <div class="inapp-browser-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-manual-copy-select="true">📋 전체 선택</button>
+          ${inAppBrowserInfo.isKakaoTalk && externalOpenUrl ? `<a class="btn btn-sm btn-soft" href="${escapeHtml(externalOpenUrl)}" rel="noopener noreferrer">🌐 외부 브라우저로 열기</a>` : ''}
+          <button type="button" class="btn btn-sm btn-ghost" data-manual-copy-close="true">닫기</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const textarea = modalEl.querySelector('[data-manual-copy-textarea="true"]');
+  if (textarea) {
+    textarea.value = str;
+  }
+
+  const onKeyDown = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeModal();
+    }
+  };
+  function closeModal({ preserveScrollLock = false } = {}) {
+    document.removeEventListener('keydown', onKeyDown);
+    modalEl.remove();
+    if (manualCopyModalCleanup === closeModal) {
+      manualCopyModalCleanup = null;
+    }
+    manualCopyModalOpen = false;
+    if (!preserveScrollLock) {
+      syncOverlayScrollLock();
+    }
+  }
+  manualCopyModalCleanup = closeModal;
+
+  document.addEventListener('keydown', onKeyDown);
+  modalEl.addEventListener('click', (ev) => {
+    if (ev.target?.closest?.('[data-manual-copy-close="true"]')) {
+      ev.preventDefault();
+      closeModal();
+      return;
+    }
+    if (ev.target?.closest?.('[data-manual-copy-select="true"]')) {
+      ev.preventDefault();
+      if (!textarea) return;
+      try {
+        try {
+          textarea.focus({ preventScroll: true });
+        } catch {
+          textarea.focus();
+        }
+        textarea.select();
+        if (typeof textarea.setSelectionRange === 'function') {
+          textarea.setSelectionRange(0, textarea.value.length);
+        }
+        if (typeof document.execCommand === 'function' && document.execCommand('copy')) {
+          closeModal();
+          showToast('📋 클립보드에 복사했습니다!');
+          return;
+        }
+      } catch {
+        // ignore selection/execCommand error in restricted WebView
+      }
+      showToast('전체 선택되었습니다. 길게 눌러 [복사]를 눌러 주세요.');
+    }
+  });
+
+  document.body.appendChild(modalEl);
+  manualCopyModalOpen = true;
+  syncOverlayScrollLock();
+  if (textarea) {
+    try {
+      try {
+        textarea.focus({ preventScroll: true });
+      } catch {
+        textarea.focus();
+      }
+      textarea.select();
+      if (typeof textarea.setSelectionRange === 'function') {
+        textarea.setSelectionRange(0, textarea.value.length);
+      }
+    } catch {
+      // ignore focus restriction
+    }
+  }
+  return true;
+}
+
 function copyWithFeedback(text, successMsg, promptLabel) {
-  return copyTextWithFallback(text).then((res) => {
-    if (res.ok) {
-      showToast(successMsg);
+  return Promise.resolve()
+    .then(() => copyTextWithFallback(text))
+    .catch(() => ({ ok: false, method: 'failed' }))
+    .then((res) => {
+      if (res?.ok) {
+        showToast(successMsg);
+        return true;
+      }
+      if (inAppBrowserInfo.isKakaoTalk) {
+        inAppBannerDismissed = false;
+        renderInBackground();
+      }
+      if (openManualCopyFallbackModal(text, promptLabel)) {
+        showToast(
+          inAppBrowserInfo.isKakaoTalk
+            ? '카카오톡 인앱 브라우저에서 자동 복사가 제한되어 복사 창을 열었습니다.'
+            : '복사 창에서 내용을 선택해 복사해 주세요.',
+        );
+        return false;
+      }
+      try {
+        if (typeof window !== 'undefined' && typeof window.prompt === 'function' && promptLabel) {
+          window.prompt(promptLabel, text);
+          showToast('복사 창에서 내용을 길게 눌러 복사해 주세요.');
+          return false;
+        }
+      } catch {
+        // ignore prompt restriction
+      }
+      showToast('클립보드 복사를 지원하지 않는 환경입니다. 화면에서 길게 눌러 복사해 주세요.');
+      return false;
+    });
+}
+
+function openGoogleMapInKakaoInApp(href, mapMeta = {}) {
+  const targetUrl = String(href || '').trim();
+  const payload = resolveOfflineMapCopyPayload(mapMeta);
+  const copyFallback = (reasonMsg) => {
+    inAppBannerDismissed = false;
+    renderInBackground();
+    if (payload?.copyText) {
+      copyWithFeedback(
+        payload.copyText,
+        `${reasonMsg} 대신 주소를 복사했습니다: ${payload.copyText}`,
+        '카카오톡 인앱 브라우저에서 구글맵이 열리지 않았습니다. 아래 주소를 복사해 지도 앱에 붙여넣으세요.',
+      );
+    } else {
+      showToast(reasonMsg);
+    }
+  };
+
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    copyFallback('구글맵 링크를 열 수 없어');
+    return false;
+  }
+
+  const externalSchemeUrl = buildKakaoExternalOpenUrl(targetUrl);
+  try {
+    if (externalSchemeUrl && typeof window !== 'undefined' && window.location) {
+      window.location.href = externalSchemeUrl;
+      showToast('🗺️ 외부 브라우저·구글맵으로 이동합니다. 열리지 않으면 상단 [외부 브라우저로 열기]를 눌러 주세요.');
       return true;
     }
-    if (typeof window !== 'undefined' && typeof window.prompt === 'function' && promptLabel) {
-      window.prompt(promptLabel, text);
-      showToast('복사 창에서 내용을 길게 눌러 복사해 주세요.');
-    } else {
-      showToast('클립보드 복사를 지원하지 않는 환경입니다. 화면에서 길게 눌러 복사해 주세요.');
+  } catch {
+    // fall through to window.open fallback
+  }
+
+  try {
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      const opened = window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      if (opened) return true;
     }
-    return false;
-  });
+  } catch {
+    // fall through to address copy fallback
+  }
+
+  copyFallback('카카오톡 인앱 브라우저에서 구글맵 열기가 차단되었습니다.');
+  return false;
 }
 
 function resolvePostCollapseFocusSelector(dayObj, nextState, activeData = getActiveTripData()) {
@@ -10951,6 +11291,16 @@ document.addEventListener('click', (event) => {
       );
       return;
     }
+    if (inAppBrowserInfo.isKakaoTalk) {
+      event.preventDefault();
+      openGoogleMapInKakaoInApp(mapLink.getAttribute('href') || '', {
+        name: mapLink.dataset.mapName || '',
+        address: mapLink.dataset.mapAddress || '',
+        mapQuery: mapLink.dataset.mapQuery || '',
+        area: mapLink.dataset.mapArea || '',
+      });
+      return;
+    }
   }
 
   const navBtn = event.target.closest('.nav-btn[data-tab]');
@@ -11004,28 +11354,36 @@ document.addEventListener('click', (event) => {
 
   if (action === 'copy-sync-kakao-invite') {
     if (!activeSyncRoomCode) return;
-    const shareUrl = buildSyncShareUrl(activeSyncRoomCode);
-    const inviteText = buildSyncKakaoInviteText({
-      roomCode: activeSyncRoomCode,
-      shareUrl,
-      state,
-      tripData: getActiveTripData(),
-    });
-    copyWithFeedback(
-      inviteText,
-      '💬 카카오톡용 동행 초대 문구를 복사했습니다!',
-      '아래 초대 문구를 복사해 카카오톡에 붙여넣으세요.',
-    );
+    try {
+      const shareUrl = buildSyncShareUrl(activeSyncRoomCode);
+      const inviteText = buildSyncKakaoInviteText({
+        roomCode: activeSyncRoomCode,
+        shareUrl,
+        state,
+        tripData: getActiveTripData(),
+      });
+      copyWithFeedback(
+        inviteText,
+        '💬 카카오톡용 동행 초대 문구를 복사했습니다!',
+        '아래 초대 문구를 복사해 카카오톡에 붙여넣으세요.',
+      );
+    } catch {
+      showToast('복사할 내용을 준비하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
     return;
   }
 
   if (action === 'copy-trip-summary-report') {
-    const report = buildTripSummaryReport(state, getActiveTripData());
-    copyWithFeedback(
-      report.text,
-      '📋 여행 요약 리포트를 클립보드에 복사했습니다!',
-      '아래 여행 요약 리포트를 복사해 공유하세요.',
-    );
+    try {
+      const report = buildTripSummaryReport(state, getActiveTripData());
+      copyWithFeedback(
+        report.text,
+        '📋 여행 요약 리포트를 클립보드에 복사했습니다!',
+        '아래 여행 요약 리포트를 복사해 공유하세요.',
+      );
+    } catch {
+      showToast('복사할 내용을 준비하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
     return;
   }
 
@@ -11082,7 +11440,6 @@ document.addEventListener('click', (event) => {
     if (!vjwModalOpen) captureOverlayOpener('vjw', actionEl);
     vjwModalOpen = true;
     renderVjwQrModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -11090,15 +11447,8 @@ document.addEventListener('click', (event) => {
   if (action === 'close-vjw-modal') {
     vjwModalOpen = false;
     renderVjwQrModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     restoreOverlayFocus('vjw');
-    return;
-  }
-
-  if (action === 'select-vjw-slot') {
-    activeVjwSlot = actionEl.dataset.vjwSlot === 'customs' ? 'customs' : 'immigration';
-    renderVjwQrModal();
     return;
   }
 
@@ -11112,6 +11462,7 @@ document.addEventListener('click', (event) => {
       renderImageViewerModal();
       closedViewer = true;
     }
+    vjwUploadErrorMessage = '';
     attachmentStore.remove(activeProfileId, 'vjw-immigration').catch(() => {});
     attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
     const clearedState = clearVjwQrMeta(clearVjwQrMeta(state, 'immigration'), 'customs');
@@ -11388,7 +11739,6 @@ document.addEventListener('click', (event) => {
     imageViewerGalleryIndex = gallery.activeIndex;
     imageViewerZoomed = false;
     renderImageViewerModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -11403,7 +11753,6 @@ document.addEventListener('click', (event) => {
     imageViewerGalleryIndex = 0;
     imageViewerZoomed = false;
     renderImageViewerModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -11600,7 +11949,6 @@ document.addEventListener('click', (event) => {
     if (!basicInfoSheetOpen) captureOverlayOpener('basic-info', actionEl);
     basicInfoSheetOpen = true;
     renderBasicInfoSheet();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -11608,7 +11956,6 @@ document.addEventListener('click', (event) => {
   if (action === 'close-basic-info-sheet') {
     basicInfoSheetOpen = false;
     renderBasicInfoSheet();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     restoreOverlayFocus('basic-info');
     return;
@@ -11672,30 +12019,45 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'copy-kakao-notice') {
-    const noticeText = formatKakaoScheduleNotice(getActiveTripData(), state);
-    copyWithFeedback(noticeText, '카톡 일정 공지를 복사했습니다!', '아래 일정을 복사해 카톡에 붙여넣으세요.');
+    try {
+      const noticeText = formatKakaoScheduleNotice(getActiveTripData(), state);
+      copyWithFeedback(noticeText, '카톡 일정 공지를 복사했습니다!', '아래 일정을 복사해 카톡에 붙여넣으세요.');
+    } catch {
+      showToast('복사할 내용을 준비하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
     return;
   }
 
   if (action === 'copy-kakao-full-schedule') {
-    const text = buildKakaoFullScheduleText(getActiveTripData(), state);
-    copyWithFeedback(
-      text,
-      '💬 Day 1~3 전체 일정(시간·이동 수단)을 카톡 공유용으로 복사했습니다!',
-      '아래 전체 일정 텍스트를 복사해 카카오톡에 붙여넣으세요.',
-    );
+    try {
+      const text = buildKakaoFullScheduleText(getActiveTripData(), state);
+      copyWithFeedback(
+        text,
+        '💬 Day 1~3 전체 일정(시간·이동 수단)을 카톡 공유용으로 복사했습니다!',
+        '아래 전체 일정 텍스트를 복사해 카카오톡에 붙여넣으세요.',
+      );
+    } catch {
+      showToast('복사할 내용을 준비하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
     return;
   }
 
   if (action === 'share-or-copy-schedule') {
-    const scheduleText = buildKakaoFullScheduleText(getActiveTripData(), state);
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      navigator
-        .share({
-          title: (typeof document !== 'undefined' && document.title) || '오사카 2박 3일 여행 일정',
-          text: scheduleText,
-        })
-        .catch((err) => {
+    let scheduleText = '';
+    try {
+      scheduleText = buildKakaoFullScheduleText(getActiveTripData(), state);
+    } catch {
+      showToast('일정 텍스트를 준비하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      return;
+    }
+    if (!inAppBrowserInfo.isKakaoTalk && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        Promise.resolve(
+          navigator.share({
+            title: (typeof document !== 'undefined' && document.title) || '오사카 2박 3일 여행 일정',
+            text: scheduleText,
+          }),
+        ).catch((err) => {
           if (err && err.name === 'AbortError') return;
           copyWithFeedback(
             scheduleText,
@@ -11703,7 +12065,10 @@ document.addEventListener('click', (event) => {
             '아래 일정표를 복사해 공유하세요.',
           );
         });
-      return;
+        return;
+      } catch {
+        // fall through to copyWithFeedback
+      }
     }
     copyWithFeedback(
       scheduleText,
@@ -11793,10 +12158,7 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'copy-external-url') {
-    const targetUrl =
-      typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.href)
-        ? window.location.href
-        : 'https://bbororo52.github.io/osaka-2n3d-trip-mate/';
+    const targetUrl = getCurrentExternalBrowserUrl();
     copyWithFeedback(
       targetUrl,
       '주소를 복사했습니다! 사파리·크롬 주소창에 붙여넣어 열어 주세요.',
@@ -11962,7 +12324,6 @@ document.addEventListener('click', (event) => {
       if (!pendingResetScope) captureOverlayOpener('reset', actionEl);
       pendingResetScope = 'flight';
       renderResetConfirmModal();
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       return;
     }
@@ -12023,12 +12384,16 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'copy-kakao-settlement') {
-    const noticeText = formatKakaoSettlementNotice(getActiveTripData(), state);
-    copyWithFeedback(
-      noticeText,
-      '카톡 정산 요약을 복사했습니다!',
-      '아래 정산 요약을 복사해 카톡에 붙여넣으세요.',
-    );
+    try {
+      const noticeText = formatKakaoSettlementNotice(getActiveTripData(), state);
+      copyWithFeedback(
+        noticeText,
+        '카톡 정산 요약을 복사했습니다!',
+        '아래 정산 요약을 복사해 카톡에 붙여넣으세요.',
+      );
+    } catch {
+      showToast('복사할 내용을 준비하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
     return;
   }
 
@@ -12247,7 +12612,7 @@ document.addEventListener('click', (event) => {
       return;
     }
     showToast('🔎 구글 지도 링크를 확인하는 중입니다.');
-    fetch(`${resolveGmapsApiUrl()}?url=${encodeURIComponent(link.url)}`)
+    fetchWithTimeout(`${resolveGmapsApiUrl()}?url=${encodeURIComponent(link.url)}`, {}, 7000)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         const resolved = data?.ok ? parseGoogleMapsPlaceInput(data.url) : null;
@@ -12258,9 +12623,10 @@ document.addEventListener('click', (event) => {
         }
         addNamed(name, name);
       })
-      .catch(() => {
+      .catch((err) => {
         const name = (link.name || '').trim();
         if (name) addNamed(name, name);
+        else if (err && err.name === 'AbortError') showToast('링크 확인 시간이 초과되었습니다. 이름을 직접 입력해 추가하세요.');
         else showToast('링크를 확인하지 못했습니다. 인터넷 연결을 확인하거나 이름을 직접 입력하세요.');
       });
     return;
@@ -12349,7 +12715,6 @@ document.addEventListener('click', (event) => {
       overlayOpenerMap.delete('arrival');
       applySpotCompletionWithOptionalTime(spotId, null, '✓ 방문 완료 처리했습니다 (이후 일정 시각 유지).');
     } else {
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('arrival');
     }
@@ -13048,7 +13413,6 @@ document.addEventListener('click', (event) => {
       note: '직원에게 화면을 보여주거나 🔊 버튼으로 음성 재생하세요.',
     };
     renderPhraseOverlay();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -13059,7 +13423,6 @@ document.addEventListener('click', (event) => {
     activeCustomOverlay = null;
     activePhraseId = actionEl.dataset.phraseId || null;
     renderPhraseOverlay();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -13076,7 +13439,6 @@ document.addEventListener('click', (event) => {
     activeCustomOverlay = null;
     activePhraseId = targetPhrase?.id || 'phrase-party';
     renderPhraseOverlay();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -13124,7 +13486,6 @@ document.addEventListener('click', (event) => {
       showRegisterHotelBtn: !card.hasAccommodation,
     };
     renderPhraseOverlay();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -13152,7 +13513,6 @@ document.addEventListener('click', (event) => {
     activeCustomOverlay = null;
     stopAllSpeech();
     renderPhraseOverlay();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     switchTab('flight');
     return;
@@ -13185,7 +13545,6 @@ document.addEventListener('click', (event) => {
     activeCustomOverlay = null;
     stopAllSpeech();
     renderPhraseOverlay();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     restoreOverlayFocus('phrase');
     return;
@@ -13374,53 +13733,10 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (action === 'jump-to-now') {
-    const activeData = getActiveTripData();
-    const nowInfo = getNowSpot(activeData, state);
-    if (!nowInfo) {
-      updateJumpNowFab();
-      return;
-    }
-    const scrollToTarget = () => {
-      const timelineDetails = document.querySelector('details[data-details-key="sched-full-timeline"]');
-      let spotCardEl = document.getElementById(`spot-card-${nowInfo.spot.id}`);
-      if (timelineDetails && !timelineDetails.open) {
-        timelineDetails.open = true;
-        spotCardEl = document.getElementById(`spot-card-${nowInfo.spot.id}`);
-      }
-      const target =
-        (spotCardEl && spotCardEl.getClientRects().length > 0 ? spotCardEl : null) ||
-        document.querySelector('.now-card');
-      if (target) {
-        target.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
-        highlightJumpNowTarget(target);
-      }
-      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-        window.requestAnimationFrame(() => updateJumpNowFab());
-      } else {
-        updateJumpNowFab();
-      }
-    };
-    if (state.activeDayId !== nowInfo.dayId) {
-      pendingOpenDetailsKeys.add('sched-full-timeline');
-      clearRecentTimeShifts();
-      commitState(setActiveDay(state, nowInfo.dayId), '', { skipSyncPush: true });
-      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-        window.requestAnimationFrame(scrollToTarget);
-      } else {
-        scrollToTarget();
-      }
-    } else {
-      scrollToTarget();
-    }
-    return;
-  }
-
   if (action === 'open-reset-modal') {
     if (!pendingResetScope) captureOverlayOpener('reset', actionEl);
     pendingResetScope = actionEl.dataset.resetScope || 'all';
     renderResetConfirmModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     return;
   }
@@ -13428,7 +13744,6 @@ document.addEventListener('click', (event) => {
   if (action === 'close-reset-modal') {
     pendingResetScope = null;
     renderResetConfirmModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
     restoreOverlayFocus('reset');
     return;
@@ -13713,7 +14028,6 @@ document.addEventListener('click', (event) => {
     if (!pendingResetScope) captureOverlayOpener('reset', actionEl);
     pendingResetScope = 'all';
     renderResetConfirmModal();
-    updateJumpNowFab();
     syncOverlayHistoryGuard();
   }
 });
@@ -14027,7 +14341,6 @@ document.addEventListener('submit', (event) => {
       overlayOpenerMap.delete('arrival');
       applySpotCompletionWithOptionalTime(spotId, targetMin);
     } else {
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('arrival');
     }
@@ -14402,17 +14715,26 @@ document.addEventListener('change', (event) => {
   if (VJW_SLOTS.includes(vjwSlot)) {
     const targetSlot = 'immigration';
     const file = event.target.files?.[0];
-    event.target.value = '';
+    try {
+      event.target.value = '';
+    } catch {
+      // ignore WebView input reset failure
+    }
     if (!file) return;
+    vjwUploadErrorMessage = '';
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
     compressImageFileToJpegBlob(file)
       .then(async ({ blob, width, height }) => {
         const storageSlot = toVjwStorageSlot(targetSlot);
-        await attachmentStore.set(activeProfileId, storageSlot, blob);
+        const saveRes = await attachmentStore.set(activeProfileId, storageSlot, blob);
         attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
         clearVjwQrPreviewMemory('customs');
-        setVjwQrPreviewBlob(targetSlot, blob);
-        const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isVjwQr: true });
+        try {
+          setVjwQrPreviewBlob(targetSlot, blob);
+        } catch {
+          // ignore ObjectURL failure in restricted WebView
+        }
+        const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isVjwQr: true }).catch(() => '');
         const meta = {
           fileName: file.name || 'vjw-qr.jpg',
           mimeType: blob.type || 'image/jpeg',
@@ -14423,16 +14745,30 @@ document.addEventListener('change', (event) => {
           ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
         };
         const nextState = clearVjwQrMeta(setVjwQrMeta(state, targetSlot, meta), 'customs');
+        const usedMemoryOnly = Boolean(saveRes?.usedMemoryFallback && !sharedDataUrl);
+        if (usedMemoryOnly) {
+          inAppBannerDismissed = false;
+        }
         commitState(
           nextState,
-          sharedDataUrl
-            ? '🪪 VJW 통합 QR 이미지를 저장하고 동행 방과 공유했습니다.'
-            : '🪪 VJW 통합 QR 이미지를 이 기기에 안전하게 저장했습니다.',
+          usedMemoryOnly
+            ? '⚠️ QR을 임시 메모리에만 표시했습니다. 인앱 브라우저에서는 창을 닫으면 사라질 수 있으니 외부 브라우저(크롬·사파리)에서 등록해 주세요.'
+            : sharedDataUrl
+              ? '🪪 VJW 통합 QR 이미지를 저장하고 동행 방과 공유했습니다.'
+              : '🪪 VJW 통합 QR 이미지를 이 기기에 안전하게 저장했습니다.',
         );
         renderVjwQrModal();
       })
       .catch((err) => {
-        showToast(err instanceof Error ? err.message : 'QR 이미지 저장에 실패했습니다.');
+        const baseMsg = err instanceof Error && err.message ? err.message : 'QR 이미지 저장에 실패했습니다.';
+        if (inAppBrowserInfo.isKakaoTalk) {
+          inAppBannerDismissed = false;
+          vjwUploadErrorMessage = `${baseMsg} 카카오톡 인앱 브라우저에서 파일 업로드가 제한될 수 있으니 [외부 브라우저로 열기] 후 다시 등록해 주세요.`;
+        } else {
+          vjwUploadErrorMessage = baseMsg;
+        }
+        showToast(vjwUploadErrorMessage);
+        renderVjwQrModal();
       });
     return;
   }
@@ -14463,7 +14799,11 @@ document.addEventListener('change', (event) => {
     const files = Array.from(event.target.files || []);
     const attachmentMode = event.target.dataset.attachmentMode === 'replace' ? 'replace' : 'add';
     const targetAttachmentId = event.target.dataset.attachmentId || '';
-    event.target.value = '';
+    try {
+      event.target.value = '';
+    } catch {
+      // ignore WebView input reset failure
+    }
     if (files.length === 0) return;
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
 
@@ -14474,8 +14814,12 @@ document.addEventListener('change', (event) => {
           const file = files[0];
           const { blob, width, height } = await compressImageFileToJpegBlob(file);
           const saveRes = await attachmentStore.set(activeProfileId, toFlightStorageSlot(targetAttachmentId), blob);
-          const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isMultiFlight: true });
-          setFlightAttachmentPreviewBlob(targetAttachmentId, blob);
+          const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isMultiFlight: true }).catch(() => '');
+          try {
+            setFlightAttachmentPreviewBlob(targetAttachmentId, blob);
+          } catch {
+            // ignore ObjectURL failure in restricted WebView
+          }
           const meta = {
             id: targetAttachmentId,
             fileName: file.name || 'flight-booking.jpg',
@@ -14516,8 +14860,12 @@ document.addEventListener('change', (event) => {
           const { blob, width, height } = await compressImageFileToJpegBlob(file);
           const saveRes = await attachmentStore.set(activeProfileId, toFlightStorageSlot(newId), blob);
           if (saveRes?.usedMemoryFallback) usedMemoryFallback = true;
-          const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isMultiFlight: true });
-          setFlightAttachmentPreviewBlob(newId, blob);
+          const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isMultiFlight: true }).catch(() => '');
+          try {
+            setFlightAttachmentPreviewBlob(newId, blob);
+          } catch {
+            // ignore ObjectURL failure in restricted WebView
+          }
           const meta = {
             id: newId,
             fileName: file.name || `flight-booking-${i + 1}.jpg`,
@@ -14545,7 +14893,12 @@ document.addEventListener('change', (event) => {
           runBookingImageOcr('flight', allFlightIds.length > 0 ? allFlightIds : addedIds);
         }
       })().catch((err) => {
-        const errMsg = err instanceof Error ? err.message : '항공권 이미지 추가에 실패했습니다.';
+        const baseMsg = err instanceof Error && err.message ? err.message : '항공권 이미지 추가에 실패했습니다.';
+        let errMsg = baseMsg;
+        if (inAppBrowserInfo.isKakaoTalk) {
+          inAppBannerDismissed = false;
+          errMsg = `${baseMsg} 카카오톡 인앱 브라우저에서 파일 업로드가 제한될 수 있으니 [외부 브라우저로 열기] 후 다시 시도해 주세요.`;
+        }
         ocrUiState.flight = { status: 'error', progress: 0, message: errMsg, parsed: null, rawText: '' };
         render();
         showToast(errMsg);
@@ -14557,8 +14910,12 @@ document.addEventListener('change', (event) => {
     compressImageFileToJpegBlob(file)
       .then(async ({ blob, width, height }) => {
         const saveRes = await attachmentStore.set(activeProfileId, attachmentSlot, blob);
-        const sharedDataUrl = await createSyncAttachmentDataUrl(blob);
-        setAttachmentPreviewBlob(attachmentSlot, blob);
+        const sharedDataUrl = await createSyncAttachmentDataUrl(blob).catch(() => '');
+        try {
+          setAttachmentPreviewBlob(attachmentSlot, blob);
+        } catch {
+          // ignore ObjectURL failure in restricted WebView
+        }
         const meta = {
           fileName: file.name || `${attachmentSlot}-booking.jpg`,
           mimeType: blob.type || 'image/jpeg',
@@ -14587,7 +14944,12 @@ document.addEventListener('change', (event) => {
         }
       })
       .catch((err) => {
-        const errMsg = err instanceof Error ? err.message : '이미지 첨부에 실패했습니다.';
+        const baseMsg = err instanceof Error && err.message ? err.message : '이미지 첨부에 실패했습니다.';
+        let errMsg = baseMsg;
+        if (inAppBrowserInfo.isKakaoTalk) {
+          inAppBannerDismissed = false;
+          errMsg = `${baseMsg} 카카오톡 인앱 브라우저에서 파일 업로드가 제한될 수 있으니 [외부 브라우저로 열기] 후 다시 시도해 주세요.`;
+        }
         ocrUiState[attachmentSlot] = {
           status: 'error',
           progress: 0,
@@ -15017,7 +15379,6 @@ document.addEventListener('keydown', (event) => {
       event.preventDefault();
       vjwModalOpen = false;
       renderVjwQrModal();
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('vjw');
       return;
@@ -15033,7 +15394,6 @@ document.addEventListener('keydown', (event) => {
       activeCustomOverlay = null;
       stopAllSpeech();
       renderPhraseOverlay();
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('phrase');
       return;
@@ -15042,7 +15402,6 @@ document.addEventListener('keydown', (event) => {
       event.preventDefault();
       pendingResetScope = null;
       renderResetConfirmModal();
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('reset');
       return;
@@ -15051,7 +15410,6 @@ document.addEventListener('keydown', (event) => {
       event.preventDefault();
       basicInfoSheetOpen = false;
       renderBasicInfoSheet();
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('basic-info');
       return;
@@ -15060,7 +15418,6 @@ document.addEventListener('keydown', (event) => {
       event.preventDefault();
       planBSheetSpotId = null;
       renderPlanBSheet();
-      updateJumpNowFab();
       syncOverlayHistoryGuard();
       restoreOverlayFocus('planb');
     }
@@ -15108,41 +15465,34 @@ if (typeof window !== 'undefined') {
       imageViewerGalleryIndex = 0;
       imageViewerZoomed = false;
       renderImageViewerModal();
-      updateJumpNowFab();
       restoreOverlayFocus('image-viewer');
     } else if (target.layer === 'vjw-modal') {
       vjwModalOpen = false;
       renderVjwQrModal();
-      updateJumpNowFab();
       restoreOverlayFocus('vjw');
     } else if (target.layer === 'arrival-modal') {
       const targetId = pendingArrivalSpot?.spotId || '';
       if (targetId) arrivalCooldownMap.set(targetId, Date.now());
       pendingArrivalSpot = null;
       renderArrivalConfirmModal();
-      updateJumpNowFab();
       restoreOverlayFocus('arrival');
     } else if (target.layer === 'phrase') {
       activePhraseId = null;
       activeCustomOverlay = null;
       stopAllSpeech();
       renderPhraseOverlay();
-      updateJumpNowFab();
       restoreOverlayFocus('phrase');
     } else if (target.layer === 'reset-modal') {
       pendingResetScope = null;
       renderResetConfirmModal();
-      updateJumpNowFab();
       restoreOverlayFocus('reset');
     } else if (target.layer === 'basic-info-sheet') {
       basicInfoSheetOpen = false;
       renderBasicInfoSheet();
-      updateJumpNowFab();
       restoreOverlayFocus('basic-info');
     } else if (target.layer === 'planb-sheet') {
       planBSheetSpotId = null;
       renderPlanBSheet();
-      updateJumpNowFab();
       restoreOverlayFocus('planb');
     } else if (target.layer === 'spot-detail') {
       openSpotDetails.delete(target.targetId);
@@ -15567,20 +15917,6 @@ function hasResumeBlockingOverlayOrForm() {
 }
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('scroll', updateJumpNowFab, { passive: true });
-  window.addEventListener('resize', updateJumpNowFab, { passive: true });
-  if (typeof document !== 'undefined') {
-    document.addEventListener(
-      'toggle',
-      (event) => {
-        if (event.target?.dataset?.detailsKey === 'sched-full-timeline') {
-          updateJumpNowFab();
-        }
-      },
-      true,
-    );
-  }
-
   window.addEventListener('hashchange', () => {
     const nextTab = getTabFromHash();
     if (nextTab && nextTab !== state.activeTab) {
@@ -15607,6 +15943,122 @@ if (typeof window !== 'undefined') {
 
   let lastVisibilitySyncAt = 0;
   let hiddenAtMs = 0;
+  let lastResumeJstDate = getJstTimeParts(Date.now()).isoDate;
+  let lastResumeRefreshAt = 0;
+
+  function syncAutoActiveDayOnResume(nowMs = Date.now()) {
+    const activeData = getActiveTripData();
+    const jstDate = getJstTimeParts(nowMs).isoDate;
+    if (jstDate === lastResumeJstDate) return;
+    lastResumeJstDate = jstDate;
+    const isDuringTrip = (activeData?.days || []).some((d) => d?.isoDate === jstDate);
+    if (!isDuringTrip) return;
+    const autoDayId = resolveAutoActiveDayId(activeData, state, nowMs);
+    if (autoDayId && autoDayId !== state.activeDayId) {
+      state = setActiveDay(state, autoDayId);
+    }
+  }
+
+  function refreshLiveNowCountdownInDom(nowMs = Date.now()) {
+    if (hasFatalRenderError || state.activeTab !== 'schedule' || !mainEl) return;
+    const stripEl = mainEl.querySelector('.now-departure-strip');
+    if (!stripEl) return;
+    const activeData = getActiveTripData();
+    const nowJstDate = getJstTimeParts(nowMs).isoDate;
+    const isDuringTripNow = (activeData?.days || []).some((d) => d?.isoDate === nowJstDate);
+    const nowInfo = getNowSpot(activeData, state, isDuringTripNow ? { nowMs } : null);
+    if (!nowInfo?.resolved) return;
+
+    const nowDay = activeData?.days?.find((d) => d.id === nowInfo.dayId) || null;
+    const tripEndDate =
+      typeof state?.tripPeriod?.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(state.tripPeriod.endDate.trim())
+        ? state.tripPeriod.endDate.trim()
+        : '';
+    if (tripEndDate && nowJstDate > tripEndDate) {
+      stripEl.className = 'now-departure-strip is-upcoming';
+      stripEl.dataset.countdownStatus = 'post-trip';
+      stripEl.innerHTML = `
+        <div class="now-departure-main">
+          <span class="now-departure-icon" aria-hidden="true">🏁</span>
+          <strong>여행 기간(${escapeHtml(formatHeaderPeriodLabel(state.tripPeriod))})이 지났습니다</strong>
+        </div>
+        <div class="now-departure-sub small muted">남은 일정이 있다면 완료 처리하거나 예산·정산과 요약 리포트를 확인해 보세요.</div>
+      `;
+      return;
+    }
+
+    const departureCountdown = getNextSpotDepartureCountdown(nowDay, nowInfo.resolved, nowMs);
+    if (departureCountdown.status === 'inactive') return;
+    const toneClass = departureCountdown.isOverdue
+      ? 'is-overdue'
+      : departureCountdown.isUrgent
+        ? 'is-urgent'
+        : 'is-upcoming';
+    stripEl.className = `now-departure-strip ${toneClass}`;
+    stripEl.dataset.countdownStatus = departureCountdown.status;
+    stripEl.innerHTML = `
+      <div class="now-departure-main">
+        <span class="now-departure-icon" aria-hidden="true">${departureCountdown.isOverdue ? '🚨' : departureCountdown.isUrgent ? '⚡' : '⏱️'}</span>
+        <strong>${escapeHtml(departureCountdown.countdownLabel)}</strong>
+        ${departureCountdown.isOverdue ? `<span class="badge badge-danger now-overdue-badge">${escapeHtml(departureCountdown.delayBadgeLabel)}</span>` : ''}
+      </div>
+      <div class="now-departure-sub small muted">목표 ${escapeHtml(departureCountdown.targetTime)}${departureCountdown.suggestedDepartTime ? ` · 권장 출발 ${escapeHtml(departureCountdown.suggestedDepartTime)}` : ''}</div>
+    `;
+  }
+
+  function restartCountdownInterval() {
+    if (countdownIntervalId !== null) {
+      window.clearInterval(countdownIntervalId);
+      countdownIntervalId = null;
+    }
+    countdownIntervalId = window.setInterval(() => {
+      if (
+        hasFatalRenderError ||
+        activeDrag ||
+        rowPress ||
+        imageViewerSlot ||
+        pendingArrivalSpot ||
+        pendingResetScope ||
+        basicInfoSheetOpen ||
+        activePhraseId ||
+        activeCustomOverlay ||
+        editingExpenseId ||
+        state.activeTab !== 'schedule' ||
+        planBSheetSpotId
+      ) {
+        refreshLiveNowCountdownInDom(Date.now());
+        return;
+      }
+      const activeEl = document.activeElement;
+      const activeTag = activeEl?.tagName;
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
+        refreshLiveNowCountdownInDom(Date.now());
+        return;
+      }
+      if (activeEl && typeof activeEl.closest === 'function' && activeEl.closest('.custom-spot-add-card')) {
+        refreshLiveNowCountdownInDom(Date.now());
+        return;
+      }
+      render();
+    }, 30000);
+  }
+
+  function refreshNowAndCountdownOnResume({ nowMs = Date.now(), force = false } = {}) {
+    if (!force && nowMs - lastResumeRefreshAt < 1000) return;
+    lastResumeRefreshAt = nowMs;
+    syncAutoActiveDayOnResume(nowMs);
+    restartCountdownInterval();
+    const typing =
+      typeof document !== 'undefined' &&
+      /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+    const hasBlockingUi = hasResumeBlockingOverlayOrForm();
+    if (state.activeTab === 'schedule' && !hasBlockingUi && !activeDrag && !typing) {
+      render();
+    } else if (state.activeTab === 'schedule') {
+      refreshLiveNowCountdownInDom(nowMs);
+    }
+  }
+
   const BACKGROUND_RELOAD_MIN_MS = 5000;
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
@@ -15619,7 +16071,8 @@ if (typeof window !== 'undefined') {
       if (document.visibilityState === 'visible') {
         // 백그라운드에 5초 이상 있다가 돌아오면 새로고침한다 (새 배포와 동행자 변경을 받기 위해).
         // 입력 중이거나 모달·카드 열람 중이거나 오프라인이면 건너뛴다. 탭·일차·스크롤은 복원한다.
-        const awayMs = hiddenAtMs ? Date.now() - hiddenAtMs : 0;
+        const nowMs = Date.now();
+        const awayMs = hiddenAtMs ? nowMs - hiddenAtMs : 0;
         hiddenAtMs = 0;
         const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
         const hasBlockingUi = hasResumeBlockingOverlayOrForm();
@@ -15631,9 +16084,7 @@ if (typeof window !== 'undefined') {
         if (navigator.onLine !== false) {
           swRegistration?.update?.().catch(() => {});
         }
-        if (!hasBlockingUi && !activeDrag && !typing) {
-          render();
-        }
+        refreshNowAndCountdownOnResume({ nowMs, force: true });
         tryAutoStartGpsWatch({ fromVisibility: true });
         if (tripSyncClient && !isOffline) {
           const now = Date.now();
@@ -15659,9 +16110,13 @@ if (typeof window !== 'undefined') {
         setDragScrollLock(false);
         clearDragVisuals();
       }
-      if (!hasResumeBlockingOverlayOrForm() && !activeDrag) {
-        render();
-      }
+      refreshNowAndCountdownOnResume({ nowMs: Date.now(), force: true });
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && !activeDrag) {
+      refreshNowAndCountdownOnResume({ nowMs: Date.now(), force: false });
     }
   });
 
@@ -15717,29 +16172,7 @@ if (typeof window !== 'undefined') {
       });
   }
 
-  countdownIntervalId = window.setInterval(() => {
-    if (
-      hasFatalRenderError ||
-      activeDrag ||
-      rowPress ||
-      imageViewerSlot ||
-      pendingArrivalSpot ||
-      pendingResetScope ||
-      basicInfoSheetOpen ||
-      activePhraseId ||
-      activeCustomOverlay ||
-      editingExpenseId ||
-      state.activeTab !== 'schedule' ||
-      planBSheetSpotId
-    ) {
-      return;
-    }
-    const activeEl = document.activeElement;
-    const activeTag = activeEl?.tagName;
-    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
-    if (activeEl && typeof activeEl.closest === 'function' && activeEl.closest('.custom-spot-add-card')) return;
-    render();
-  }, 30000);
+  restartCountdownInterval();
 }
 
 if (mainEl && typeof mainEl.addEventListener === 'function') {
