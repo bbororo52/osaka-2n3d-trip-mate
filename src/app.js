@@ -3465,7 +3465,7 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
     userCoords: gpsState.coords,
     spotId: nearbyRecoUiState.spotId,
     zone: nearbyRecoUiState.zone,
-    sortBy: nearbyRecoUiState.sortBy || undefined,
+    sortBy: nearbyRecoUiState.sortBy || (isSimpleMode() ? 'default' : undefined),
     now: nowMs,
   });
   const ctx = reco.context || {};
@@ -3595,7 +3595,7 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
       <button type="button" class="btn btn-sm btn-primary" id="nearby-gmaps-link-add" data-action="add-nearby-query-spot">➕ 붙여넣은 구글 지도 가게를 일정에 추가</button>
     </div>`
         : `<div class="input-row" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
-      <a class="btn btn-sm btn-primary" id="nearby-google-search" href="${escapeHtml(buildGoogleMapsSearchUrl(reco.query, ctx.originCoords))}" target="_blank" rel="noopener noreferrer">🔎 구글 지도에서 ${reco.query ? `"${escapeHtml(reco.query)}" 검색` : '주변 맛집 보기'}</a>
+      <a class="btn btn-sm ${reco.query ? 'btn-primary' : 'btn-soft is-compact-link'}" id="nearby-google-search" href="${escapeHtml(buildGoogleMapsSearchUrl(reco.query, ctx.originCoords))}" target="_blank" rel="noopener noreferrer">🔎 구글 지도에서 ${reco.query ? `"${escapeHtml(reco.query)}" 검색` : '주변 맛집 보기'}</a>
       ${
         reco.query
           ? `<button type="button" class="btn btn-sm btn-soft" data-action="add-nearby-query-spot">➕ "${escapeHtml(reco.query)}" 일정에 추가</button>`
@@ -3605,9 +3605,9 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
     }
     <div class="nearby-filter-sort-row">
       <div class="nearby-kind-tabs" role="group" aria-label="맛집·구경거리 필터">
-        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체 (${reco.totalFoodCount + reco.totalSightCount})</button>
-        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집 (${reco.totalFoodCount})</button>
-        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경 (${reco.totalSightCount})</button>
+        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'all' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="all" aria-pressed="${String(nearbyRecoUiState.kind === 'all')}">✨ 전체${isSimpleMode() ? '' : ` (${reco.totalFoodCount + reco.totalSightCount})`}</button>
+        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'food' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="food" aria-pressed="${String(nearbyRecoUiState.kind === 'food')}">🍜 맛집${isSimpleMode() ? '' : ` (${reco.totalFoodCount})`}</button>
+        <button type="button" class="btn btn-sm ${nearbyRecoUiState.kind === 'sight' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-kind" data-kind="sight" aria-pressed="${String(nearbyRecoUiState.kind === 'sight')}">👀 구경${isSimpleMode() ? '' : ` (${reco.totalSightCount})`}</button>
       </div>
       <div class="nearby-sort-bar" role="group" aria-label="주변 추천 정렬">
         <button type="button" class="btn btn-sm ${reco.sortBy === 'distance' ? 'btn-primary' : 'btn-ghost'}" data-action="set-nearby-sort" data-sort="distance" aria-pressed="${String(reco.sortBy === 'distance')}">📏 거리순</button>
@@ -3688,7 +3688,7 @@ function renderNearbyRecommendationsCard(activeData, currentDay, nowMs = Date.no
           <button type="button" class="btn btn-sm ${ctx.anchor === 'gps' ? 'btn-primary' : 'btn-soft'}" data-action="set-nearby-anchor" data-anchor="gps" aria-pressed="${String(ctx.anchor === 'gps')}">📡 내 위치</button>
           <select class="input nearby-zone-select" data-action="select-nearby-zone" aria-label="권역·병원·역 직접 선택"><optgroup label="권역">${zoneOptionsHtml}</optgroup><optgroup label="병원·역 근처">${pointOptionsHtml}</optgroup></select>
         </div>
-        <p class="small muted" style="margin:4px 0 8px;">${escapeHtml(ctx.subtitle || '')} (${travelerCount}인 · 현지 JST ${escapeHtml(reco.jstTime)} 기준)</p>
+        <p class="small muted nearby-reco-subtitle" style="margin:4px 0 8px;">${escapeHtml(ctx.subtitle || '')} (${travelerCount}인 · 현지 JST ${escapeHtml(reco.jstTime)} 기준)</p>
         <div class="nearby-criteria-strip" aria-label="적용 중인 근처 추천 기준">
           <span class="nearby-criteria-strip-text">적용 기준: <strong>${escapeHtml(criteriaSummary.cardSummary)}</strong></span>
           <button type="button" class="btn btn-sm btn-ghost" data-action="open-nearby-criteria-settings">⚙️ 기준 변경</button>
@@ -5215,6 +5215,12 @@ function renderQuickOnboardingCard(summaryData) {
           </form>
         </div>
 
+        <details class="wizard-advanced-details" data-details-key="wizard-flight-advanced" ${flightAtts.length > 0 || flightOcr.status === 'running' || Boolean(flightOcr.parsed) ? 'open' : ''}>
+          <summary class="wizard-advanced-summary">
+            <span>✈️ 항공권 사진 · 예약번호로 자세히 시작하기 (${flightAtts.length}/${MAX_FLIGHT_ATTACHMENTS}장)</span>
+            <span class="info-card-chevron" aria-hidden="true">▾</span>
+          </summary>
+          <div class="wizard-advanced-body list-stack">
         <div class="input-row" style="justify-content:space-between;align-items:flex-start;gap:8px;margin-top:4px;">
           <div>
             <h2 class="section-title" style="margin:0;">✈️ 처음 시작: 항공권 입력부터</h2>
@@ -5333,6 +5339,8 @@ function renderQuickOnboardingCard(summaryData) {
             <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-quick-guide">나중에 입력하기</button>
           </div>
         </form>
+          </div>
+        </details>
       </section>
     `;
   };
@@ -6385,12 +6393,13 @@ function renderBudgetTab(summary) {
           <div class="${barClass}" style="${renderProgressFillStyle(barWidth)}"></div>
         </div>
       </div>
-      <div class="input-row" style="justify-content:flex-end;margin-top:10px;">
+      <div class="input-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;">
+        <button type="button" class="btn btn-sm btn-primary" data-action="focus-budget-expense-form">+ 지출 추가</button>
         <button type="button" class="btn btn-sm btn-soft" data-action="copy-trip-summary-report">📋 여행 요약 리포트 복사</button>
       </div>
     </section>
 
-    <details class="card card-accordion info-card-accordion" data-details-key="budget-expenses" aria-label="지출 입력 및 더치페이 정산">
+    <details class="card card-accordion info-card-accordion" data-details-key="budget-expenses" ${isSimpleMode() ? 'open' : ''} aria-label="지출 입력 및 더치페이 정산">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
           <div class="info-card-summary-title">💳 지출 · 정산</div>
@@ -8173,17 +8182,7 @@ function renderChecklistTab() {
     .join('');
 
   return `
-    <section class="card ui-mode-card" aria-label="화면 모드 선택">
-      <h2 class="section-title" style="margin:0 0 8px;">🪄 화면 모드</h2>
-      <div class="ui-mode-group" role="group" aria-label="간편모드 고급모드 선택">
-        ${UI_MODE_OPTIONS.map(
-          (opt) => `<button type="button" class="btn ${activeUiMode === opt.id ? 'btn-primary' : 'btn-soft'}" data-action="set-ui-mode" data-ui-mode="${opt.id}" aria-pressed="${String(activeUiMode === opt.id)}">${escapeHtml(opt.label)}<span class="small">${escapeHtml(opt.hint)}</span></button>`,
-        ).join('')}
-      </div>
-      <p class="small muted" style="margin:8px 0 0;">이 폰에만 저장됩니다. 숨긴 내용은 지워지지 않습니다.</p>
-    </section>
-
-    ${isSimpleMode() ? '' : renderScheduleToolsCardHtml()}
+    <h2 class="simple-section-title checklist-section-label">🎒 여행 준비 · 현장 도구</h2>
 
     <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
       <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
@@ -8248,6 +8247,20 @@ function renderChecklistTab() {
         </div>
       </div>
     </details>
+
+    <h2 class="simple-section-title checklist-section-label">⚙️ 앱 · 여행 설정</h2>
+
+    <section class="card ui-mode-card" aria-label="화면 모드 선택">
+      <h2 class="section-title" style="margin:0 0 8px;">🪄 화면 모드</h2>
+      <div class="ui-mode-group" role="group" aria-label="간편모드 고급모드 선택">
+        ${UI_MODE_OPTIONS.map(
+          (opt) => `<button type="button" class="btn ${activeUiMode === opt.id ? 'btn-primary' : 'btn-soft'}" data-action="set-ui-mode" data-ui-mode="${opt.id}" aria-pressed="${String(activeUiMode === opt.id)}">${escapeHtml(opt.label)}<span class="small">${escapeHtml(opt.hint)}</span></button>`,
+        ).join('')}
+      </div>
+      <p class="small muted" style="margin:8px 0 0;">이 폰에만 저장됩니다. 숨긴 내용은 지워지지 않습니다.</p>
+    </section>
+
+    ${isSimpleMode() ? '' : renderScheduleToolsCardHtml()}
 
     ${(() => {
       const periodText = hasConfiguredTripPeriod(state) ? formatHeaderPeriodLabel(state.tripPeriod) : '미입력';
@@ -9204,10 +9217,11 @@ function renderPhraseOverlay() {
         phraseId: activeCustomOverlay.phraseId || '',
         mapUrl: activeCustomOverlay.mapUrl || '',
         showRegisterHotelBtn: Boolean(activeCustomOverlay.showRegisterHotelBtn),
+        hidePronPrefix: Boolean(activeCustomOverlay.hidePronPrefix),
         isCustom: true,
       }
     : activePreset
-      ? { ...activePreset, phraseId: activePreset.id, lang: 'ja-JP', mapUrl: '', showRegisterHotelBtn: false, isCustom: false }
+      ? { ...activePreset, phraseId: activePreset.id, lang: 'ja-JP', mapUrl: '', showRegisterHotelBtn: false, hidePronPrefix: false, isCustom: false }
       : null;
 
   if (!active) {
@@ -9229,12 +9243,12 @@ function renderPhraseOverlay() {
   overlayEl.innerHTML = `
     <div class="phrase-overlay-backdrop" data-action="close-phrase-overlay"></div>
     <div class="phrase-overlay-panel" tabindex="-1">
-      <div class="input-row" style="justify-content:space-between;align-items:center;">
-        <div class="input-row" style="gap:6px;">
+      <div class="phrase-overlay-head">
+        <div class="phrase-overlay-head-main">
           <span class="badge badge-accent">${escapeHtml(active.category)}</span>
           <strong id="phrase-overlay-title">${escapeHtml(active.ko)}</strong>
         </div>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="close-phrase-overlay">✕ 닫기</button>
+        <button type="button" class="btn btn-sm btn-ghost phrase-overlay-close-btn" data-action="close-phrase-overlay">✕ 닫기</button>
       </div>
       <div class="phrase-overlay-jp" lang="${active.lang === 'ko-KR' ? 'ko' : 'ja'}">${escapeHtml(active.jp)}</div>
       <div class="phrase-overlay-audio-bar" role="group" aria-label="음성 읽기 속도 및 복사">
@@ -9262,7 +9276,7 @@ function renderPhraseOverlay() {
           `
           : ''
       }
-      ${active.pron ? `<div class="phrase-overlay-pron">${active.isCustom ? '원문' : '발음'}: ${escapeHtml(active.pron)}</div>` : ''}
+      ${active.pron ? `<div class="phrase-overlay-pron">${active.isCustom ? (active.hidePronPrefix ? '' : '원문: ') : '발음: '}${escapeHtml(active.pron)}</div>` : ''}
       ${active.note ? `<p class="small muted" style="margin:0;text-align:center;">💡 ${escapeHtml(active.note)}</p>` : ''}
       ${chipsHtml ? `<div class="phrase-overlay-chips" role="group" aria-label="다른 회화 바로 전환">${chipsHtml}</div>` : ''}
     </div>
@@ -12905,14 +12919,15 @@ document.addEventListener('click', (event) => {
     const card = buildTaxiHotelCardData(activeData, state);
     activePhraseId = null;
     activeCustomOverlay = {
-      category: '택시 기사님 보여주기',
+      category: '택시 기사님',
       ko: card.hotelName,
       targetText: card.jpDisplayText,
       speakText: card.speakText,
       copyText: card.copyText,
       sourceLabel: card.subtitle,
+      hidePronPrefix: true,
       note: card.hasAccommodation
-        ? '기사님께 화면을 보여주거나 음성 읽기를 눌러주세요.'
+        ? ''
         : '항공·숙소 탭에서 숙소를 등록하면 내 호텔 주소로 자동 바뀝니다.',
       lang: 'ja-JP',
       phraseId: card.hasAccommodation ? 'phrase-taxi-hotel' : 'phrase-taxi-namba',
@@ -12922,6 +12937,24 @@ document.addEventListener('click', (event) => {
     renderPhraseOverlay();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'focus-budget-expense-form') {
+    const expDetails = document.querySelector('details[data-details-key="budget-expenses"]');
+    if (expDetails) {
+      expDetails.open = true;
+      pendingOpenDetailsKeys.add('budget-expenses');
+      if (typeof expDetails.scrollIntoView === 'function') {
+        expDetails.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+      }
+    }
+    const targetInput =
+      document.querySelector('form[data-form="extra-expense"] input[name="label"]') ||
+      document.querySelector('form[data-form="extra-expense"] input[name="amountJpy"]');
+    if (targetInput && typeof targetInput.focus === 'function') {
+      targetInput.focus({ preventScroll: true });
+    }
     return;
   }
 
@@ -13866,6 +13899,7 @@ document.addEventListener('submit', (event) => {
     );
     wizardPassengerExtraRows = 0;
     keepFlightWizardOpen = false;
+    saveQuickIntroDismissed(true);
     clearBookingFormDrafts(['wizard-flight-setup']);
     commitState(nextState, '✨ 오사카 2박 3일 일정이 바로 준비되었습니다!');
     return;

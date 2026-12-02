@@ -9002,6 +9002,29 @@ export function getEmergencySosContacts(tripData, state) {
 }
 
 /** 택시 기사님 제시용 숙소 카드(일본어 주소·음성·복사·지도 링크)를 생성한다. */
+const QUICK_TAXI_ZONE_DESTINATIONS = Object.freeze({
+  '난바·도톤보리 숙소': {
+    jpDisplay: '難波・道頓堀周辺\n(Namba / Dotonbori, Osaka)',
+    speakSuffix: '難波・道頓堀周辺',
+    copy: '難波・道頓堀周辺 (Namba / Dotonbori, Osaka)',
+  },
+  '우메다 숙소': {
+    jpDisplay: '大阪梅田駅周辺\n(Osaka Umeda)',
+    speakSuffix: '大阪梅田駅周辺',
+    copy: '大阪梅田駅周辺 (Osaka Umeda)',
+  },
+  '신사이바시 숙소': {
+    jpDisplay: '心斎橋駅周辺\n(Shinsaibashi, Osaka)',
+    speakSuffix: '心斎橋駅周辺',
+    copy: '心斎橋駅周辺 (Shinsaibashi, Osaka)',
+  },
+  '텐노지 숙소': {
+    jpDisplay: '天王寺駅周辺\n(Tennoji, Osaka)',
+    speakSuffix: '天王寺駅周辺',
+    copy: '天王寺駅周辺 (Tennoji, Osaka)',
+  },
+});
+
 export function buildTaxiHotelCardData(tripData, state) {
   const hasAcc = hasConfiguredAccommodation(state);
   const acc = state?.accommodation || {};
@@ -9024,19 +9047,28 @@ export function buildTaxiHotelCardData(tripData, state) {
   const koAddress = String(acc.address || acc.area || '').trim();
   const mapQuery = getAccommodationMapQuery(acc) || jpAddress || hotelName;
   const mapUrl = mapQuery ? buildGoogleMapsUrl(mapQuery) : '';
-  const jpDisplayText = [
-    'こちらのホテルまでお願いします。',
-    hotelName,
-    jpAddress && jpAddress !== hotelName ? jpAddress : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const speakText = `こちらのホテルまでお願いします。${hotelName}`;
-  const copyText = [hotelName, jpAddress || koAddress, hotelContact?.phone ? `TEL: ${hotelContact.phone}` : '']
-    .filter(Boolean)
-    .join('\n');
-  const subtitle =
-    koAddress && koAddress !== jpAddress ? koAddress : '택시 기사님께 이 화면을 그대로 보여주세요';
+  const quickPresetMatch = Object.values(QUICK_OSAKA_ZONE_PRESETS).find(
+    (preset) => preset.name === hotelName && (!koAddress || koAddress === preset.address),
+  );
+  const quickTaxiDest = quickPresetMatch ? QUICK_TAXI_ZONE_DESTINATIONS[hotelName] : null;
+  const jpDisplayText = quickTaxiDest
+    ? `こちらのホテルまでお願いします。\n${quickTaxiDest.jpDisplay}`
+    : ['こちらのホテルまでお願いします。', hotelName, jpAddress && jpAddress !== hotelName ? jpAddress : '']
+        .filter(Boolean)
+        .join('\n');
+  const speakText = quickTaxiDest
+    ? `こちらのホテルまでお願いします。${quickTaxiDest.speakSuffix}`
+    : `こちらのホテルまでお願いします。${hotelName}`;
+  const copyText = quickTaxiDest
+    ? quickTaxiDest.copy
+    : [hotelName, jpAddress || koAddress, hotelContact?.phone ? `TEL: ${hotelContact.phone}` : '']
+        .filter(Boolean)
+        .join('\n');
+  const subtitle = quickTaxiDest
+    ? '정식 호텔명을 등록하면 정확한 호텔 주소로 자동 바뀝니다.'
+    : koAddress && koAddress !== jpAddress
+      ? koAddress
+      : '택시 기사님께 이 화면을 그대로 보여주세요';
 
   return {
     hasAccommodation: true,
