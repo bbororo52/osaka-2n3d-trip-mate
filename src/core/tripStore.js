@@ -9371,6 +9371,29 @@ export function getResetImpactSummary(state, scope = 'all') {
   };
 }
 
+/** 전화번호를 모바일 `tel:` 링크에 안전한 형식으로 정규화하고 검증한다. */
+export function buildSafeTelHref(rawPhone) {
+  let cleaned = String(rawPhone ?? '').trim();
+  if (!cleaned) return '';
+  cleaned = cleaned.replace(/^tel:/i, '').trim();
+  if (!cleaned || !/^[+\d\s().-]+$/.test(cleaned)) return '';
+
+  const hasLeadingPlus = cleaned.startsWith('+');
+  const normalized = cleaned
+    .slice(hasLeadingPlus ? 1 : 0)
+    .replace(/\+/g, '')
+    .replace(/[\s().]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!normalized) return '';
+
+  const digitCount = normalized.replace(/\D/g, '').length;
+  if (digitCount < 3 || digitCount > 16) return '';
+
+  const dialTarget = `${hasLeadingPlus ? '+' : ''}${normalized}`;
+  return /^\+?[0-9][0-9-]*$/.test(dialTarget) ? `tel:${dialTarget}` : '';
+}
+
 export function getEmergencySosContacts(tripData, state) {
   const baseContacts = Array.isArray(tripData?.emergencySosContacts) ? tripData.emergencySosContacts : [];
   const acc = state?.accommodation || {};
@@ -9379,12 +9402,12 @@ export function getEmergencySosContacts(tripData, state) {
   const hasClinic = hasConfiguredClinic(state);
 
   return baseContacts.map((entry) => {
-    let name = entry.name || '';
-    let phone = entry.phone || '';
-    let phoneNote = entry.phoneNote || '';
-    let jpAddress = entry.jpAddress || '';
-    let koAddress = entry.koAddress || '';
-    const note = entry.note || '';
+    let name = String(entry.name || '').trim();
+    let phone = String(entry.phone || '').trim();
+    let phoneNote = String(entry.phoneNote || '').trim();
+    let jpAddress = String(entry.jpAddress || '').trim();
+    let koAddress = String(entry.koAddress || '').trim();
+    const note = String(entry.note || '').trim();
 
     if (entry.id === 'sos-hotel') {
       if (!hasAcc) {
@@ -9398,8 +9421,8 @@ export function getEmergencySosContacts(tripData, state) {
         koAddress = (typeof acc.address === 'string' && acc.address.trim()) || '';
         const isHennNa = /헨나|henn\s*na|2-10-16|西心斎橋2-10-16/i.test(`${name} ${koAddress}`);
         if (isHennNa) {
-          phone = entry.phone || '+81-50-5576-8350';
-          jpAddress = entry.jpAddress || '';
+          phone = String(entry.phone || '+81-50-5576-8350').trim();
+          jpAddress = String(entry.jpAddress || '').trim();
         } else {
           phone = '';
           phoneNote = '입력한 숙소의 예약 확인서에서 전화번호를 확인하세요';
@@ -9421,23 +9444,24 @@ export function getEmergencySosContacts(tripData, state) {
         const isUmeda = /우메다|umeda|梅田|sonezaki|曾根崎/i.test(combinedClinicText);
         const isShinsaibashi = /신사이바시|shinsaibashi|心斎橋|minamisenba|南船場|케이즈/i.test(combinedClinicText);
         if (isUmeda) {
-          jpAddress =
+          jpAddress = String(
             entry.umedaJpAddress ||
-            '〒530-0057 大阪府大阪市北区曾根崎2-12-4 コフレ梅田B2F (AND美容外科 梅田院)';
+              '〒530-0057 大阪府大阪市北区曾根崎2-12-4 コフレ梅田B2F (AND美容外科 梅田院)',
+          ).trim();
         } else if (isShinsaibashi) {
-          jpAddress = entry.jpAddress || '';
+          jpAddress = String(entry.jpAddress || '').trim();
         } else {
           jpAddress = (typeof clinic.address === 'string' && clinic.address.trim()) || '';
         }
       }
     }
 
-    const telHref = phone ? `tel:${phone}` : '';
+    const telHref = buildSafeTelHref(phone);
     const copyText = [name, jpAddress || koAddress, phone ? `TEL: ${phone}` : ''].filter(Boolean).join('\n');
 
     return {
       id: entry.id,
-      category: entry.category || '',
+      category: String(entry.category || '').trim(),
       icon: entry.icon || '📌',
       name,
       phone,

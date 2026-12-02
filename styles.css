@@ -24,6 +24,13 @@
   --shadow-md: 0 10px 26px rgba(94, 92, 230, 0.12);
   --radius-md: 15px;
   --radius-lg: 20px;
+  --scroll-offset-top: calc(16px + env(safe-area-inset-top, 0px));
+  --scroll-offset-bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+}
+
+html {
+  scroll-padding-top: var(--scroll-offset-top);
+  scroll-padding-bottom: var(--scroll-offset-bottom);
 }
 
 *,
@@ -65,6 +72,13 @@ select,
 textarea {
   font: inherit;
   color: inherit;
+}
+
+input:not([type='checkbox']):not([type='radio']):not([type='file']):not([type='range']):not([type='button']):not([type='submit']):not([type='hidden']),
+select,
+textarea {
+  font-size: 16px;
+  font-size: max(16px, 1rem);
 }
 
 button,
@@ -282,6 +296,19 @@ a {
   flex-direction: column;
   gap: 14px;
   overflow-anchor: none;
+}
+
+.card,
+.card-accordion,
+.spot-card,
+.now-card,
+.timeline-item,
+.nearby-reco-card,
+.section-title,
+[data-section-key],
+[data-details-key] {
+  scroll-margin-top: var(--scroll-offset-top);
+  scroll-margin-bottom: var(--scroll-offset-bottom);
 }
 
 .card {
@@ -652,7 +679,9 @@ a {
 .note-textarea {
   min-height: 54px;
   resize: vertical;
-  font: inherit;
+  font-family: inherit;
+  font-size: 16px;
+  font-size: max(16px, 1rem);
   line-height: 1.4;
 }
 
@@ -732,12 +761,14 @@ a {
   border-radius: 10px;
   border: 1px solid #d6c8b6;
   background: #ffffff;
-  font-size: 0.92rem;
+  font-size: 16px;
+  font-size: max(16px, 1rem);
 }
 
 .input-inline {
   flex: 1;
   min-width: 120px;
+  max-width: 100%;
 }
 
 .textarea {
@@ -1220,6 +1251,8 @@ a {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 0.83rem;
   font-weight: 700;
   color: var(--text-muted);
@@ -1695,11 +1728,11 @@ a {
 
 @media (max-width: 400px) {
   .app-header {
-    padding: 12px 12px calc(22px + env(safe-area-inset-bottom, 0px));
+    padding: 12px 12px calc(88px + env(safe-area-inset-bottom, 0px));
   }
 
   .app-main {
-    padding: 10px 12px 24px;
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px calc(86px + env(safe-area-inset-bottom, 0px));
     gap: 12px;
   }
 
@@ -2395,7 +2428,8 @@ body.is-overlay-scroll-locked {
   background: var(--surface-muted);
   color: var(--text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.78rem;
+  font-size: 16px;
+  font-size: max(16px, 1rem);
   line-height: 1.4;
   resize: vertical;
   box-sizing: border-box;
@@ -2695,7 +2729,9 @@ body.is-overlay-scroll-locked {
   width: 100%;
   min-height: 68px;
   resize: vertical;
-  font: inherit;
+  font-family: inherit;
+  font-size: 16px;
+  font-size: max(16px, 1rem);
 }
 
 .translator-actions,
@@ -2863,6 +2899,7 @@ body.is-overlay-scroll-locked {
 }
 
 .yen-denom-cell {
+  min-width: 0;
   padding: 8px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
@@ -2876,12 +2913,47 @@ body.is-overlay-scroll-locked {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-wrap: nowrap;
+  width: 100%;
+  min-width: 0;
+}
+
+.yen-denom-stepper .btn {
+  flex: 0 0 36px;
+  width: 36px;
+  min-width: 36px;
+  min-height: 44px;
+  padding: 0;
+  line-height: 1;
 }
 
 .yen-denom-stepper .input {
-  text-align: center;
-  padding: 6px 4px;
+  flex: 1 1 0;
+  width: 0;
   min-width: 0;
+  min-height: 44px;
+  text-align: center;
+  padding: 6px 2px;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.yen-denom-stepper .input::-webkit-outer-spin-button,
+.yen-denom-stepper .input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+@media (max-width: 420px) {
+  .yen-denom-cell {
+    padding: 6px;
+  }
+
+  .yen-denom-stepper .btn {
+    flex: 0 0 34px;
+    width: 34px;
+    min-width: 34px;
+  }
 }
 
 .yen-result-box {
@@ -4992,11 +5064,13 @@ summary:focus-visible,
 
 .nearby-zone-select {
   flex: 1 1 130px;
-  min-width: 120px;
+  min-width: 0;
   max-width: 100%;
+  text-overflow: ellipsis;
   padding-top: 6px;
   padding-bottom: 6px;
-  font-size: 0.84rem;
+  font-size: 16px;
+  font-size: max(16px, 1rem);
 }
 
 .nearby-criteria-strip {
@@ -7459,5 +7533,207 @@ html[data-font-scale='xlarge'] .settlement-transfer-box .input-row {
     background: rgba(255, 255, 255, 0.09);
     border-color: rgba(251, 191, 36, 0.42);
     color: #fef3c7;
+  }
+}
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  :root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-muted: #ffffff;
+    --border: #cbd5e1;
+    --text: #111827;
+    --text-muted: #374151;
+    --accent: #1f2937;
+    --accent-dark: #111827;
+    --accent-soft: #ffffff;
+    --matcha: #111827;
+    --matcha-dark: #111827;
+    --matcha-soft: #ffffff;
+    --danger: #111827;
+    --danger-soft: #ffffff;
+    --shadow-sm: none;
+    --shadow-md: none;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    -webkit-print-color-adjust: economy;
+    print-color-adjust: economy;
+  }
+
+  .app-shell {
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+  }
+
+  .app-main {
+    padding: 0 !important;
+    gap: 10px;
+  }
+
+  .app-header {
+    position: static !important;
+    padding: 8px 0 0 !important;
+    background: #ffffff !important;
+    border-top: 1px solid #cbd5e1 !important;
+  }
+
+  .top-nav,
+  .toast,
+  .action-check-pop,
+  .modal,
+  .sheet,
+  .phrase-overlay,
+  .inapp-browser-banner,
+  .async-status-bar,
+  .sync-bar,
+  .field-quick-bar,
+  .day-tabs,
+  .now-actions,
+  .spot-actions,
+  .spot-secondary-actions,
+  .spot-drag-handle,
+  .simple-day-route-bar .btn,
+  .simple-rain-panel,
+  .info-card-chevron,
+  .header-actions,
+  .boot-skeleton,
+  .schedule-hero-backdrop,
+  .schedule-hero-fade,
+  .magazine-media-scrim {
+    display: none !important;
+  }
+
+  .card,
+  .card-accordion,
+  .spot-card,
+  .spot-card.is-magazine,
+  .spot-card.is-compact-row,
+  .timeline .spot-card.is-now.is-magazine,
+  .spot-card.is-now.is-magazine,
+  .spot-card.is-done,
+  .spot-card.is-skipped,
+  .spot-card.is-overdue,
+  .spot-card.is-time-pulled,
+  .spot-card.is-time-pushed,
+  .nearby-reco-item.is-magazine,
+  .now-card,
+  .now-card.is-overdue,
+  .now-card.is-magazine:not(.is-overdue),
+  .now-next-preview,
+  .simple-day-route-bar,
+  .budget-hero-banner,
+  .schedule-top-summary,
+  .checklist-summary-card,
+  .sos-card,
+  .transit-pass-card,
+  .flight-card,
+  .onboarding-card,
+  .first-run-cta-bar,
+  .destination-banner,
+  .nearby-zone-alert-banner,
+  .quick-osaka-start-box,
+  .zone-fallback-thumb-card,
+  .metric-box,
+  .split-highlight,
+  .notice-banner,
+  .deadline-banner,
+  .day3-deadline-hero,
+  .sos-item,
+  .tel-chip,
+  .list-item {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #111827 !important;
+    border: 1px solid #cbd5e1 !important;
+    box-shadow: none !important;
+    opacity: 1 !important;
+  }
+
+  .schedule-hero-content,
+  .spot-card.is-compact-row .spot-name,
+  .spot-card.is-done .spot-name,
+  .now-card .now-name,
+  .budget-hero-amount {
+    color: #111827 !important;
+    text-shadow: none !important;
+  }
+
+  .spot-card.is-compact-row .spot-time,
+  .spot-card.is-compact-row .spot-summary-line,
+  .spot-card.is-compact-row .spot-area,
+  .muted,
+  .small.muted {
+    color: #374151 !important;
+  }
+
+  .badge,
+  .timeline-transit-pill {
+    background: #ffffff !important;
+    color: #111827 !important;
+    border: 1px solid #94a3b8 !important;
+    box-shadow: none !important;
+  }
+
+  .timeline-pin {
+    background: #ffffff !important;
+    color: #111827 !important;
+    border: 1.5px solid #111827 !important;
+    box-shadow: none !important;
+  }
+
+  .timeline-line {
+    background: none !important;
+    border-inline-start: 1.5px dashed #94a3b8 !important;
+    width: 0 !important;
+  }
+
+  .timeline-item,
+  .spot-card,
+  .spot-card.is-compact-row,
+  .now-card,
+  .card,
+  .sos-item {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .spot-card.is-compact-row .spot-name {
+    display: block !important;
+    -webkit-line-clamp: unset !important;
+    overflow: visible !important;
+  }
+
+  .spot-card.is-compact-row .spot-summary-line {
+    display: block !important;
+    -webkit-line-clamp: unset !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+
+  .spot-compact-thumb,
+  .spot-compact-thumb .magazine-card-media {
+    width: 48px;
+    height: 48px;
+    border: 1px solid #cbd5e1;
   }
 }

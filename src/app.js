@@ -41,6 +41,7 @@ import {
   buildKakaoFullScheduleText,
   buildPhotoGalleryState,
   buildPhraseAudioAssetUrl,
+  buildSafeTelHref,
   buildSyncKakaoInviteText,
   buildTaxiHotelCardData,
   buildTripSummaryReport,
@@ -2450,23 +2451,72 @@ function applySpotVisitTime(spotId, time) {
   restoreOverlayFocus('planb');
 }
 
+let pendingTabScrollRafId = null;
+
+function cancelPendingTabScrollRestore() {
+  if (pendingTabScrollRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(pendingTabScrollRafId);
+  }
+  pendingTabScrollRafId = null;
+}
+
+function clampWindowScrollY(rawY) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return 0;
+  const docHeight = Math.max(
+    document.documentElement?.scrollHeight || 0,
+    document.body?.scrollHeight || 0,
+  );
+  const maxScrollY = Math.max(0, docHeight - (window.innerHeight || 0));
+  const numY = Number(rawY);
+  if (!Number.isFinite(numY) || numY <= 0) return 0;
+  return Math.min(Math.round(numY), maxScrollY);
+}
+
+function scrollElementIntoViewSafe(el, { block = 'start', behavior } = {}) {
+  if (!el || typeof el.scrollIntoView !== 'function') return;
+  cancelPendingTabScrollRestore();
+  el.scrollIntoView({
+    behavior: behavior || (prefersReducedMotion() ? 'auto' : 'smooth'),
+    block,
+  });
+}
+
 function switchTab(nextTab, { syncHash = true } = {}) {
   if (!nextTab) return;
   stopAllSpeech();
-  if (typeof window !== 'undefined' && state.activeTab) {
-    tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+  cancelPendingTabScrollRestore();
+  const prevTab = state.activeTab;
+  if (nextTab === prevTab) {
+    tabScrollPositions[nextTab] = 0;
+    if (syncHash) {
+      syncHashToTab(nextTab);
+    }
+    if (typeof window !== 'undefined' && !overlayScrollLocked && getEffectiveWindowScrollY() > 0) {
+      window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    }
+    return;
   }
+  if (typeof window !== 'undefined' && prevTab) {
+    tabScrollPositions[prevTab] = getEffectiveWindowScrollY();
+  }
+  skipNextScrollRestore = true;
   if (syncHash) {
     syncHashToTab(nextTab);
   }
   commitState(setActiveTab(state, nextTab), '', { skipSyncPush: true });
-  if (typeof window !== 'undefined') {
-    const savedY = Number(tabScrollPositions[nextTab] || 0);
-    const restoreScroll = () => window.scrollTo({ top: savedY, behavior: 'auto' });
+  if (typeof window !== 'undefined' && !overlayScrollLocked) {
+    const savedRawY = Number(tabScrollPositions[nextTab] || 0);
+    const applyRestore = () => {
+      if (state.activeTab !== nextTab || overlayScrollLocked) return;
+      const clampedY = clampWindowScrollY(savedRawY);
+      window.scrollTo({ top: clampedY, behavior: 'auto' });
+    };
+    applyRestore();
     if (typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(restoreScroll);
-    } else {
-      restoreScroll();
+      pendingTabScrollRafId = window.requestAnimationFrame(() => {
+        pendingTabScrollRafId = null;
+        applyRestore();
+      });
     }
   }
 }
@@ -6045,7 +6095,7 @@ function renderYenWalletSection() {
         <strong class="small">${denom >= 1000 ? '💴' : '🪙'} ${formatJpy(denom)}</strong>
         <div class="yen-denom-stepper">
           <button type="button" class="btn btn-sm btn-ghost" data-action="yen-wallet-step" data-denom="${denom}" data-delta="-1" aria-label="${denom}엔 1개 줄이기">-</button>
-          <input type="number" class="input" min="0" max="999" step="1" value="${cnt}" data-yen-denom="${denom}" aria-label="${denom}엔 보유 개수" />
+          <input type="number" inputmode="numeric" class="input" min="0" max="999" step="1" value="${cnt}" data-yen-denom="${denom}" aria-label="${denom}엔 보유 개수" />
           <button type="button" class="btn btn-sm btn-ghost" data-action="yen-wallet-step" data-denom="${denom}" data-delta="1" aria-label="${denom}엔 1개 늘리기">+</button>
         </div>
       </div>
@@ -6103,7 +6153,7 @@ function renderYenWalletSection() {
       <div class="card-accordion-body">
         <div class="yen-wallet-grid">${denomCellsHtml}</div>
         <form class="input-row" data-form="yen-payment-calc" style="align-items:flex-end;">
-          <label class="field-label" style="flex:1;min-width:150px;">
+          <label class="field-label" style="flex:1 1 160px;min-width:0;max-width:100%;">
             결제할 금액 (JPY)
             <input type="number" name="targetJpy" class="input" min="1" step="1" placeholder="예: 680" value="${escapeHtml(yenPayTargetInput)}" required />
           </label>
@@ -8445,14 +8495,27 @@ function renderChecklistTab() {
   const qg = TRIP_DATA.quickGuide || { transit: [], emergency: [], essentials: [] };
   const transitHtml = (qg.transit || []).map((t) => `<div class="list-item"><span class="small">🚇 ${escapeHtml(t)}</span></div>`).join('');
   const emergencyHtml = (qg.emergency || [])
-    .map(
-      (em) => `
-      <a class="tel-chip" href="tel:${escapeHtml(em.number)}">
-        <span class="muted">${escapeHtml(em.label)}</span>
-        <strong>📞 ${escapeHtml(em.number)}</strong>
+    .map((em) => {
+      const label = sanitizeTaxiTextLine(em?.label);
+      const number = sanitizeTaxiTextLine(em?.number);
+      const telHref = buildSafeTelHref(number);
+      if (!label && !number) return '';
+      if (telHref && number) {
+        return `
+      <a class="tel-chip" href="${escapeHtml(telHref)}" aria-label="${escapeHtml(label || '긴급')} ${escapeHtml(number)} 전화 걸기">
+        <span class="muted">${escapeHtml(label || '긴급 연락처')}</span>
+        <strong>📞 ${escapeHtml(number)}</strong>
       </a>
-    `,
-    )
+    `;
+      }
+      return `
+      <div class="tel-chip" role="note">
+        <span class="muted">${escapeHtml(label || '긴급 연락처')}</span>
+        <strong>📋 ${escapeHtml(number || '번호 확인 필요')}</strong>
+      </div>
+    `;
+    })
+    .filter(Boolean)
     .join('');
   const essentialsHtml = (qg.essentials || []).map((e) => `<li>${escapeHtml(e)}</li>`).join('');
   const clProgress = computeChecklistProgress(TRIP_DATA, state);
@@ -8497,42 +8560,56 @@ function renderChecklistTab() {
   const ratePer100 = Math.round(Number(state.settings?.exchangeRate || 9.2) * 100);
   const sosContacts = getEmergencySosContacts(TRIP_DATA, state);
   const sosItemsHtml = sosContacts
-    .map(
-      (c) => `
+    .map((c) => {
+      const safeName = sanitizeTaxiTextLine(c.name) || '긴급 정보';
+      const safePhone = sanitizeTaxiTextLine(c.phone);
+      const safeTelHref = buildSafeTelHref(c.telHref || safePhone);
+      const jpAddr = sanitizeTaxiTextLine(c.jpAddress);
+      const koAddr = sanitizeTaxiTextLine(c.koAddress);
+      const showSubKoAddr = Boolean(jpAddr && koAddr && jpAddr.toLowerCase() !== koAddr.toLowerCase());
+      const missingHotelAddrHint =
+        c.id === 'sos-hotel' && !jpAddr && !koAddr
+          ? '<div class="small muted">숙소 일본어·영문 주소 미입력 (항공·숙소 탭에서 입력 가능)</div>'
+          : '';
+      const safeCopyText =
+        sanitizeTaxiMultilineText(c.copyText) ||
+        [safeName, jpAddr || koAddr, safePhone ? `TEL: ${safePhone}` : ''].filter(Boolean).join('\n');
+      const copyBtnLabel = jpAddr ? '일본어·영문 주소 복사' : safePhone ? '연락처 복사' : koAddr ? '주소 복사' : '연락처 복사';
+      return `
       <div class="sos-item" data-sos-id="${escapeHtml(c.id)}">
         <div class="sos-head">
           <div class="sos-title-wrap">
             <span class="badge badge-accent">${escapeHtml(c.category)}</span>
-            <strong>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</strong>
+            <strong>${escapeHtml(c.icon)} ${escapeHtml(safeName)}</strong>
           </div>
           ${c.phoneNote ? `<span class="small muted">${escapeHtml(c.phoneNote)}</span>` : ''}
         </div>
         ${
-          c.jpAddress
-            ? `<div class="sos-jp-addr" lang="ja">${escapeHtml(c.jpAddress)}</div>`
-            : c.koAddress
-              ? `<div class="small muted">${escapeHtml(c.koAddress)}</div>`
-              : ''
+          jpAddr
+            ? `<div class="sos-jp-addr" lang="ja">${escapeHtml(jpAddr)}</div>`
+            : koAddr
+              ? `<div class="small muted">${escapeHtml(koAddr)}</div>`
+              : missingHotelAddrHint
         }
-        ${c.jpAddress && c.koAddress ? `<div class="small muted">${escapeHtml(c.koAddress)}</div>` : ''}
+        ${showSubKoAddr ? `<div class="small muted">${escapeHtml(koAddr)}</div>` : ''}
         ${c.note ? `<div class="small muted">💡 ${escapeHtml(c.note)}</div>` : ''}
         <div class="sos-actions">
           ${
-            c.telHref
-              ? `<a class="btn btn-sm btn-primary sos-call-btn" href="${escapeHtml(c.telHref)}">📞 ${escapeHtml(c.phone)}</a>`
+            safeTelHref && safePhone
+              ? `<a class="btn btn-sm btn-primary sos-call-btn" href="${escapeHtml(safeTelHref)}" aria-label="${escapeHtml(safeName)} ${escapeHtml(safePhone)} 전화 걸기">📞 ${escapeHtml(safePhone)}</a>`
               : `<span class="badge badge-clinic">📋 예약 확인서 내 번호 확인</span>`
           }
           <button
             type="button"
             class="btn btn-sm btn-soft"
             data-action="copy-sos-text"
-            data-copy-text="${escapeHtml(c.copyText)}"
-            data-sos-name="${escapeHtml(c.name)}"
-          >📋 ${c.jpAddress ? '일본어 주소 복사' : '연락처 복사'}</button>
+            data-copy-text="${escapeHtml(safeCopyText)}"
+            data-sos-name="${escapeHtml(safeName)}"
+          >📋 ${escapeHtml(copyBtnLabel)}</button>
         </div>
       </div>
-    `,
-    )
+    `;
+    })
     .join('');
 
   return `
@@ -9572,6 +9649,103 @@ function ensurePhraseOverlayEl() {
   return overlayEl;
 }
 
+function sanitizeTaxiTextLine(raw) {
+  const cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/\(\s*\)|\[\s*\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || /^(?:undefined|null|nan)$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+function sanitizeTaxiMultilineText(raw) {
+  const lines = String(raw ?? '').split(/\r?\n/);
+  const seen = new Set();
+  const out = [];
+  for (const line of lines) {
+    const clean = sanitizeTaxiTextLine(line);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out.join('\n');
+}
+
+function buildSafeTaxiHotelOverlayPayload(activeData, currentState) {
+  const card = buildTaxiHotelCardData(activeData, currentState) || {};
+  const acc = currentState?.accommodation || {};
+  const rawName = sanitizeTaxiTextLine(acc.name);
+  const rawAddress = sanitizeTaxiTextLine(acc.address);
+  const rawArea = sanitizeTaxiTextLine(acc.area);
+  const hotelName =
+    sanitizeTaxiTextLine(card.hotelName) ||
+    rawName ||
+    (card.hasAccommodation ? '입력한 숙소' : '오사카 난바역 (숙소 미입력)');
+
+  const addressOnlyInput = Boolean(card.hasAccommodation && !rawName && (rawAddress || rawArea));
+  let jpDisplayText = addressOnlyInput
+    ? sanitizeTaxiMultilineText(['こちらの住所までお願いします。', rawAddress || rawArea].join('\n'))
+    : sanitizeTaxiMultilineText(card.jpDisplayText);
+  if (!jpDisplayText) {
+    jpDisplayText = '難波駅までお願いします。\n(Namba Station, Osaka)';
+  }
+
+  const jpLines = jpDisplayText.split('\n');
+  const hasAddressInfo =
+    !card.hasAccommodation ||
+    Boolean(rawAddress) ||
+    Boolean(rawArea) ||
+    jpLines.length >= 3 ||
+    /[周辺駅]/.test(jpDisplayText);
+
+  let note = sanitizeTaxiTextLine(card.note);
+  let showRegisterHotelBtn = !card.hasAccommodation;
+  let registerHotelBtnLabel = '🏨 내 숙소 등록하기';
+  if (!card.hasAccommodation) {
+    note = '항공·숙소 탭에서 숙소를 등록하면 내 호텔 주소로 자동 바뀝니다.';
+  } else if (!hasAddressInfo) {
+    note = '숙소 일본어·영문 주소가 비어 있습니다. 항공·숙소 탭에서 주소를 입력하면 기사님께 더 정확히 전달할 수 있습니다.';
+    showRegisterHotelBtn = true;
+    registerHotelBtnLabel = '🏨 숙소 주소 입력하기';
+  }
+
+  const copyText = sanitizeTaxiMultilineText(card.copyText) || jpDisplayText;
+  const speakText = addressOnlyInput
+    ? 'こちらの住所までお願いします。'
+    : sanitizeTaxiTextLine(card.speakText) || 'こちらのホテルまでお願いします。';
+  const rawMapUrl = String(card.mapUrl || '').trim();
+  const mapUrl = /^https?:\/\//i.test(rawMapUrl) ? rawMapUrl : '';
+  const subtitle = sanitizeTaxiTextLine(card.subtitle) || '택시 기사님께 이 화면을 그대로 보여주세요';
+
+  return {
+    isTaxiHotelCard: true,
+    category: '택시 기사님',
+    ko: addressOnlyInput ? '입력한 숙소 주소' : hotelName,
+    targetText: jpDisplayText,
+    speakText,
+    copyText,
+    sourceLabel: subtitle,
+    hidePronPrefix: true,
+    note,
+    lang: 'ja-JP',
+    phraseId: card.hasAccommodation ? 'phrase-taxi-hotel' : 'phrase-taxi-namba',
+    mapUrl,
+    mapMeta: {
+      name: hotelName,
+      address: rawAddress || rawArea,
+      mapQuery: rawAddress || hotelName,
+      area: rawArea,
+    },
+    showRegisterHotelBtn,
+    registerHotelBtnLabel,
+  };
+}
+
 function renderPhraseOverlay() {
   const overlayEl = ensurePhraseOverlayEl();
   if (!overlayEl) return;
@@ -9584,6 +9758,10 @@ function renderPhraseOverlay() {
     return;
   }
 
+  if (activeCustomOverlay?.isTaxiHotelCard) {
+    activeCustomOverlay = buildSafeTaxiHotelOverlayPayload(getActiveTripData(), state);
+  }
+
   const travelerCount = Number(state?.settings?.travelerCount || 3);
   const phrases = (TRIP_DATA.diningPhrases || [])
     .map((item) => formatDiningPhrase(item, travelerCount))
@@ -9594,18 +9772,30 @@ function renderPhraseOverlay() {
         id: 'custom-translate',
         category: activeCustomOverlay.category || '실시간 번역',
         ko: activeCustomOverlay.ko || '번역 결과',
-        jp: activeCustomOverlay.targetText || '',
+        jp: sanitizeTaxiMultilineText(activeCustomOverlay.targetText) || 'こちらのホテルまでお願いします。',
         pron: activeCustomOverlay.sourceLabel || '',
         note: activeCustomOverlay.note || '',
         lang: activeCustomOverlay.lang || 'ja-JP',
         phraseId: activeCustomOverlay.phraseId || '',
         mapUrl: activeCustomOverlay.mapUrl || '',
+        mapMeta: activeCustomOverlay.mapMeta || null,
         showRegisterHotelBtn: Boolean(activeCustomOverlay.showRegisterHotelBtn),
+        registerHotelBtnLabel: activeCustomOverlay.registerHotelBtnLabel || '🏨 내 숙소 등록하기',
         hidePronPrefix: Boolean(activeCustomOverlay.hidePronPrefix),
         isCustom: true,
       }
     : activePreset
-      ? { ...activePreset, phraseId: activePreset.id, lang: 'ja-JP', mapUrl: '', showRegisterHotelBtn: false, hidePronPrefix: false, isCustom: false }
+      ? {
+          ...activePreset,
+          phraseId: activePreset.id,
+          lang: 'ja-JP',
+          mapUrl: '',
+          mapMeta: null,
+          showRegisterHotelBtn: false,
+          registerHotelBtnLabel: '',
+          hidePronPrefix: false,
+          isCustom: false,
+        }
       : null;
 
   if (!active) {
@@ -9648,12 +9838,12 @@ function renderPhraseOverlay() {
             <div class="phrase-overlay-extra-actions">
               ${
                 active.mapUrl
-                  ? `<a class="btn btn-sm btn-soft" href="${escapeHtml(active.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 숙소 지도</a>`
+                  ? `<a class="btn btn-sm btn-soft" href="${escapeHtml(active.mapUrl)}" ${renderMapLinkAttributes(active.mapMeta || { name: active.ko, address: active.copyText || '', mapQuery: active.ko })} target="_blank" rel="noopener noreferrer">📍 숙소 지도</a>`
                   : ''
               }
               ${
                 active.showRegisterHotelBtn
-                  ? '<button type="button" class="btn btn-sm btn-primary" data-action="go-flight-tab-from-overlay">🏨 내 숙소 등록하기</button>'
+                  ? `<button type="button" class="btn btn-sm btn-primary" data-action="go-flight-tab-from-overlay">${escapeHtml(active.registerHotelBtnLabel || '🏨 내 숙소 등록하기')}</button>`
                   : ''
               }
             </div>
@@ -10470,6 +10660,10 @@ function openNearbyRecoSection({ anchor = 'destination', spotId = null, zone = n
     stateChanged = true;
   }
   if (state.activeTab !== 'schedule') {
+    if (typeof window !== 'undefined' && state.activeTab) {
+      tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+    }
+    skipNextScrollRestore = true;
     state = setActiveTab(state, 'schedule');
     stateChanged = true;
   }
@@ -10484,9 +10678,7 @@ function openNearbyRecoSection({ anchor = 'destination', spotId = null, zone = n
       ? section.querySelector(`[data-nearby-item-id="${escapeSelectorValue(itemId)}"]`)
       : null;
     const scrollTarget = targetCard || section;
-    if (typeof scrollTarget.scrollIntoView === 'function') {
-      scrollTarget.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-    }
+    scrollElementIntoViewSafe(scrollTarget, { block: 'start' });
   }
 }
 
@@ -10520,6 +10712,10 @@ function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayI
     stateChanged = true;
   }
   if (state.activeTab !== 'schedule') {
+    if (typeof window !== 'undefined' && state.activeTab) {
+      tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+    }
+    skipNextScrollRestore = true;
     state = setActiveTab(state, 'schedule');
     stateChanged = true;
   }
@@ -10537,9 +10733,7 @@ function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayI
     renderArrivalConfirmModal();
     applySpotCompletionWithOptionalTime(spotId, getCurrentLocalMinutes());
     const completedCard = document.getElementById(`spot-card-${spotId}`);
-    if (completedCard && typeof completedCard.scrollIntoView === 'function') {
-      completedCard.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
-    }
+    scrollElementIntoViewSafe(completedCard, { block: 'start' });
     return;
   }
 
@@ -10551,9 +10745,7 @@ function handleArrivalNotificationAction({ action = 'confirm', spotId = '', dayI
     timelineDetails.open = true;
   }
   const spotCardEl = document.getElementById(`spot-card-${spotId}`);
-  if (spotCardEl && typeof spotCardEl.scrollIntoView === 'function') {
-    spotCardEl.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
-  }
+  scrollElementIntoViewSafe(spotCardEl, { block: 'start' });
 
   const view = resolveSpotView(found.spot, state, targetDayId, activeData);
   openArrivalConfirmModal({
@@ -10973,7 +11165,7 @@ function openManualCopyFallbackModal(text, promptLabel = '') {
       </div>
       <div class="list-stack" style="gap:10px;">
         <div class="small muted">${escapeHtml(hintText)}</div>
-        <textarea readonly class="input" rows="8" style="width:100%;box-sizing:border-box;font-size:13px;line-height:1.45;resize:vertical;" data-manual-copy-textarea="true"></textarea>
+        <textarea readonly class="input" rows="8" style="width:100%;box-sizing:border-box;line-height:1.45;resize:vertical;" data-manual-copy-textarea="true"></textarea>
         <div class="inapp-browser-actions">
           <button type="button" class="btn btn-sm btn-primary" data-manual-copy-select="true">📋 전체 선택</button>
           ${inAppBrowserInfo.isKakaoTalk && externalOpenUrl ? `<a class="btn btn-sm btn-soft" href="${escapeHtml(externalOpenUrl)}" rel="noopener noreferrer">🌐 외부 브라우저로 열기</a>` : ''}
@@ -11597,6 +11789,10 @@ document.addEventListener('click', (event) => {
   if (action === 'open-locker-memos') {
     pendingOpenDetailsKeys.add('cl-locker');
     if (state.activeTab !== 'checklist') {
+      if (typeof window !== 'undefined' && state.activeTab) {
+        tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+      }
+      skipNextScrollRestore = true;
       state = setActiveTab(state, 'checklist');
       profileStore.saveActiveState(state);
       render();
@@ -11604,9 +11800,7 @@ document.addEventListener('click', (event) => {
     const section = document.getElementById('locker-memos-section');
     if (section) {
       if ('open' in section) section.open = true;
-      if (typeof section.scrollIntoView === 'function') {
-        section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-      }
+      scrollElementIntoViewSafe(section, { block: 'start' });
     }
     return;
   }
@@ -12398,8 +12592,8 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'copy-sos-text') {
-    const copyText = actionEl.dataset.copyText || '';
-    const sosName = actionEl.dataset.sosName || '긴급 정보';
+    const copyText = sanitizeTaxiMultilineText(actionEl.dataset.copyText || '');
+    const sosName = sanitizeTaxiTextLine(actionEl.dataset.sosName || '') || '긴급 정보';
     if (!copyText) {
       showToast('복사할 주소·연락처 정보가 없습니다.');
       return;
@@ -12533,6 +12727,10 @@ document.addEventListener('click', (event) => {
   if (action === 'open-nearby-criteria-settings') {
     pendingOpenDetailsKeys.add('cl-nearby-criteria');
     if (state.activeTab !== 'checklist') {
+      if (typeof window !== 'undefined' && state.activeTab) {
+        tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+      }
+      skipNextScrollRestore = true;
       state = setActiveTab(state, 'checklist');
       profileStore.saveActiveState(state);
     }
@@ -12540,9 +12738,7 @@ document.addEventListener('click', (event) => {
     const card = document.getElementById('nearby-criteria-settings-card');
     if (card) {
       if ('open' in card) card.open = true;
-      if (typeof card.scrollIntoView === 'function') {
-        card.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-      }
+      scrollElementIntoViewSafe(card, { block: 'start' });
     }
     return;
   }
@@ -12875,6 +13071,10 @@ document.addEventListener('click', (event) => {
 
   if (action === 'focus-day-spot') {
     const { dayId, spotId } = actionEl.dataset;
+    if (typeof window !== 'undefined' && state.activeTab && state.activeTab !== 'schedule') {
+      tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+    }
+    cancelPendingTabScrollRestore();
     if (dayId !== recentTimeShiftDayId) {
       clearRecentTimeShifts();
     }
@@ -12886,10 +13086,12 @@ document.addEventListener('click', (event) => {
     collapsedSpotDetails.delete(spotId);
     skipNextScrollRestore = true;
     syncOverlayHistoryGuard();
+    syncHashToTab('schedule', dayId);
     commitState(setActiveDay(setActiveTab(state, 'schedule'), dayId), '', { skipSyncPush: true });
     const target = document.getElementById(`spot-card-${spotId}`);
     if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      scrollElementIntoViewSafe(target, { block: 'start' });
+      highlightJumpNowTarget(target);
     }
     return;
   }
@@ -13182,6 +13384,10 @@ document.addEventListener('click', (event) => {
   if (action === 'open-phrase-translator') {
     pendingOpenDetailsKeys.add('cl-phrase');
     if (state.activeTab !== 'checklist') {
+      if (typeof window !== 'undefined' && state.activeTab) {
+        tabScrollPositions[state.activeTab] = getEffectiveWindowScrollY();
+      }
+      skipNextScrollRestore = true;
       state = setActiveTab(state, 'checklist');
       profileStore.saveActiveState(state);
       render();
@@ -13189,9 +13395,7 @@ document.addEventListener('click', (event) => {
     const section = document.getElementById('phrase-translator-section');
     if (section) {
       if ('open' in section) section.open = true;
-      if (typeof section.scrollIntoView === 'function') {
-        section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-      }
+      scrollElementIntoViewSafe(section, { block: 'start' });
     }
     return;
   }
@@ -13283,8 +13487,11 @@ document.addEventListener('click', (event) => {
       const formatted = formatDiningPhrase(raw, travelerCount);
       textToCopy = formatted?.jp || '';
     }
+    textToCopy = sanitizeTaxiMultilineText(textToCopy);
     if (textToCopy) {
       copyWithFeedback(textToCopy, '문장을 클립보드에 복사했습니다!', '아래 문장을 복사해 사용하세요.');
+    } else {
+      showToast('복사할 주소나 문구가 없습니다.');
     }
     return;
   }
@@ -13448,9 +13655,7 @@ document.addEventListener('click', (event) => {
     const section = document.getElementById('nearby-reco-section');
     if (section) {
       if ('open' in section) section.open = true;
-      if (typeof section.scrollIntoView === 'function') {
-        section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-      }
+      scrollElementIntoViewSafe(section, { block: 'start' });
       return;
     }
     const activeData = getActiveTripData();
@@ -13467,24 +13672,8 @@ document.addEventListener('click', (event) => {
     stopAllSpeech();
     if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
     const activeData = getActiveTripData();
-    const card = buildTaxiHotelCardData(activeData, state);
     activePhraseId = null;
-    activeCustomOverlay = {
-      category: '택시 기사님',
-      ko: card.hotelName,
-      targetText: card.jpDisplayText,
-      speakText: card.speakText,
-      copyText: card.copyText,
-      sourceLabel: card.subtitle,
-      hidePronPrefix: true,
-      note: card.hasAccommodation
-        ? ''
-        : '항공·숙소 탭에서 숙소를 등록하면 내 호텔 주소로 자동 바뀝니다.',
-      lang: 'ja-JP',
-      phraseId: card.hasAccommodation ? 'phrase-taxi-hotel' : 'phrase-taxi-namba',
-      mapUrl: card.mapUrl,
-      showRegisterHotelBtn: !card.hasAccommodation,
-    };
+    activeCustomOverlay = buildSafeTaxiHotelOverlayPayload(activeData, state);
     renderPhraseOverlay();
     syncOverlayHistoryGuard();
     return;
@@ -13495,9 +13684,7 @@ document.addEventListener('click', (event) => {
     if (expDetails) {
       expDetails.open = true;
       pendingOpenDetailsKeys.add('budget-expenses');
-      if (typeof expDetails.scrollIntoView === 'function') {
-        expDetails.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-      }
+      scrollElementIntoViewSafe(expDetails, { block: 'start' });
     }
     const targetInput =
       document.querySelector('form[data-form="extra-expense"] input[name="label"]') ||
