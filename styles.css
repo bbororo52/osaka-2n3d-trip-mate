@@ -6620,3 +6620,166 @@ html[data-ui-mode='simple'] .summary-grid {
   border: 2px solid var(--accent);
   box-shadow: 0 0 0 4px rgba(94, 92, 230, 0.14), 0 8px 22px rgba(94, 92, 230, 0.22);
 }
+
+/* 지금 카드 바로 아래 다음 일정 미리보기 */
+.now-next-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.84rem;
+  text-align: left;
+  cursor: pointer;
+}
+.now-next-preview:hover {
+  border-color: var(--accent);
+  background: #ffffff;
+}
+.now-next-preview.is-final {
+  justify-content: center;
+  color: var(--muted);
+  font-weight: 600;
+  cursor: default;
+}
+.now-next-label {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(94, 92, 230, 0.12);
+  color: var(--accent);
+  font-size: 0.72rem;
+  font-weight: 800;
+}
+.now-next-time {
+  flex: none;
+  font-weight: 800;
+  color: var(--text);
+}
+.now-next-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.now-next-arrow {
+  flex: none;
+  font-size: 1.05rem;
+  color: var(--muted);
+}
+
+/* 여행 현장 1탭 도구 바 */
+.field-quick-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 10px 0 6px;
+}
+.field-quick-btn {
+  min-height: 52px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 4px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+}
+.field-quick-btn:hover {
+  border-color: var(--accent);
+}
+.field-quick-icon {
+  font-size: 1.15rem;
+  line-height: 1.1;
+}
+.field-quick-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 첫 화면 3초 빠른 시작 및 동행인 입력 접기 */
+.quick-osaka-start-box {
+  border: 1.5px solid rgba(94, 92, 230, 0.28);
+  background: linear-gradient(180deg, #f6f7ff 0%, #ffffff 100%);
+}
+.quick-start-zone-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.quick-start-zone-chip {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #ffffff;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.quick-start-zone-chip:has(input:checked) {
+  border-color: var(--accent);
+  background: rgba(94, 92, 230, 0.08);
+  color: var(--accent);
+}
+.wizard-pax-details {
+  margin-top: 6px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.7);
+}
+.wizard-pax-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+.wizard-pax-summary::-webkit-details-marker {
+  display: none;
+}
+.wizard-pax-body {
+  margin-top: 8px;
+}
+
+/* 예산 탭 1탭 빠른 지출 채우기 칩 & 큰 글씨 카드 보조 버튼 */
+.quick-expense-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.phrase-overlay-extra-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+}

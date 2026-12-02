@@ -24,6 +24,7 @@ import {
   applyParsedAccommodationBooking,
   applyParsedClinicBooking,
   applyParsedFlightBooking,
+  applyQuickOsakaStart,
   applyRecommendedAccommodation,
   applyRecommendedClinic,
   applyRouteGapFoodRecommendation,
@@ -40,6 +41,7 @@ import {
   buildPhotoGalleryState,
   buildPhraseAudioAssetUrl,
   buildSyncKakaoInviteText,
+  buildTaxiHotelCardData,
   buildTripSummaryReport,
   calculateDistanceMeters,
   calculateTaxFreeShopping,
@@ -120,6 +122,7 @@ import {
   resolveNearbyContext,
   getWizardDraftExtraPassengerCount,
   getNextSpotDepartureCountdown,
+  getNextSpotAfterNow,
   getNextTrainDepartures,
   getNowSpot,
   getOpenOverlayLayerCount,
@@ -3217,6 +3220,27 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
         <a class="btn btn-primary" href="${escapeHtml(resolved.mapUrl)}" ${renderMapLinkAttributes({ name: resolved.name, address: resolved.details?.address || '', mapQuery: resolved.mapQuery, area: resolved.area })} target="_blank" rel="noopener noreferrer">📍 지도</a>
         <button type="button" class="btn btn-soft" data-action="toggle-now-details" aria-expanded="${String(nowDetailsExpanded)}" aria-controls="now-more-panel">${nowDetailsExpanded ? '접기 ▲' : '자세히 ▾'}</button>
       </div>
+      ${(() => {
+        const nextSpot = getNextSpotAfterNow(activeData, state, nowInfo);
+        if (!nextSpot) {
+          return '<div class="now-next-preview is-final">🏁 이번 여행의 마지막 일정입니다</div>';
+        }
+        return `
+          <button
+            type="button"
+            class="now-next-preview"
+            data-action="focus-day-spot"
+            data-day-id="${escapeHtml(nextSpot.dayId)}"
+            data-spot-id="${escapeHtml(nextSpot.spotId)}"
+            aria-label="다음 일정 ${escapeHtml(nextSpot.effectiveTime)} ${escapeHtml(nextSpot.name)} 보기"
+          >
+            <span class="now-next-label">${escapeHtml(nextSpot.isSameDay ? '다음' : `${nextSpot.dayShortLabel} 첫`)}</span>
+            <span class="now-next-time">${escapeHtml(nextSpot.effectiveTime)}</span>
+            <span class="now-next-name">${escapeHtml(nextSpot.name)}</span>
+            <span class="now-next-arrow" aria-hidden="true">›</span>
+          </button>
+        `;
+      })()}
       <div class="now-more-panel ${nowDetailsExpanded ? '' : 'hidden'}" id="now-more-panel" aria-hidden="${String(!nowDetailsExpanded)}">
         <div class="now-more-meta">
           ${nowDayExec.currentSpotOrder ? `<span class="badge">${escapeHtml(dayShortLabel)} ${nowDayExec.currentSpotOrder}/${nowDayExec.activeTotal} (${escapeHtml(dayDateLabel)})</span>` : ''}
@@ -3234,6 +3258,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
         ${nowShiftBarHtml}
         <div class="now-more-footer">
           <button type="button" class="btn btn-sm btn-soft" data-action="focus-day-spot" data-day-id="${escapeHtml(dayId)}" data-spot-id="${escapeHtml(resolved.id)}">🗓️ 전체 일정에서 보기</button>
+          <button type="button" class="btn btn-sm btn-soft" data-action="open-planb" data-spot-id="${escapeHtml(resolved.id)}">⇄ 대안·수정</button>
           <button type="button" class="btn btn-sm btn-primary" data-action="copy-trip-summary-report">📋 여행 요약 리포트 복사</button>
           ${
             nowInfo.isManualNow
@@ -3242,6 +3267,29 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
           }
         </div>
       </div>
+    </section>
+  `;
+}
+
+function renderFieldQuickBarHtml() {
+  return `
+    <section class="field-quick-bar" aria-label="여행 현장 1탭 도구">
+      <button type="button" class="field-quick-btn" data-action="open-quick-phrase">
+        <span class="field-quick-icon" aria-hidden="true">🗣️</span>
+        <span class="field-quick-label">회화·음성</span>
+      </button>
+      <button type="button" class="field-quick-btn" data-action="jump-nearby-reco">
+        <span class="field-quick-icon" aria-hidden="true">🍽️</span>
+        <span class="field-quick-label">주변 맛집</span>
+      </button>
+      <button type="button" class="field-quick-btn" data-action="open-taxi-hotel-card">
+        <span class="field-quick-icon" aria-hidden="true">🚕</span>
+        <span class="field-quick-label">숙소·택시</span>
+      </button>
+      <button type="button" class="field-quick-btn" data-action="open-vjw-modal">
+        <span class="field-quick-icon" aria-hidden="true">🪪</span>
+        <span class="field-quick-label">VJW QR</span>
+      </button>
     </section>
   `;
 }
@@ -5049,7 +5097,57 @@ function renderQuickOnboardingCard(summaryData) {
 
     return `
       <section class="card flight-start-wizard first-run-cta-bar" data-section-key="flight-start-wizard" aria-label="첫 시작 항공기·숙소 입력 위저드">
-        <div class="input-row" style="justify-content:space-between;align-items:flex-start;gap:8px;">
+        <div class="wizard-step-box quick-osaka-start-box">
+          <div class="input-row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <h2 class="section-title" style="margin:0;">⚡ 3초 만에 오사카 2박 3일 바로 시작</h2>
+              <p class="small muted" style="margin:2px 0 0;">출발일과 숙소 동네만 고르면 바로 내 일정·주변 맛집·회화가 열립니다.</p>
+            </div>
+          </div>
+          <form class="list-stack" data-form="quick-osaka-start" style="margin-top:8px;">
+            <div class="form-grid">
+              <label class="field-label">
+                출발일 (2박 3일)
+                <input type="date" name="startDate" class="input" value="${escapeHtml(state.tripPeriod?.startDate || '2026-12-08')}" />
+              </label>
+              <label class="field-label">
+                인원
+                <select name="travelerCount" class="select">
+                  ${[1, 2, 3, 4, 5, 6]
+                    .map(
+                      (n) =>
+                        `<option value="${n}" ${Number(travelerGoal) === n ? 'selected' : ''}>${n}명</option>`,
+                    )
+                    .join('')}
+                </select>
+              </label>
+            </div>
+            <div>
+              <div class="field-label" style="margin-bottom:6px;">숙소 위치 (나중에 바꿔도 됩니다)</div>
+              <div class="quick-start-zone-grid" role="radiogroup" aria-label="오사카 숙소 권역 선택">
+                <label class="quick-start-zone-chip">
+                  <input type="radio" name="zone" value="namba" checked />
+                  <span>난바·도톤보리</span>
+                </label>
+                <label class="quick-start-zone-chip">
+                  <input type="radio" name="zone" value="umeda" />
+                  <span>우메다</span>
+                </label>
+                <label class="quick-start-zone-chip">
+                  <input type="radio" name="zone" value="shinsaibashi" />
+                  <span>신사이바시</span>
+                </label>
+                <label class="quick-start-zone-chip">
+                  <input type="radio" name="zone" value="tennoji" />
+                  <span>텐노지</span>
+                </label>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%;">✨ 내 2박 3일 일정 바로 시작</button>
+          </form>
+        </div>
+
+        <div class="input-row" style="justify-content:space-between;align-items:flex-start;gap:8px;margin-top:4px;">
           <div>
             <h2 class="section-title" style="margin:0;">✈️ 처음 시작: 항공권 입력부터</h2>
             <p class="small muted" style="margin:2px 0 0;">항공권 이미지를 여러 장 한 번에 불러오면 동시에 자동 인식합니다. 도착 공항·동행인·숙소를 바탕으로 일정이 자동 잡힙니다.</p>
@@ -5124,11 +5222,18 @@ function renderQuickOnboardingCard(summaryData) {
                 </div>
               </label>
             </div>
-            <div class="input-row" style="justify-content:space-between;align-items:center;margin-top:4px;">
-              <strong class="small">👥 동행인 전원 항공권 정보 (${rowCount}명)</strong>
-              <button type="button" class="btn btn-sm btn-ghost" data-action="add-wizard-passenger-row">+ 동행인 칸 추가</button>
-            </div>
-            <div class="list-stack">${paxRowsHtml}</div>
+            <details class="wizard-pax-details">
+              <summary class="wizard-pax-summary">
+                <span>👥 동행인 전원 항공권 정보 (선택 · ${rowCount}명)</span>
+                <span class="small muted">펼쳐서 입력 ▾</span>
+              </summary>
+              <div class="wizard-pax-body">
+                <div class="input-row" style="justify-content:flex-end;align-items:center;margin:4px 0;">
+                  <button type="button" class="btn btn-sm btn-ghost" data-action="add-wizard-passenger-row">+ 동행인 칸 추가</button>
+                </div>
+                <div class="list-stack">${paxRowsHtml}</div>
+              </div>
+            </details>
           </div>
 
           <div class="wizard-step-box">
@@ -5258,7 +5363,7 @@ function renderQuickOnboardingCard(summaryData) {
       ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
       ${(() => {
         const nowHtml = renderNowBanner(nowInfo, summary, activeData, nowMs);
-        return nowHtml ? `<h2 class="simple-section-title">📍 현재 일정</h2>${nowHtml}` : '';
+        return nowHtml ? `<h2 class="simple-section-title">📍 현재 일정</h2>${nowHtml}${renderFieldQuickBarHtml()}` : renderFieldQuickBarHtml();
       })()}
       ${renderSimpleTimelineHeadHtml(activeData)}
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
@@ -5280,6 +5385,7 @@ function renderQuickOnboardingCard(summaryData) {
     ${renderRainyModeBarAndPanelHtml(activeData, currentDay, summary)}
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
+    ${renderFieldQuickBarHtml()}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
     <details class="card card-accordion info-card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
       <summary class="card-accordion-summary info-card-summary">
@@ -6216,6 +6322,13 @@ function renderBudgetTab(summary) {
         </div>
       </summary>
       <div class="card-accordion-body">
+        <div class="quick-expense-chips" role="group" aria-label="1탭 빠른 지출 채우기">
+          <button type="button" class="btn btn-sm btn-ghost" data-action="prefill-quick-expense" data-category="식비·편의점·간식" data-label="편의점" data-amount="500">🏪 편의점 ¥500</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="prefill-quick-expense" data-category="식비·편의점·간식" data-label="간식·음료" data-amount="1000">🐙 간식 ¥1,000</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="prefill-quick-expense" data-category="식비·편의점·간식" data-label="식사" data-amount="3000">🍜 식사 ¥3,000</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="prefill-quick-expense" data-category="교통·ICOCA" data-label="전철·교통" data-amount="1000">🚇 교통 ¥1,000</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="prefill-quick-expense" data-category="쇼핑·기념품" data-label="쇼핑" data-amount="5500">🛍️ 쇼핑 ¥5,500</button>
+        </div>
         <datalist id="payer-name-list">${payerListOptions}</datalist>
         <form class="form-grid" data-form="extra-expense">
           <label class="field-label">
@@ -8931,10 +9044,12 @@ function renderPhraseOverlay() {
         pron: activeCustomOverlay.sourceLabel || '',
         note: activeCustomOverlay.note || '',
         lang: activeCustomOverlay.lang || 'ja-JP',
+        mapUrl: activeCustomOverlay.mapUrl || '',
+        showRegisterHotelBtn: Boolean(activeCustomOverlay.showRegisterHotelBtn),
         isCustom: true,
       }
     : activePreset
-      ? { ...activePreset, lang: 'ja-JP', isCustom: false }
+      ? { ...activePreset, lang: 'ja-JP', mapUrl: '', showRegisterHotelBtn: false, isCustom: false }
       : null;
 
   if (!active) {
@@ -8971,6 +9086,24 @@ function renderPhraseOverlay() {
         <button type="button" class="btn btn-sm btn-ghost" data-action="copy-overlay-text">📋 복사</button>
       </div>
       ${renderSpeechVoiceGenderBarHtml({ compact: true })}
+      ${
+        active.mapUrl || active.showRegisterHotelBtn
+          ? `
+            <div class="phrase-overlay-extra-actions">
+              ${
+                active.mapUrl
+                  ? `<a class="btn btn-sm btn-soft" href="${escapeHtml(active.mapUrl)}" target="_blank" rel="noopener noreferrer">📍 숙소 지도</a>`
+                  : ''
+              }
+              ${
+                active.showRegisterHotelBtn
+                  ? '<button type="button" class="btn btn-sm btn-primary" data-action="go-flight-tab-from-overlay">🏨 내 숙소 등록하기</button>'
+                  : ''
+              }
+            </div>
+          `
+          : ''
+      }
       ${active.pron ? `<div class="phrase-overlay-pron">${active.isCustom ? '원문' : '발음'}: ${escapeHtml(active.pron)}</div>` : ''}
       ${active.note ? `<p class="small muted" style="margin:0;text-align:center;">💡 ${escapeHtml(active.note)}</p>` : ''}
       ${chipsHtml ? `<div class="phrase-overlay-chips" role="group" aria-label="다른 회화 바로 전환">${chipsHtml}</div>` : ''}
@@ -12301,7 +12434,7 @@ document.addEventListener('click', (event) => {
   if (action === 'speak-overlay') {
     const rate = Number(actionEl.dataset.rate || 1.0);
     if (activeCustomOverlay) {
-      playSpeechFeedback(activeCustomOverlay.targetText, {
+      playSpeechFeedback(activeCustomOverlay.speakText || activeCustomOverlay.targetText, {
         lang: activeCustomOverlay.lang || 'ja-JP',
         rate,
       });
@@ -12355,7 +12488,7 @@ document.addEventListener('click', (event) => {
   if (action === 'copy-overlay-text') {
     let textToCopy = '';
     if (activeCustomOverlay) {
-      textToCopy = activeCustomOverlay.targetText || '';
+      textToCopy = activeCustomOverlay.copyText || activeCustomOverlay.targetText || '';
     } else if (activePhraseId) {
       const travelerCount = Number(state?.settings?.travelerCount || 3);
       const raw = (TRIP_DATA.diningPhrases || []).find((p) => p.id === activePhraseId);
@@ -12502,6 +12635,100 @@ document.addEventListener('click', (event) => {
     renderPhraseOverlay();
     updateJumpNowFab();
     syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'open-quick-phrase') {
+    if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
+    const activeData = getActiveTripData();
+    const nowInfo = getNowSpot(activeData, state);
+    const phrases = Array.isArray(TRIP_DATA.diningPhrases) ? TRIP_DATA.diningPhrases : [];
+    const targetPhrase = nowInfo?.resolved?.isFoodSpot
+      ? phrases.find((p) => p && p.id === 'phrase-party') || phrases[0]
+      : phrases[0];
+    activeCustomOverlay = null;
+    activePhraseId = targetPhrase?.id || 'phrase-party';
+    renderPhraseOverlay();
+    updateJumpNowFab();
+    syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'jump-nearby-reco') {
+    pendingOpenDetailsKeys.add('sched-nearby-reco');
+    const section = document.getElementById('nearby-reco-section');
+    if (section) {
+      if ('open' in section) section.open = true;
+      if (typeof section.scrollIntoView === 'function') {
+        section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+      }
+      return;
+    }
+    const activeData = getActiveTripData();
+    const dest = activeData?.destination || resolveTripDestination(state);
+    if (dest && dest.isOsaka === false) {
+      showToast('현재 설정된 여행지에서는 오사카 주변 추천이 표시되지 않습니다.');
+      return;
+    }
+    openNearbyRecoSection({ anchor: 'destination' });
+    return;
+  }
+
+  if (action === 'open-taxi-hotel-card') {
+    if (!activePhraseId && !activeCustomOverlay) captureOverlayOpener('phrase', actionEl);
+    const activeData = getActiveTripData();
+    const card = buildTaxiHotelCardData(activeData, state);
+    activePhraseId = null;
+    activeCustomOverlay = {
+      category: '택시 기사님 보여주기',
+      ko: card.hotelName,
+      targetText: card.jpDisplayText,
+      speakText: card.speakText,
+      copyText: card.copyText,
+      sourceLabel: card.subtitle,
+      note: card.hasAccommodation
+        ? '기사님께 화면을 보여주거나 음성 읽기를 눌러주세요.'
+        : '항공·숙소 탭에서 숙소를 등록하면 내 호텔 주소로 자동 바뀝니다.',
+      lang: 'ja-JP',
+      mapUrl: card.mapUrl,
+      showRegisterHotelBtn: !card.hasAccommodation,
+    };
+    renderPhraseOverlay();
+    updateJumpNowFab();
+    syncOverlayHistoryGuard();
+    return;
+  }
+
+  if (action === 'go-flight-tab-from-overlay') {
+    activePhraseId = null;
+    activeCustomOverlay = null;
+    stopAllSpeech();
+    renderPhraseOverlay();
+    updateJumpNowFab();
+    syncOverlayHistoryGuard();
+    switchTab('flight');
+    return;
+  }
+
+  if (action === 'prefill-quick-expense') {
+    const formEl =
+      actionEl.closest('.card-accordion-body')?.querySelector('form[data-form="extra-expense"]') ||
+      document.querySelector('form[data-form="extra-expense"]');
+    if (!formEl) return;
+    const category = actionEl.dataset.category || '식비·편의점·간식';
+    const label = actionEl.dataset.label || '';
+    const amount = actionEl.dataset.amount || '';
+    const catSelect = formEl.querySelector('select[name="category"]');
+    const labelInput = formEl.querySelector('input[name="label"]');
+    const amountInput = formEl.querySelector('input[name="amountJpy"]');
+    if (catSelect) catSelect.value = category;
+    if (labelInput) labelInput.value = label;
+    if (amountInput) {
+      amountInput.value = amount;
+      amountInput.dispatchEvent(new Event('input', { bubbles: true }));
+      amountInput.focus({ preventScroll: true });
+    }
+    showToast(`📝 ${label} ¥${Number(amount || 0).toLocaleString('ko-KR')} 채워 넣었습니다. + 지출 추가를 눌러 저장하세요.`);
     return;
   }
 
@@ -13395,6 +13622,26 @@ document.addEventListener('submit', (event) => {
       render();
       showToast('추출 가능한 예약 항목을 찾지 못했습니다.');
     }
+    return;
+  }
+
+  if (formType === 'quick-osaka-start') {
+    const startDate = String(formData.get('startDate') || '').trim();
+    const zone = String(formData.get('zone') || 'namba').trim();
+    const travelerCount = Number(formData.get('travelerCount'));
+    const nextState = applyQuickOsakaStart(
+      state,
+      {
+        startDate,
+        zone,
+        travelerCount: Number.isFinite(travelerCount) && travelerCount >= 1 ? travelerCount : null,
+      },
+      getActiveTripData(),
+    );
+    wizardPassengerExtraRows = 0;
+    keepFlightWizardOpen = false;
+    clearBookingFormDrafts(['wizard-flight-setup']);
+    commitState(nextState, '✨ 오사카 2박 3일 일정이 바로 준비되었습니다!');
     return;
   }
 

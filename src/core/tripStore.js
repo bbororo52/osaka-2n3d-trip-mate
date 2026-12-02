@@ -4147,6 +4147,41 @@ export function getNowSpot(tripData, state) {
   return null;
 }
 
+/** 현재 NOW 스팟 바로 다음에 예정된 미완료·미건너뜀 스팟 정보를 반환한다. */
+export function getNextSpotAfterNow(tripData, state, nowInfo) {
+  if (!nowInfo || !nowInfo.resolved) return null;
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const startDayIdx = days.findIndex((d) => d && d.id === nowInfo.dayId);
+  if (startDayIdx === -1) return null;
+
+  for (let dIdx = startDayIdx; dIdx < days.length; dIdx += 1) {
+    const day = days[dIdx];
+    if (!day) continue;
+    const evaluated = evaluateDaySchedule(day, state, tripData);
+    const spots = Array.isArray(evaluated?.spots) ? evaluated.spots : [];
+    const currentIdx = dIdx === startDayIdx ? spots.findIndex((s) => s && s.id === nowInfo.resolved.id) : -1;
+    const fromIdx = dIdx === startDayIdx ? (currentIdx >= 0 ? currentIdx + 1 : 0) : 0;
+
+    for (let sIdx = fromIdx; sIdx < spots.length; sIdx += 1) {
+      const sp = spots[sIdx];
+      if (!sp || sp.completed || sp.skipped) continue;
+      return {
+        dayId: day.id,
+        dayShortLabel: day.shortLabel || '',
+        dayDateLabel: day.dateLabel || '',
+        isSameDay: dIdx === startDayIdx,
+        spotId: sp.id,
+        name: sp.name || '',
+        effectiveTime: sp.effectiveTime || sp.time || '',
+        area: sp.area || '',
+        transitFromPrev: sp.transitFromPrev || '',
+        resolved: sp,
+      };
+    }
+  }
+  return null;
+}
+
 export function getDayExecutionSummary(day, state, tripData = null) {
   if (!day || typeof day !== 'object') {
     return {
@@ -8964,6 +8999,54 @@ export function getEmergencySosContacts(tripData, state) {
       note,
     };
   });
+}
+
+/** 택시 기사님 제시용 숙소 카드(일본어 주소·음성·복사·지도 링크)를 생성한다. */
+export function buildTaxiHotelCardData(tripData, state) {
+  const hasAcc = hasConfiguredAccommodation(state);
+  const acc = state?.accommodation || {};
+  const hotelContact = getEmergencySosContacts(tripData, state).find((c) => c && c.id === 'sos-hotel') || null;
+
+  if (!hasAcc) {
+    return {
+      hasAccommodation: false,
+      hotelName: '오사카 난바역 (숙소 미입력)',
+      jpDisplayText: '難波駅までお願いします。\n(Namba Station, Osaka)',
+      speakText: '難波駅までお願いします。',
+      copyText: '難波駅 (Namba Station, Osaka)',
+      mapUrl: buildGoogleMapsUrl('Namba Station Osaka'),
+      subtitle: '숙소를 등록하면 내 호텔 일본어 주소가 큰 글씨로 바로 표시됩니다.',
+    };
+  }
+
+  const hotelName = String(acc.name || hotelContact?.name || '숙소').trim();
+  const jpAddress = String(hotelContact?.jpAddress || acc.address || acc.area || '').trim();
+  const koAddress = String(acc.address || acc.area || '').trim();
+  const mapQuery = getAccommodationMapQuery(acc) || jpAddress || hotelName;
+  const mapUrl = mapQuery ? buildGoogleMapsUrl(mapQuery) : '';
+  const jpDisplayText = [
+    'こちらのホテルまでお願いします。',
+    hotelName,
+    jpAddress && jpAddress !== hotelName ? jpAddress : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const speakText = `こちらのホテルまでお願いします。${hotelName}`;
+  const copyText = [hotelName, jpAddress || koAddress, hotelContact?.phone ? `TEL: ${hotelContact.phone}` : '']
+    .filter(Boolean)
+    .join('\n');
+  const subtitle =
+    koAddress && koAddress !== jpAddress ? koAddress : '택시 기사님께 이 화면을 그대로 보여주세요';
+
+  return {
+    hasAccommodation: true,
+    hotelName,
+    jpDisplayText,
+    speakText,
+    copyText,
+    mapUrl,
+    subtitle,
+  };
 }
 
 export function computeTransitPassComparison(tripData, state) {
@@ -13954,4 +14037,34 @@ export function applyRouteGapFoodRecommendation(
 
 export function removeRouteGapFoodRecommendation(state, dayId, gapSpotId, baseDaySpots = null) {
   return removeCustomAddedSpot(state, dayId, gapSpotId, baseDaySpots);
+}
+
+const QUICK_OSAKA_ZONE_PRESETS = Object.freeze({
+  namba: { name: '난바·도톤보리 숙소', area: '난바', address: '난바 도톤보리 오사카', checkIn: '15:00', checkOut: '11:00' },
+  umeda: { name: '우메다 숙소', area: '우메다', address: '우메다 오사카', checkIn: '15:00', checkOut: '11:00' },
+  shinsaibashi: { name: '신사이바시 숙소', area: '신사이바시', address: '신사이바시 오사카', checkIn: '15:00', checkOut: '11:00' },
+  tennoji: { name: '텐노지 숙소', area: '텐노지', address: '텐노지 오사카', checkIn: '15:00', checkOut: '11:00' },
+});
+
+/** 출발일·인원·숙소 권역만으로 2박 3일 오사카 일정을 즉시 시작한다. */
+export function applyQuickOsakaStart(state, options = {}, _tripData = null) {
+  const rawStart = typeof options?.startDate === 'string' ? options.startDate.trim() : '';
+  const resolvedStart = isIsoDateString(rawStart) ? rawStart : '2026-12-08';
+  const resolvedEnd = addDaysToIsoDate(resolvedStart, 2);
+
+  let next = updateTripPeriod(state, { startDate: resolvedStart, endDate: resolvedEnd });
+  const rawCount = Number(options?.travelerCount);
+  if (Number.isFinite(rawCount) && rawCount >= 1 && rawCount <= 12) {
+    next = updateSettings(next, { travelerCount: Math.round(rawCount) });
+  }
+
+  if (!hasConfiguredAccommodation(next)) {
+    const zoneKey = typeof options?.zone === 'string' ? options.zone.trim().toLowerCase() : 'namba';
+    const preset = QUICK_OSAKA_ZONE_PRESETS[zoneKey] || QUICK_OSAKA_ZONE_PRESETS.namba;
+    next = updateAccommodation(next, preset);
+  }
+
+  next = dismissQuickGuide(next, true);
+  next = setActiveTab(next, 'schedule');
+  return setActiveDay(next, 'day1');
 }
