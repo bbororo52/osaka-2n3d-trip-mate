@@ -7745,8 +7745,24 @@ function renderSpeechVoiceGenderBarHtml({ compact = false } = {}) {
 }
 
 let activePhraseAudio = null;
+let activePhraseBlobUrl = '';
+let speechPlaybackSeq = 0;
+
+function revokeActivePhraseBlobUrl() {
+  if (!activePhraseBlobUrl) return;
+  const targetUrl = activePhraseBlobUrl;
+  activePhraseBlobUrl = '';
+  try {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(targetUrl);
+    }
+  } catch {
+    // ignore revoke error
+  }
+}
 
 function stopAllSpeech() {
+  speechPlaybackSeq += 1;
   stopSpeech(typeof window !== 'undefined' ? window.speechSynthesis : globalThis?.speechSynthesis);
   if (activePhraseAudio) {
     const prevAudio = activePhraseAudio;
@@ -7758,10 +7774,12 @@ function stopAllSpeech() {
       // ignore audio stop error
     }
   }
+  revokeActivePhraseBlobUrl();
 }
 
 function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', isPartyCount = false } = {}) {
   stopAllSpeech();
+  const playbackId = speechPlaybackSeq;
   const safeRate = Number.isFinite(Number(rate)) ? Math.max(0.5, Math.min(1.5, Number(rate))) : 1.0;
   const audioUrl =
     lang === 'ja-JP' && phraseId
@@ -7772,71 +7790,107 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
         })
       : '';
 
-  if (audioUrl && typeof Audio === 'function') {
-    let fellBack = false;
-    const fallbackToWebSpeech = () => {
-      if (fellBack) return;
-      fellBack = true;
-      const res = speakText(text, { lang, rate: safeRate, voiceGender: activeSpeechVoiceGender });
-      if (!res.ok) {
-        showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
-      }
-    };
+  let fellBack = false;
+  const fallbackToWebSpeech = () => {
+    if (fellBack || playbackId !== speechPlaybackSeq) return;
+    fellBack = true;
+    const res = speakText(text, { lang, rate: safeRate, voiceGender: activeSpeechVoiceGender });
+    if (!res.ok) {
+      showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
+    } else if (activeSpeechVoiceGender === 'male' && !res.matchedGender) {
+      showToast('기기 기본 음성으로 재생되어 목소리 성별이 다를 수 있습니다.');
+    }
+  };
 
-    try {
-      const audio = new Audio(audioUrl);
-      audio.preload = 'auto';
-      audio.defaultPlaybackRate = safeRate;
-      audio.playbackRate = safeRate;
-      if ('preservesPitch' in audio) audio.preservesPitch = true;
-      if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
-      activePhraseAudio = audio;
-      audio.addEventListener(
-        'loadedmetadata',
-        () => {
-          audio.playbackRate = safeRate;
-        },
-        { once: true },
-      );
-      audio.addEventListener(
-        'ended',
-        () => {
-          if (activePhraseAudio === audio) activePhraseAudio = null;
-        },
-        { once: true },
-      );
-      audio.addEventListener(
-        'error',
-        () => {
-          if (activePhraseAudio === audio) {
-            activePhraseAudio = null;
-            fallbackToWebSpeech();
-          }
-        },
-        { once: true },
-      );
-      const playPromise = typeof audio.play === 'function' ? audio.play() : null;
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch((err) => {
-          if (err?.name === 'AbortError') return;
-          if (activePhraseAudio === audio) {
-            activePhraseAudio = null;
-            fallbackToWebSpeech();
-          }
+  const tryPlayAudioUrl = (srcUrl, onAudioError) => {
+    const audio = new Audio(srcUrl);
+    audio.preload = 'auto';
+    audio.defaultPlaybackRate = safeRate;
+    audio.playbackRate = safeRate;
+    if ('preservesPitch' in audio) audio.preservesPitch = true;
+    if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+    activePhraseAudio = audio;
+    audio.addEventListener(
+      'loadedmetadata',
+      () => {
+        audio.playbackRate = safeRate;
+      },
+      { once: true },
+    );
+    audio.addEventListener(
+      'ended',
+      () => {
+        if (activePhraseAudio === audio) {
+          activePhraseAudio = null;
+          revokeActivePhraseBlobUrl();
+        }
+      },
+      { once: true },
+    );
+    audio.addEventListener(
+      'error',
+      () => {
+        if (activePhraseAudio === audio) {
+          activePhraseAudio = null;
+          onAudioError();
+        }
+      },
+      { once: true },
+    );
+    const playPromise = typeof audio.play === 'function' ? audio.play() : null;
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        if (err?.name === 'AbortError') return;
+        if (activePhraseAudio === audio) {
+          activePhraseAudio = null;
+          onAudioError();
+        }
+      });
+    }
+  };
+
+  const tryBlobFallback = () => {
+    if (playbackId !== speechPlaybackSeq) return;
+    if (
+      typeof fetch !== 'function' ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    ) {
+      fallbackToWebSpeech();
+      return;
+    }
+    fetch(audioUrl, { cache: 'no-store' })
+      .then((resp) => {
+        if (!resp.ok) throw new Error('Audio fetch failed');
+        return resp.blob();
+      })
+      .then((blob) => {
+        if (playbackId !== speechPlaybackSeq) return;
+        revokeActivePhraseBlobUrl();
+        const blobUrl = URL.createObjectURL(blob);
+        activePhraseBlobUrl = blobUrl;
+        tryPlayAudioUrl(blobUrl, () => {
+          revokeActivePhraseBlobUrl();
+          fallbackToWebSpeech();
         });
-      }
+      })
+      .catch(() => {
+        fallbackToWebSpeech();
+      });
+  };
+
+  if (audioUrl && typeof Audio === 'function') {
+    try {
+      tryPlayAudioUrl(audioUrl, tryBlobFallback);
       return true;
     } catch {
       activePhraseAudio = null;
+      revokeActivePhraseBlobUrl();
     }
   }
 
-  const res = speakText(text, { lang, rate: safeRate, voiceGender: activeSpeechVoiceGender });
-  if (!res.ok) {
-    showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
-    return false;
-  }
-  return true;
+  fallbackToWebSpeech();
+  return !fellBack;
 }
 
 async function runInAppTranslate() {
@@ -9105,12 +9159,13 @@ function renderPhraseOverlay() {
         pron: activeCustomOverlay.sourceLabel || '',
         note: activeCustomOverlay.note || '',
         lang: activeCustomOverlay.lang || 'ja-JP',
+        phraseId: activeCustomOverlay.phraseId || '',
         mapUrl: activeCustomOverlay.mapUrl || '',
         showRegisterHotelBtn: Boolean(activeCustomOverlay.showRegisterHotelBtn),
         isCustom: true,
       }
     : activePreset
-      ? { ...activePreset, lang: 'ja-JP', mapUrl: '', showRegisterHotelBtn: false, isCustom: false }
+      ? { ...activePreset, phraseId: activePreset.id, lang: 'ja-JP', mapUrl: '', showRegisterHotelBtn: false, isCustom: false }
       : null;
 
   if (!active) {
@@ -9146,7 +9201,7 @@ function renderPhraseOverlay() {
         <button type="button" class="btn btn-sm btn-ghost" data-action="stop-speech">⏹ 중지</button>
         <button type="button" class="btn btn-sm btn-ghost" data-action="copy-overlay-text">📋 복사</button>
       </div>
-      ${renderSpeechVoiceGenderBarHtml({ compact: true })}
+      ${!active.isCustom || active.phraseId ? renderSpeechVoiceGenderBarHtml({ compact: true }) : ''}
       ${
         active.mapUrl || active.showRegisterHotelBtn
           ? `
@@ -12524,6 +12579,7 @@ document.addEventListener('click', (event) => {
       playSpeechFeedback(activeCustomOverlay.speakText || activeCustomOverlay.targetText, {
         lang: activeCustomOverlay.lang || 'ja-JP',
         rate,
+        phraseId: activeCustomOverlay.phraseId || '',
       });
       return;
     }
@@ -12777,6 +12833,7 @@ document.addEventListener('click', (event) => {
         ? '기사님께 화면을 보여주거나 음성 읽기를 눌러주세요.'
         : '항공·숙소 탭에서 숙소를 등록하면 내 호텔 주소로 자동 바뀝니다.',
       lang: 'ja-JP',
+      phraseId: card.hasAccommodation ? 'phrase-taxi-hotel' : 'phrase-taxi-namba',
       mapUrl: card.mapUrl,
       showRegisterHotelBtn: !card.hasAccommodation,
     };

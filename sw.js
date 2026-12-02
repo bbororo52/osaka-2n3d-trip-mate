@@ -1,4 +1,4 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v35';
+const CACHE_NAME = 'osaka-trip-mate-static-v36';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -45,6 +45,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (request.headers?.has('range')) {
+    return;
+  }
+  if (url.pathname.includes('/audio/')) {
     return;
   }
 
