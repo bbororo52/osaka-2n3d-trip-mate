@@ -9471,7 +9471,7 @@ function renderImageViewerModal() {
   } else if (isVjw) {
     meta = state?.vjwQrMeta?.[vjwKey] || null;
     previewUrl = vjwPreviewUrls[vjwKey] || meta?.dataUrl || '';
-    title = vjwKey === 'customs' ? '🪪 VJW 세관신고 QR' : '🪪 VJW 입국심사 QR';
+    title = '🪪 VJW 입국·세관 통합 QR';
     currentPhotoIndex = 0;
     totalPhotoCount = 1;
     counterLabel = formatPhotoCounterLabel(0, 1);
@@ -9590,29 +9590,27 @@ function renderVjwQrModal() {
   }
   const wasHidden = vjwModalEl.classList.contains('hidden');
 
-  const slot = activeVjwSlot === 'customs' ? 'customs' : 'immigration';
+  const hasImmigration = Boolean(state?.vjwQrMeta?.immigration || vjwPreviewUrls.immigration);
+  const hasLegacyCustoms = Boolean(state?.vjwQrMeta?.customs || vjwPreviewUrls.customs);
+  const slot = !hasImmigration && hasLegacyCustoms ? 'customs' : 'immigration';
   const storageSlot = toVjwStorageSlot(slot);
   const meta = state?.vjwQrMeta?.[slot] || null;
   const previewUrl = vjwPreviewUrls[slot] || meta?.dataUrl || '';
-  const slotTitle = slot === 'customs' ? '세관신고 QR (노란/파란 QR)' : '입국심사 QR';
+  const slotTitle = '입국심사·세관 통합 QR';
   const metaDesc = meta
     ? [meta.fileName, formatAttachmentByteSize(meta.sizeBytes)].filter(Boolean).join(' · ')
     : '아직 등록된 QR 스크린샷이 없습니다.';
 
   vjwModalBodyEl.innerHTML = `
-    <div class="vjw-slot-tabs" role="tablist" aria-label="VJW QR 구분">
-      <button type="button" class="btn btn-sm ${slot === 'immigration' ? 'btn-primary' : 'btn-soft'}" data-action="select-vjw-slot" data-vjw-slot="immigration" role="tab" aria-selected="${String(slot === 'immigration')}">🛂 입국심사 QR</button>
-      <button type="button" class="btn btn-sm ${slot === 'customs' ? 'btn-primary' : 'btn-soft'}" data-action="select-vjw-slot" data-vjw-slot="customs" role="tab" aria-selected="${String(slot === 'customs')}">🛃 세관신고 QR</button>
-    </div>
     <div class="vjw-qr-stage ${previewUrl ? '' : 'is-empty'}">
       ${
         previewUrl
           ? `<img class="vjw-qr-preview-img" src="${escapeHtml(previewUrl)}" alt="${escapeHtml(slotTitle)}" data-action="open-image-viewer" data-slot="${escapeHtml(storageSlot)}" />`
           : `
-            <p class="small muted" style="margin:0;">Visit Japan Web에서 발급받은 <strong>${escapeHtml(slotTitle)}</strong> 캡처 이미지를 등록해 두면 공항에서 바로 열 수 있습니다.</p>
+            <p class="small muted" style="margin:0;">Visit Japan Web에서 발급받은 <strong>입국심사·세관 통합 QR</strong> 1장을 등록해 두면 공항에서 바로 크게 띄울 수 있습니다.</p>
             <label class="btn btn-sm btn-primary" style="cursor:pointer;">
               📷 지금 QR 스크린샷 등록
-              <input type="file" accept="image/*" data-vjw-input="${escapeHtml(slot)}" style="display:none;" />
+              <input type="file" accept="image/*" data-vjw-input="immigration" style="display:none;" />
             </label>
           `
       }
@@ -9625,7 +9623,7 @@ function renderVjwQrModal() {
             ? `
               <label class="btn btn-sm btn-primary" style="cursor:pointer;">
                 📷 QR 이미지 교체
-                <input type="file" accept="image/*" data-vjw-input="${escapeHtml(slot)}" style="display:none;" />
+                <input type="file" accept="image/*" data-vjw-input="immigration" style="display:none;" />
               </label>
             `
             : ''
@@ -9644,7 +9642,7 @@ function renderVjwQrModal() {
       <a class="btn btn-sm btn-soft" href="https://www.vjw.digital.go.jp/" target="_blank" rel="noopener noreferrer">🌐 VJW 공식 사이트</a>
     </div>
   `;
-  vjwModalEl.setAttribute('aria-label', `Visit Japan Web ${slotTitle} 보관함`);
+  vjwModalEl.setAttribute('aria-label', 'Visit Japan Web 통합 QR 보관함');
   vjwModalEl.classList.remove('hidden');
   vjwModalEl.setAttribute('aria-hidden', 'false');
   if (wasHidden) {
@@ -10928,19 +10926,19 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'remove-vjw-qr') {
-    const slot = actionEl.dataset.vjwSlot === 'customs' ? 'customs' : 'immigration';
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
-    clearVjwQrPreviewMemory(slot);
-    const storageSlot = toVjwStorageSlot(slot);
+    clearVjwQrPreviewMemory();
     let closedViewer = false;
-    if (imageViewerSlot === storageSlot) {
+    if (imageViewerSlot === 'vjw-immigration' || imageViewerSlot === 'vjw-customs') {
       imageViewerSlot = null;
       imageViewerZoomed = false;
       renderImageViewerModal();
       closedViewer = true;
     }
-    attachmentStore.remove(activeProfileId, storageSlot).catch(() => {});
-    commitState(clearVjwQrMeta(state, slot), 'VJW QR 이미지를 삭제했습니다.');
+    attachmentStore.remove(activeProfileId, 'vjw-immigration').catch(() => {});
+    attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
+    const clearedState = clearVjwQrMeta(clearVjwQrMeta(state, 'immigration'), 'customs');
+    commitState(clearedState, 'VJW QR 이미지를 삭제했습니다.');
     renderVjwQrModal();
     syncOverlayHistoryGuard();
     if (closedViewer) {
@@ -14211,18 +14209,21 @@ function updateExtraExpenseTaxFreeHint(formEl) {
 document.addEventListener('change', (event) => {
   const vjwSlot = event.target?.dataset?.vjwInput;
   if (VJW_SLOTS.includes(vjwSlot)) {
+    const targetSlot = 'immigration';
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
     compressImageFileToJpegBlob(file)
       .then(async ({ blob, width, height }) => {
-        const storageSlot = toVjwStorageSlot(vjwSlot);
+        const storageSlot = toVjwStorageSlot(targetSlot);
         await attachmentStore.set(activeProfileId, storageSlot, blob);
-        setVjwQrPreviewBlob(vjwSlot, blob);
+        attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
+        clearVjwQrPreviewMemory('customs');
+        setVjwQrPreviewBlob(targetSlot, blob);
         const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isVjwQr: true });
         const meta = {
-          fileName: file.name || `vjw-${vjwSlot}.jpg`,
+          fileName: file.name || 'vjw-qr.jpg',
           mimeType: blob.type || 'image/jpeg',
           sizeBytes: blob.size || 0,
           width,
@@ -14230,11 +14231,12 @@ document.addEventListener('change', (event) => {
           updatedAt: Date.now(),
           ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
         };
+        const nextState = clearVjwQrMeta(setVjwQrMeta(state, targetSlot, meta), 'customs');
         commitState(
-          setVjwQrMeta(state, vjwSlot, meta),
+          nextState,
           sharedDataUrl
-            ? '🪪 VJW QR 이미지를 저장하고 동행 방과 공유했습니다.'
-            : '🪪 VJW QR 이미지를 이 기기에 안전하게 저장했습니다.',
+            ? '🪪 VJW 통합 QR 이미지를 저장하고 동행 방과 공유했습니다.'
+            : '🪪 VJW 통합 QR 이미지를 이 기기에 안전하게 저장했습니다.',
         );
         renderVjwQrModal();
       })
