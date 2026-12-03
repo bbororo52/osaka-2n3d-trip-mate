@@ -1033,12 +1033,13 @@ function resolveSpotRouteToken(spot) {
 }
 
 const VALID_ROUTE_TRAVEL_MODES = new Set(['walking', 'transit', 'driving', 'bicycling']);
+const ROUTE_ORIGIN_MAX_METERS = 50000;
 
 export function buildDayRouteUrl(
   spots = [],
   {
     travelMode = 'walking',
-    originCoords = null,
+    originCoords: rawOriginCoords = null,
     includeSkipped = false,
     includeCompleted = true,
     maxWaypoints = 9,
@@ -1046,14 +1047,24 @@ export function buildDayRouteUrl(
 ) {
   if (!Array.isArray(spots) || spots.length === 0) return '';
 
+  // 공항 이동 구간(도착 카드, 출국 이동과 그 뒤)은 도보 경로가 없어 지도가 깨지므로 동선에서 뺀다.
+  // 빼고 나면 비는 경우에만 원래 목록을 쓴다.
+  const departureIdx = spots.findIndex((s) => s?.travelLeg === 'departure');
+  const inCitySpots = (departureIdx >= 0 ? spots.slice(0, departureIdx) : spots).filter(
+    (s) => s?.travelLeg !== 'arrival',
+  );
+  const routeSpots = inCitySpots.length > 0 ? inCitySpots : spots;
+
   const stops = [];
   let prevKey = '';
-  for (const spot of spots) {
+  let firstStopCoords = null;
+  for (const spot of routeSpots) {
     if (!spot || typeof spot !== 'object') continue;
     if (!includeSkipped && spot.skipped) continue;
     if (!includeCompleted && spot.completed) continue;
     const token = resolveSpotRouteToken(spot);
     if (!token) continue;
+    if (!firstStopCoords && isValidCoord(spot.coords)) firstStopCoords = spot.coords;
     const dedupeKey = token.toLowerCase().replace(/\s+/g, ' ').trim();
     if (dedupeKey === prevKey) continue;
     prevKey = dedupeKey;
@@ -1061,6 +1072,13 @@ export function buildDayRouteUrl(
   }
 
   if (stops.length === 0) return '';
+  // 폰이 한국 등 먼 곳에 있으면 현재 위치를 출발점으로 쓰지 않는다(도보 경로가 없어 지도가 깨진다).
+  // shortcut: 첫 스팟 좌표를 알 때만 판단한다. 좌표가 없으면 예전처럼 출발점을 쓴다.
+  const farFromRoute =
+    isValidCoord(rawOriginCoords) &&
+    firstStopCoords &&
+    calculateDistanceMeters(rawOriginCoords, firstStopCoords) > ROUTE_ORIGIN_MAX_METERS;
+  const originCoords = farFromRoute ? null : rawOriginCoords;
   if (stops.length === 1) {
     return buildGoogleMapsUrl(stops[0], originCoords);
   }
@@ -3372,7 +3390,7 @@ function buildNonOsakaDays(dest, state, resolvedDates, effectiveFlights) {
         category: '이동',
         costCategory: 'transit',
         isFoodSpot: false,
-        name: `${out.arrAirport} (${out.arrCode}) 도착 → ${startDestLabel}`,
+        name: `${out.arrAirport} (${out.arrCode}) 도착`,
         area: `${out.arrCode} → ${accArea}`,
         transitFromPrev: hasFlightInput
           ? `${out.airline}${out.flightNo ? ` ${out.flightNo}` : ''} 도착 (${arrivalTime}) · ${effectiveTransitHint}`
@@ -3687,7 +3705,7 @@ export function resolveEffectiveTripData(tripData, state) {
             return {
               ...spot,
               time: hasFlightInput ? effOutArrTime : spot.time,
-              name: `${effectiveFlights.outbound.arrAirport} (${effArrCode}) 도착 → ${startDestLabel}`,
+              name: `${effectiveFlights.outbound.arrAirport} (${effArrCode}) 도착`,
               area: `${effArrCode} → ${hasAcc ? dest.zoneLabel : osakaLeg.hub}`,
               transitFromPrev: `${flightIntroPrefix}${osakaLeg.hint}`,
               tip: `입국 수속 후 ${osakaLeg.label}로 ${startDestLabel} 방면 이동.`,
