@@ -290,6 +290,14 @@ const flightAttachmentBlobs = new Map();
 const vjwPreviewUrls = { immigration: '', customs: '' };
 const vjwBlobs = { immigration: null, customs: null };
 let vjwModalOpen = false;
+let lastVjwModalRenderSignature = '';
+let vjwFilePickerActiveUntilMs = 0;
+let vjwUploadSeq = 0;
+const handledVjwChangeEvents = new WeakSet();
+
+function isVjwFilePickerActive() {
+  return vjwFilePickerActiveUntilMs > Date.now();
+}
 let weatherUiState = { status: 'idle', liveData: null, forceRain: false, errorMessage: '' };
 const revealedLockerPins = new Set();
 let yenPayTargetInput = '';
@@ -949,7 +957,6 @@ function saveRoomCodeToBrowser(roomCode) {
 function applyRemoteSyncedState(remote, { isInitialConnect = false } = {}) {
   if (!remote || !remote.state) return { applied: false, protectedLocal: false };
   const prevAttachments = state?.bookingAttachments || {};
-  const prevVjw = state?.vjwQrMeta || {};
   const protectedLocal = Boolean(
     isInitialConnect && shouldProtectLocalBookingsFromEmptyRemote(state, remote.state, { isInitialConnect: true }),
   );
@@ -1016,25 +1023,6 @@ function applyRemoteSyncedState(remote, { isInitialConnect = false } = {}) {
       }
     }
   }
-  for (const vjwSlot of VJW_SLOTS) {
-    const prevMeta = prevVjw?.[vjwSlot] || null;
-    const nextMeta = state?.vjwQrMeta?.[vjwSlot] || null;
-    const changed =
-      Boolean(prevMeta) !== Boolean(nextMeta) ||
-      (prevMeta &&
-        nextMeta &&
-        (prevMeta.updatedAt !== nextMeta.updatedAt ||
-          prevMeta.fileName !== nextMeta.fileName ||
-          prevMeta.sizeBytes !== nextMeta.sizeBytes ||
-          prevMeta.dataUrl !== nextMeta.dataUrl));
-    if (changed) {
-      setVjwQrPreviewBlob(vjwSlot, null);
-      attachmentStore.remove(activeProfileId, toVjwStorageSlot(vjwSlot)).catch(() => {});
-      if (!nextMeta && imageViewerSlot === `vjw-${vjwSlot}`) {
-        imageViewerSlot = null;
-      }
-    }
-  }
   const saveResult = profileStore.saveActiveState(state);
   if (saveResult.profiles) {
     profileState = {
@@ -1043,12 +1031,6 @@ function applyRemoteSyncedState(remote, { isInitialConnect = false } = {}) {
     };
   }
   renderInBackground();
-  if (vjwModalOpen) {
-    renderVjwQrModal();
-  }
-  if (imageViewerSlot && imageViewerSlot.startsWith('vjw-')) {
-    renderImageViewerModal();
-  }
   showToast(
     protectedLocal
       ? '🛡️ 서버 방의 예약 정보가 비어 있어 이 기기의 항공권·예약 정보를 보호하고 동기화 방에 반영했습니다.'
@@ -1359,10 +1341,31 @@ function createLocalAttachmentStore() {
             db.createObjectStore(STORE_NAME);
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-        req.onblocked = () => resolve(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => {
+            dbPromise = null;
+          };
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {
+              // ignore close error
+            }
+            dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          dbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          dbPromise = null;
+          resolve(null);
+        };
       } catch {
+        dbPromise = null;
         resolve(null);
       }
     });
@@ -1377,13 +1380,26 @@ function createLocalAttachmentStore() {
         return memoryFallback.get(key) || null;
       }
       return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          resolve(val);
+        };
+        const timerId = setTimeout(() => finish(memoryFallback.get(key) || null), 4000);
         try {
           const tx = db.transaction(STORE_NAME, 'readonly');
           const req = tx.objectStore(STORE_NAME).get(key);
-          req.onsuccess = () => resolve(req.result || memoryFallback.get(key) || null);
-          req.onerror = () => resolve(memoryFallback.get(key) || null);
+          req.onsuccess = () => finish(req.result || memoryFallback.get(key) || null);
+          req.onerror = () => finish(memoryFallback.get(key) || null);
+          tx.onabort = () => {
+            dbPromise = null;
+            finish(memoryFallback.get(key) || null);
+          };
         } catch {
-          resolve(memoryFallback.get(key) || null);
+          dbPromise = null;
+          finish(memoryFallback.get(key) || null);
         }
       });
     },
@@ -1393,13 +1409,26 @@ function createLocalAttachmentStore() {
       const db = await openDb();
       if (!db) return { ok: true, usedMemoryFallback: true };
       return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          resolve(val);
+        };
+        const timerId = setTimeout(() => finish({ ok: true, usedMemoryFallback: true }), 4000);
         try {
           const tx = db.transaction(STORE_NAME, 'readwrite');
           tx.objectStore(STORE_NAME).put(blob, key);
-          tx.oncomplete = () => resolve({ ok: true, usedMemoryFallback: false });
-          tx.onerror = () => resolve({ ok: true, usedMemoryFallback: true });
+          tx.oncomplete = () => finish({ ok: true, usedMemoryFallback: false });
+          tx.onerror = () => finish({ ok: true, usedMemoryFallback: true });
+          tx.onabort = () => {
+            dbPromise = null;
+            finish({ ok: true, usedMemoryFallback: true });
+          };
         } catch {
-          resolve({ ok: true, usedMemoryFallback: true });
+          dbPromise = null;
+          finish({ ok: true, usedMemoryFallback: true });
         }
       });
     },
@@ -1409,13 +1438,26 @@ function createLocalAttachmentStore() {
       const db = await openDb();
       if (!db) return;
       await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          resolve();
+        };
+        const timerId = setTimeout(finish, 4000);
         try {
           const tx = db.transaction(STORE_NAME, 'readwrite');
           tx.objectStore(STORE_NAME).delete(key);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
+          tx.oncomplete = finish;
+          tx.onerror = finish;
+          tx.onabort = () => {
+            dbPromise = null;
+            finish();
+          };
         } catch {
-          resolve();
+          dbPromise = null;
+          finish();
         }
       });
     },
@@ -2333,7 +2375,7 @@ function renderProfileBar() {
         <div class="sync-status-wrap">
           <span class="sync-status-pill ${pillClass}">${escapeHtml(statusText)}</span>
           ${queueBadgeHtml}
-          <span class="small muted">방 ${escapeHtml(roomShort)} · 저장·복귀·수동 맞춤 시 동기화 (개인 준비물·지갑 제외 · VJW QR 공유)</span>
+          <span class="small muted">방 ${escapeHtml(roomShort)} · 저장·복귀·수동 맞춤 시 동기화 (개인 준비물·지갑 제외 · 입국 QR 각자 폰 전용)</span>
           ${syncUiState.message && syncUiState.status !== 'synced' ? `<span class="small muted">(${escapeHtml(syncUiState.message)})</span>` : ''}
         </div>
         <div class="sync-bar-actions">
@@ -10166,6 +10208,7 @@ function renderVjwQrModal() {
   if (!vjwModalEl || !vjwModalBodyEl) return;
   if (!vjwModalOpen) {
     vjwUploadErrorMessage = '';
+    lastVjwModalRenderSignature = '';
     vjwModalEl.classList.add('hidden');
     vjwModalEl.setAttribute('aria-hidden', 'true');
     syncOverlayScrollLock();
@@ -10179,6 +10222,23 @@ function renderVjwQrModal() {
   const storageSlot = toVjwStorageSlot(slot);
   const meta = state?.vjwQrMeta?.[slot] || null;
   const previewUrl = vjwPreviewUrls[slot] || meta?.dataUrl || '';
+  const nextSignature = JSON.stringify([
+    slot,
+    previewUrl,
+    meta?.fileName || '',
+    meta?.sizeBytes || 0,
+    meta?.updatedAt || 0,
+    vjwUploadErrorMessage,
+    Boolean(inAppBrowserInfo.isKakaoTalk),
+  ]);
+  if (!wasHidden && (nextSignature === lastVjwModalRenderSignature || isVjwFilePickerActive())) {
+    vjwModalEl.setAttribute('aria-label', 'Visit Japan Web 통합 QR 보관함');
+    vjwModalEl.classList.remove('hidden');
+    vjwModalEl.setAttribute('aria-hidden', 'false');
+    syncOverlayScrollLock();
+    return;
+  }
+
   const slotTitle = '입국심사·세관 통합 QR';
   const metaDesc = meta
     ? [meta.fileName, formatAttachmentByteSize(meta.sizeBytes)].filter(Boolean).join(' · ')
@@ -10214,6 +10274,7 @@ function renderVjwQrModal() {
           `
       }
       <div class="small muted vjw-qr-meta">${escapeHtml(metaDesc)}</div>
+      <div class="small muted">🔒 내 폰 전용 보관 · 동행 방에 공유되지 않으며 각자 본인 QR을 등록합니다.</div>
       ${vjwErrorHtml}
     </div>
     <div class="vjw-modal-actions">
@@ -10232,6 +10293,21 @@ function renderVjwQrModal() {
       <a class="btn btn-sm btn-soft ${meta || previewUrl ? '' : 'is-full'}" href="https://www.vjw.digital.go.jp/" target="_blank" rel="noopener noreferrer">🌐 VJW 공식 사이트</a>
     </div>
   `;
+  lastVjwModalRenderSignature = nextSignature;
+  for (const inputEl of vjwModalBodyEl.querySelectorAll('input[data-vjw-input]')) {
+    inputEl.addEventListener('click', () => {
+      vjwFilePickerActiveUntilMs = Date.now() + 120000;
+      try {
+        inputEl.value = '';
+      } catch {
+        // ignore WebView input reset failure
+      }
+    });
+    inputEl.addEventListener('change', (ev) => handleVjwQrFileInputChange(inputEl, ev));
+    inputEl.addEventListener('cancel', () => {
+      vjwFilePickerActiveUntilMs = 0;
+    });
+  }
   vjwModalEl.setAttribute('aria-label', 'Visit Japan Web 통합 QR 보관함');
   vjwModalEl.classList.remove('hidden');
   vjwModalEl.setAttribute('aria-hidden', 'false');
@@ -10973,7 +11049,7 @@ function captureInteractionAnchor(sourceEl) {
 
 // 글자를 입력하거나 길게 누르는 중에 화면을 다시 그리면 키보드가 내려가고 누르기가 끊긴다
 function isRenderUnsafeNow() {
-  if (activeDrag || rowPress) return true;
+  if (activeDrag || rowPress || isVjwFilePickerActive()) return true;
   const el = typeof document !== 'undefined' ? document.activeElement : null;
   if (!el) return false;
   if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
@@ -11630,6 +11706,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'open-vjw-modal') {
     if (!vjwModalOpen) captureOverlayOpener('vjw', actionEl);
+    lastVjwModalRenderSignature = '';
     vjwModalOpen = true;
     renderVjwQrModal();
     syncOverlayHistoryGuard();
@@ -11646,6 +11723,9 @@ document.addEventListener('click', (event) => {
 
   if (action === 'remove-vjw-qr') {
     const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+    vjwFilePickerActiveUntilMs = 0;
+    vjwUploadSeq += 1;
+    lastVjwModalRenderSignature = '';
     clearVjwQrPreviewMemory();
     let closedViewer = false;
     if (imageViewerSlot === 'vjw-immigration' || imageViewerSlot === 'vjw-customs') {
@@ -11658,7 +11738,7 @@ document.addEventListener('click', (event) => {
     attachmentStore.remove(activeProfileId, 'vjw-immigration').catch(() => {});
     attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
     const clearedState = clearVjwQrMeta(clearVjwQrMeta(state, 'immigration'), 'customs');
-    commitState(clearedState, 'VJW QR 이미지를 삭제했습니다.');
+    commitState(clearedState, '내 기기의 입국 QR 이미지를 삭제했습니다.', { skipSyncPush: true });
     renderVjwQrModal();
     syncOverlayHistoryGuard();
     if (closedViewer) {
@@ -14897,66 +14977,85 @@ function updateExtraExpenseTaxFreeHint(formEl) {
   hintEl.innerHTML = `<span class="small muted">🛂 면세 기준(¥5,000)까지 ${formatJpy(evalRes.remainingToThresholdJpy)} 더 구매 시 여권 제시로 면세 가능</span>`;
 }
 
+function handleVjwQrFileInputChange(inputEl, event = null) {
+  if (event && handledVjwChangeEvents.has(event)) return;
+  if (event) handledVjwChangeEvents.add(event);
+  const vjwSlot = inputEl?.dataset?.vjwInput;
+  if (!VJW_SLOTS.includes(vjwSlot)) return;
+  vjwFilePickerActiveUntilMs = 0;
+  const file = inputEl.files?.[0];
+  if (!file) return;
+  vjwUploadErrorMessage = '';
+  const uploadSeq = ++vjwUploadSeq;
+  attachmentHydrateToken += 1;
+  const metaEl = vjwModalBodyEl?.querySelector('.vjw-qr-meta');
+  if (metaEl) metaEl.textContent = '⏳ QR 이미지를 저장하는 중...';
+  const targetSlot = 'immigration';
+  const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
+  compressImageFileToJpegBlob(file)
+    .then(async ({ blob, width, height }) => {
+      if (uploadSeq !== vjwUploadSeq) return;
+      const storageSlot = toVjwStorageSlot(targetSlot);
+      clearVjwQrPreviewMemory('customs');
+      try {
+        setVjwQrPreviewBlob(targetSlot, blob);
+      } catch {
+        // ignore ObjectURL failure in restricted WebView
+      }
+      const saveRes = await attachmentStore.set(activeProfileId, storageSlot, blob);
+      attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
+      const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isVjwQr: true }).catch(() => '');
+      if (uploadSeq !== vjwUploadSeq) return;
+      const meta = {
+        fileName: file.name || 'vjw-qr.jpg',
+        mimeType: blob.type || 'image/jpeg',
+        sizeBytes: blob.size || 0,
+        width,
+        height,
+        updatedAt: Date.now(),
+        ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
+      };
+      const nextState = clearVjwQrMeta(setVjwQrMeta(state, targetSlot, meta), 'customs');
+      const usedMemoryOnly = Boolean(saveRes?.usedMemoryFallback && !sharedDataUrl);
+      if (usedMemoryOnly) {
+        inAppBannerDismissed = false;
+      }
+      lastVjwModalRenderSignature = '';
+      commitState(
+        nextState,
+        usedMemoryOnly
+          ? '⚠️ QR을 임시 메모리에만 표시했습니다. 인앱 브라우저에서는 창을 닫으면 사라질 수 있으니 외부 브라우저(크롬·사파리)에서 등록해 주세요.'
+          : '🪪 내 입국 QR 이미지를 이 기기에만 안전하게 저장했습니다. (동행 방 비공유)',
+        { skipSyncPush: true },
+      );
+      renderVjwQrModal();
+    })
+    .catch((err) => {
+      if (uploadSeq !== vjwUploadSeq) return;
+      const baseMsg = err instanceof Error && err.message ? err.message : 'QR 이미지 저장에 실패했습니다.';
+      if (inAppBrowserInfo.isKakaoTalk) {
+        inAppBannerDismissed = false;
+        vjwUploadErrorMessage = `${baseMsg} 카카오톡 인앱 브라우저에서 파일 업로드가 제한될 수 있으니 [외부 브라우저로 열기] 후 다시 등록해 주세요.`;
+      } else {
+        vjwUploadErrorMessage = baseMsg;
+      }
+      lastVjwModalRenderSignature = '';
+      showToast(vjwUploadErrorMessage);
+      renderVjwQrModal();
+    })
+    .finally(() => {
+      try {
+        inputEl.value = '';
+      } catch {
+        // ignore WebView input reset failure
+      }
+    });
+}
+
 document.addEventListener('change', (event) => {
   const vjwSlot = event.target?.dataset?.vjwInput;
   if (VJW_SLOTS.includes(vjwSlot)) {
-    const targetSlot = 'immigration';
-    const file = event.target.files?.[0];
-    try {
-      event.target.value = '';
-    } catch {
-      // ignore WebView input reset failure
-    }
-    if (!file) return;
-    vjwUploadErrorMessage = '';
-    const activeProfileId = profileState?.activeProfileId || DEFAULT_PROFILE_ID;
-    compressImageFileToJpegBlob(file)
-      .then(async ({ blob, width, height }) => {
-        const storageSlot = toVjwStorageSlot(targetSlot);
-        const saveRes = await attachmentStore.set(activeProfileId, storageSlot, blob);
-        attachmentStore.remove(activeProfileId, 'vjw-customs').catch(() => {});
-        clearVjwQrPreviewMemory('customs');
-        try {
-          setVjwQrPreviewBlob(targetSlot, blob);
-        } catch {
-          // ignore ObjectURL failure in restricted WebView
-        }
-        const sharedDataUrl = await createSyncAttachmentDataUrl(blob, { isVjwQr: true }).catch(() => '');
-        const meta = {
-          fileName: file.name || 'vjw-qr.jpg',
-          mimeType: blob.type || 'image/jpeg',
-          sizeBytes: blob.size || 0,
-          width,
-          height,
-          updatedAt: Date.now(),
-          ...(sharedDataUrl ? { dataUrl: sharedDataUrl } : {}),
-        };
-        const nextState = clearVjwQrMeta(setVjwQrMeta(state, targetSlot, meta), 'customs');
-        const usedMemoryOnly = Boolean(saveRes?.usedMemoryFallback && !sharedDataUrl);
-        if (usedMemoryOnly) {
-          inAppBannerDismissed = false;
-        }
-        commitState(
-          nextState,
-          usedMemoryOnly
-            ? '⚠️ QR을 임시 메모리에만 표시했습니다. 인앱 브라우저에서는 창을 닫으면 사라질 수 있으니 외부 브라우저(크롬·사파리)에서 등록해 주세요.'
-            : sharedDataUrl
-              ? '🪪 VJW 통합 QR 이미지를 저장하고 동행 방과 공유했습니다.'
-              : '🪪 VJW 통합 QR 이미지를 이 기기에 안전하게 저장했습니다.',
-        );
-        renderVjwQrModal();
-      })
-      .catch((err) => {
-        const baseMsg = err instanceof Error && err.message ? err.message : 'QR 이미지 저장에 실패했습니다.';
-        if (inAppBrowserInfo.isKakaoTalk) {
-          inAppBannerDismissed = false;
-          vjwUploadErrorMessage = `${baseMsg} 카카오톡 인앱 브라우저에서 파일 업로드가 제한될 수 있으니 [외부 브라우저로 열기] 후 다시 등록해 주세요.`;
-        } else {
-          vjwUploadErrorMessage = baseMsg;
-        }
-        showToast(vjwUploadErrorMessage);
-        renderVjwQrModal();
-      });
+    handleVjwQrFileInputChange(event.target, event);
     return;
   }
 
@@ -16204,6 +16303,7 @@ if (typeof window !== 'undefined') {
         activeDrag ||
         rowPress ||
         imageViewerSlot ||
+        vjwModalOpen ||
         pendingArrivalSpot ||
         pendingResetScope ||
         basicInfoSheetOpen ||
@@ -16258,6 +16358,9 @@ if (typeof window !== 'undefined') {
       if (document.visibilityState === 'visible') {
         // 백그라운드에 5초 이상 있다가 돌아오면 새로고침한다 (새 배포와 동행자 변경을 받기 위해).
         // 입력 중이거나 모달·카드 열람 중이거나 오프라인이면 건너뛴다. 탭·일차·스크롤은 복원한다.
+        if (vjwFilePickerActiveUntilMs > Date.now()) {
+          vjwFilePickerActiveUntilMs = Math.min(vjwFilePickerActiveUntilMs, Date.now() + 3000);
+        }
         const nowMs = Date.now();
         const awayMs = hiddenAtMs ? nowMs - hiddenAtMs : 0;
         hiddenAtMs = 0;
@@ -16302,6 +16405,9 @@ if (typeof window !== 'undefined') {
   });
 
   window.addEventListener('focus', () => {
+    if (vjwFilePickerActiveUntilMs > Date.now()) {
+      vjwFilePickerActiveUntilMs = Math.min(vjwFilePickerActiveUntilMs, Date.now() + 3000);
+    }
     if (typeof document !== 'undefined' && document.visibilityState === 'visible' && !activeDrag) {
       refreshNowAndCountdownOnResume({ nowMs: Date.now(), force: false });
     }

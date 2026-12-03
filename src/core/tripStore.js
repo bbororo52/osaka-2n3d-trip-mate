@@ -10701,6 +10701,7 @@ export function stripSensitiveForSync(state, tripData) {
     ...normalized,
     checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
     yenWallet: createEmptyYenWallet(),
+    vjwQrMeta: createEmptyVjwQrMeta(),
     showSensitive: false,
   };
 }
@@ -10719,8 +10720,7 @@ export function hasSharedBookingData(state) {
   if (
     getFlightAttachments(state).length > 0 ||
     Boolean(att?.accommodation) ||
-    Boolean(att?.clinic) ||
-    Boolean(state?.vjwQrMeta?.immigration || state?.vjwQrMeta?.customs)
+    Boolean(att?.clinic)
   ) {
     return true;
   }
@@ -10752,6 +10752,7 @@ export function mergeRemoteSyncState(
       ...localChecked.filter((id) => personalIds.has(id)),
     ],
     yenWallet: sanitizeYenWallet(localState?.yenWallet),
+    vjwQrMeta: sanitizeVjwQrMeta(localState?.vjwQrMeta),
     showSensitive: Boolean(localState?.showSensitive),
     activeTab: localState?.activeTab || normalizedRemote.activeTab,
     activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,

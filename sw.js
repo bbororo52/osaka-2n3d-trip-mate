@@ -1,4 +1,4 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v42';
+const CACHE_NAME = 'osaka-trip-mate-static-v43';
 const NETWORK_TIMEOUT_MS = 3500;
 const PRECACHE_ASSETS = [
   './',
