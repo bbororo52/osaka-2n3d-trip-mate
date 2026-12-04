@@ -136,7 +136,7 @@ function sanitizeTripPeriod(rawPeriod) {
   const startRaw = typeof rawPeriod?.startDate === 'string' ? rawPeriod.startDate.trim() : '';
   const endRaw = typeof rawPeriod?.endDate === 'string' ? rawPeriod.endDate.trim() : '';
   const startDate = isIsoDateString(startRaw) ? startRaw : '';
-  let endDate = isIsoDateString(endRaw) ? endRaw : '';
+  let endDate = startDate && isIsoDateString(endRaw) ? endRaw : '';
   if (startDate && (!endDate || endDate < startDate)) {
     endDate = addDaysToIsoDate(startDate, 2);
   }
@@ -343,6 +343,10 @@ export function sanitizeFlightBooking(raw) {
     (arrInfo && arrInfo.country === 'JP' ? arrInfo.destinationKey : '') ||
     (['osaka', 'tokyo', 'fukuoka', 'sapporo', 'okinawa', 'nagoya'].includes(rawDestKey) ? rawDestKey : '');
   const cleanText = (v, maxLen = 40) => (typeof v === 'string' ? v.trim().slice(0, maxLen) : '');
+  const cleanOutboundDate = isIsoDateString(raw.outboundDate) ? raw.outboundDate.trim() : '';
+  const rawInboundDate = isIsoDateString(raw.inboundDate) ? raw.inboundDate.trim() : '';
+  const cleanInboundDate =
+    rawInboundDate && (!cleanOutboundDate || rawInboundDate >= cleanOutboundDate) ? rawInboundDate : '';
   return {
     airline: cleanText(raw.airline, 40),
     outboundFlightNo: cleanText(raw.outboundFlightNo, 20).toUpperCase().replace(/\s+/g, ' '),
@@ -351,10 +355,10 @@ export function sanitizeFlightBooking(raw) {
     arrAirport,
     depCity: cleanText(raw.depCity, 24) || depInfo?.cityLabel || '',
     arrCity: cleanText(raw.arrCity, 24) || arrInfo?.cityLabel || '',
-    outboundDate: isIsoDateString(raw.outboundDate) ? raw.outboundDate.trim() : '',
+    outboundDate: cleanOutboundDate,
     outboundDepTime: sanitizeTimeHhMm(raw.outboundDepTime),
     outboundArrTime: sanitizeTimeHhMm(raw.outboundArrTime),
-    inboundDate: isIsoDateString(raw.inboundDate) ? raw.inboundDate.trim() : '',
+    inboundDate: cleanInboundDate,
     inboundDepTime: sanitizeTimeHhMm(raw.inboundDepTime),
     inboundArrTime: sanitizeTimeHhMm(raw.inboundArrTime),
     destinationKey,
@@ -773,6 +777,7 @@ export function createInitialState(tripData) {
     coursePreset: DEFAULT_COURSE_PRESET,
     onboardingDone: true,
     quickGuideDismissed: false,
+    dismissedReminderKeys: [],
     activeDayId: firstDayId,
     activeTab: 'schedule',
     manualNowSpotId: null,
@@ -893,13 +898,22 @@ const DEFAULT_ZONE_COORDS = {
   shinsekai: { lat: 34.6525, lng: 135.5063 },
 };
 
+function parseStrictCoordNumber(raw) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean' || typeof raw === 'object') {
+    return null;
+  }
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
 function isValidCoord(coord) {
-  if (!coord || typeof coord !== 'object') return false;
-  const lat = Number(coord.lat);
-  const lng = Number(coord.lng);
+  if (!coord || typeof coord !== 'object' || Array.isArray(coord)) return false;
+  const lat = parseStrictCoordNumber(coord.lat);
+  const lng = parseStrictCoordNumber(coord.lng);
   return (
-    Number.isFinite(lat) &&
-    Number.isFinite(lng) &&
+    lat !== null &&
+    lng !== null &&
     Math.abs(lat) <= 90 &&
     Math.abs(lng) <= 180
   );
@@ -1108,14 +1122,20 @@ export function calculateDistanceMeters(coordA, coordB) {
 
   const dLat = toRad(lat2 - lat1);
   const dLng = toRad(lng2 - lng1);
-  const a =
+  const rawA =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(6371000 * c);
+  const clampedA = Math.min(1, Math.max(0, rawA));
+  const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(Math.max(0, 1 - clampedA)));
+  const meters = Math.round(6371000 * c);
+  return Number.isFinite(meters) && meters >= 0 ? meters : null;
 }
 
 export function formatDistanceLabel(meters) {
+  if (meters === null || meters === undefined || typeof meters === 'boolean' || typeof meters === 'object') {
+    return '';
+  }
+  if (typeof meters === 'string' && meters.trim() === '') return '';
   const num = Number(meters);
   if (!Number.isFinite(num) || num < 0) return '';
   const rounded = Math.round(num);
@@ -1930,26 +1950,31 @@ function adaptCheckinOptionsForBus(options) {
 
 // 앞 일정에서 이 일정까지의 이동(분)과 여유를 정한다. 이동 계산을 쓰지 않는 날이면 null이다.
 function resolvePlannedLeg(day, spot, prev, activeTransit) {
-  const baseBuffer = Number(day?.legBufferMin) || 0;
+  const rawBaseBuffer = Number(day?.legBufferMin);
+  const baseBuffer = Number.isFinite(rawBaseBuffer) && rawBaseBuffer > 0 ? rawBaseBuffer : 0;
   if (!baseBuffer || !prev || prev.id === 'd3-departure') return null;
-  const bufferMin =
+  const bufferMin = Math.max(
+    0,
     (spot.id === 'd2-clinic' ? TRAVEL_BUFFERS.clinic : baseBuffer) +
-    (prev.travelLeg === 'arrival' ? TRAVEL_BUFFERS.airportRide : 0);
+      (prev.travelLeg === 'arrival' ? TRAVEL_BUFFERS.airportRide : 0),
+  );
   if (spot.travelLeg === 'arrival') return null;
   if (prev.travelLeg === 'departure') return { min: 0, rideMin: 0, bufferMin: 0, label: '공항 도착 후 수속' };
   if (prev.travelLeg === 'arrival' && prev.transitMode === 'taxi' && spot.id === 'd1-checkin') {
-    const spare = TRAVEL_BUFFERS.airportRide;
+    const spare = Math.max(0, Number(TRAVEL_BUFFERS.airportRide) || 0);
     return { min: spare, rideMin: 0, bufferMin: spare, label: '택시로 숙소 앞 도착' };
   }
   if (spot.travelLeg === 'departure') {
     if (activeTransit?.mode === 'taxi') return { min: 0, rideMin: 0, bufferMin: 0, label: '짐을 찾은 곳에서 택시 승차' };
     const t = prev.id === 'd3-checkout' && !prev.hadPrevActive && !prev.bookingZoneChanged ? prev.transit : null;
     const est = estimateZoneTransit(prev.zone, spot.zone);
-    const rideMin = t ? t.durationMin : est.minutes;
-    return { min: rideMin + bufferMin, rideMin, bufferMin, label: t ? t.label : '출발역까지 이동' };
+    const rawRide = t ? Number(t.durationMin) : Number(est.minutes);
+    const rideMin = Number.isFinite(rawRide) && rawRide > 0 ? rawRide : 0;
+    return { min: Math.max(0, rideMin + bufferMin), rideMin, bufferMin, label: t ? t.label : '출발역까지 이동' };
   }
-  const rideMin = Number(activeTransit?.durationMin) || 5;
-  return { min: rideMin + bufferMin, rideMin, bufferMin, label: activeTransit?.label || '이동' };
+  const rawRide = Number(activeTransit?.durationMin);
+  const rideMin = Number.isFinite(rawRide) && rawRide > 0 ? rawRide : 5;
+  return { min: Math.max(0, rideMin + bufferMin), rideMin, bufferMin, label: activeTransit?.label || '이동' };
 }
 
 function formatLegText(leg) {
@@ -2655,6 +2680,8 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     legMin: leg ? leg.min : null,
     legSummary,
     hotelLegMin: scheduleOverride?.fromHotel && leg ? leg.min : null,
+    isHotelDeparture: Boolean(scheduleOverride?.isHotelDeparture),
+    isFinalDayHotelDeparture: Boolean(scheduleOverride?.isFinalDayHotelDeparture),
     isUserTime: Boolean(spot._userTime),
     transitOptions,
     activeTransit,
@@ -2700,6 +2727,152 @@ export function resolveSpotView(spot, state, dayId = null, tripData = null, sche
     reviewRating: review?.rating || 0,
     reviewComment: review?.comment || '',
   };
+}
+
+/** 숙소에서 외출하거나 체크아웃으로 숙소를 나서는 일정인지 판정한다. */
+export function isHotelDepartureSpot({ dayId = '', spot = null, prevActive = null, fromHotel = false } = {}) {
+  if (!spot) return false;
+  if (spot.id === 'd1-airport' || spot.travelLeg === 'arrival') return false;
+  if (spot.id === 'd1-checkin' || spot.flexTime === 'checkin') return false;
+  if (spot.id === 'd2-fridge-drop') return false;
+  if (spot.id === 'd3-checkout' || spot.flexTime === 'checkout') return true;
+  if (fromHotel) return true;
+  if (
+    prevActive &&
+    (prevActive.id === 'd1-checkin' ||
+      prevActive.id === 'd2-fridge-drop' ||
+      prevActive.flexTime === 'checkin')
+  ) {
+    return true;
+  }
+  if (!prevActive && dayId && dayId !== 'day1') return true;
+  return false;
+}
+
+/** 알림 배너 개별 닫기 키(`<spotId>:<kind>`)를 생성한다. */
+export function getSpotReminderDismissKey(resolvedSpot, reminder = null) {
+  if (!resolvedSpot || !resolvedSpot.id) return '';
+  const targetReminder = reminder || getSpotContextualReminder(resolvedSpot);
+  if (!targetReminder || !targetReminder.kind) return '';
+  return `${resolvedSpot.id}:${targetReminder.kind}`;
+}
+
+/** 해당 스팟 알림 배너가 로컬에서 닫힘 상태인지 확인한다. */
+export function isSpotReminderDismissed(state, resolvedSpot, reminder = null) {
+  if (!state || !Array.isArray(state.dismissedReminderKeys) || state.dismissedReminderKeys.length === 0) {
+    return false;
+  }
+  const key = getSpotReminderDismissKey(resolvedSpot, reminder);
+  if (!key) return false;
+  return state.dismissedReminderKeys.includes(key);
+}
+
+/** 숙소 출발 시점에 표시할 실물 여권·마지막 날 마운자로 챙기기 안내 문구를 반환한다. */
+export function getHotelDeparturePassportReminder(resolvedSpot, state = null) {
+  if (!resolvedSpot || !resolvedSpot.isHotelDeparture || resolvedSpot.completed || resolvedSpot.skipped) {
+    return null;
+  }
+  const isCheckout = resolvedSpot.id === 'd3-checkout' || resolvedSpot.flexTime === 'checkout';
+  const isFinal = Boolean(isCheckout || resolvedSpot.isFinalDayHotelDeparture);
+  if (state && isSpotReminderDismissed(state, resolvedSpot, { kind: isFinal ? 'final-day-checkout' : 'hotel-departure' })) {
+    return null;
+  }
+  if (isFinal) {
+    return {
+      icon: '🛂❄️',
+      isFinalDay: true,
+      badge: isCheckout ? '체크아웃 전 여권 · 마운자로 챙기기' : '마지막 날 출발 전 여권 · 마운자로 챙기기',
+      text: '객실 냉장고에 둔 마운자로(보냉백·아이스팩, 기내 가방 분리)·처방전과 실물 여권을 꼭 챙겨 나오세요.',
+    };
+  }
+  return {
+    icon: '🛂',
+    isFinalDay: false,
+    badge: '숙소 출발 전 여권 챙기기',
+    text: '외출 전 실물 여권을 챙기세요. 일본 외출 시 상시 휴대·면세 쇼핑에 필요합니다.',
+  };
+}
+
+/** 여행 구간별(공항 도착·체크인 냉장고·병원·냉장 보관·숙소 출발·출국) 핵심 현장 알림을 반환한다. */
+export function getSpotContextualReminder(resolvedSpot, state = null) {
+  if (!resolvedSpot || resolvedSpot.completed || resolvedSpot.skipped) {
+    return null;
+  }
+  const isCheckout = resolvedSpot.id === 'd3-checkout' || resolvedSpot.flexTime === 'checkout';
+  let reminder = null;
+  if (isCheckout || resolvedSpot.isFinalDayHotelDeparture) {
+    const base = getHotelDeparturePassportReminder(resolvedSpot);
+    if (base) {
+      reminder = {
+        ...base,
+        kind: 'final-day-checkout',
+        tone: 'final-day',
+      };
+    }
+  } else if (resolvedSpot.id === 'd2-clinic') {
+    reminder = {
+      kind: 'clinic-visit',
+      icon: '🏥',
+      tone: 'clinic',
+      isFinalDay: false,
+      badge: resolvedSpot.isHotelDeparture ? '병원 출발 · 여권·보냉백·처방전 챙기기' : '병원 방문 · 여권·보냉백·처방전 확인',
+      text: '접수용 실물 여권 원본·보냉백을 지참하고, 귀국 세관용 영문/일문 처방전·진료영수증 발급을 확인하세요.',
+    };
+  } else if (resolvedSpot.isHotelDeparture) {
+    const base = getHotelDeparturePassportReminder(resolvedSpot);
+    if (base) {
+      reminder = {
+        ...base,
+        kind: 'hotel-departure',
+        tone: 'passport',
+      };
+    }
+  } else if (resolvedSpot.id === 'd1-airport' || resolvedSpot.travelLeg === 'arrival') {
+    reminder = {
+      kind: 'airport-arrival',
+      icon: '🛬',
+      tone: 'transit',
+      isFinalDay: false,
+      badge: '공항 도착 · VJW QR·통신 확인',
+      text: '입국 심사 전 VJW QR을 미리 열고, 착륙 직후 eSIM·로밍 데이터 연결을 확인하세요.',
+    };
+  } else if (resolvedSpot.id === 'd1-checkin' || resolvedSpot.flexTime === 'checkin') {
+    reminder = {
+      kind: 'checkin-fridge',
+      icon: '❄️',
+      tone: 'fridge',
+      isFinalDay: false,
+      badge: '체크인 직후 · 냉장고 전원 확인',
+      text: '일본 호텔 객실 냉장고는 꺼져 있는 경우가 많으니, 입실 직후 전원 스위치(2~8°C)를 미리 켜두세요.',
+    };
+  } else if (resolvedSpot.id === 'd2-fridge-drop') {
+    reminder = {
+      kind: 'fridge-storage',
+      icon: '🧊',
+      tone: 'fridge',
+      isFinalDay: false,
+      badge: '냉장실(약) · 냉동실(아이스팩) 구분',
+      text: '마운자로 본체는 냉장실(2~8°C, 동결 금지)에 넣고, 아이스팩만 냉동실에 얼려 마지막 날 출국을 준비하세요.',
+    };
+  } else if (
+    resolvedSpot.id === 'd3-airport-move' ||
+    resolvedSpot.id === 'd3-departure' ||
+    resolvedSpot.travelLeg === 'departure'
+  ) {
+    reminder = {
+      kind: 'airport-departure',
+      icon: '✈️',
+      tone: 'final-day',
+      isFinalDay: true,
+      badge: '출국 전 · 마운자로 기내 분리·라커 확인',
+      text: '마운자로는 위탁 금지(기내 가방 분리)·처방전 지참, 코인라커 짐 회수와 면세 봉인품 미개봉을 확인하세요.',
+    };
+  }
+  if (!reminder) return null;
+  if (state && isSpotReminderDismissed(state, resolvedSpot, reminder)) {
+    return null;
+  }
+  return reminder;
 }
 
 const ZONE_INFERENCE_RULES = [
@@ -3901,10 +4074,16 @@ export function getOrderedDaySpots(day, state) {
 
 export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = null) {
   const dayId = day?.id || 'day1';
+  const tripDays = Array.isArray(tripData?.days) ? tripData.days : [];
+  const lastDayId = tripDays.length > 0 ? tripDays[tripDays.length - 1]?.id || 'day3' : 'day3';
+  const isLastDay = dayId === lastDayId;
   const dayIsoDate = resolveDayIsoDate(day, state, tripData);
   const offsetMin = clampOffsetMinutes(state?.dayTimeOffsets?.[dayId] || 0);
   const defaultAllSpots = getDayAllSpots(day, state);
   const orderedSpots = getOrderedDaySpots(day, state);
+  const hasActiveCheckoutSpot = orderedSpots.some(
+    (s) => s && (s.id === 'd3-checkout' || s.flexTime === 'checkout') && !state?.skippedSpotIds?.includes(s.id),
+  );
   const firstBaseSpotMin = Number.isFinite(checkoutTry?.startMin)
     ? checkoutTry.startMin
     : defaultAllSpots.length > 0
@@ -4031,6 +4210,7 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
         ...travelMark,
         zone: travelMark.endZone || c.activeZone,
         isFixedTime,
+        flexTime: spot.flexTime || '',
         bookingZoneChanged: Boolean(spot._bookingZoneChanged),
         hadPrevActive: Boolean(prevActive),
         customOrPlanBZoneChanged: Boolean((c.isPlanBApplied || c.isCustomEdited) && c.activeZone !== (spot.zone || '')),
@@ -4092,6 +4272,12 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
         nextTransit = formatTransitSummary(activeTransit);
       }
 
+      const fromHotel = Boolean(viewLeg && !leg);
+      const isHotelDeparture = isHotelDepartureSpot({ dayId, spot, prevActive, fromHotel });
+      const isCheckoutSpot = spot.id === 'd3-checkout' || spot.flexTime === 'checkout';
+      const isFinalDayHotelDeparture = Boolean(
+        isHotelDeparture && (isCheckoutSpot || (isLastDay && !hasActiveCheckoutSpot)),
+      );
       const view = resolveSpotView(spot, state, dayId, tripData, {
         autoMin: baseMin,
         transitFromPrev: nextTransit,
@@ -4099,7 +4285,9 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
         dayIsoDate,
         transitOptions,
         leg: viewLeg,
-        fromHotel: Boolean(viewLeg && !leg),
+        fromHotel,
+        isHotelDeparture,
+        isFinalDayHotelDeparture,
       });
       resolvedSpots.push(view);
       prevActive = {
@@ -4110,6 +4298,7 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
         ...travelMark,
         zone: travelMark.endZone || c.activeZone,
         isFixedTime: true,
+        flexTime: spot.flexTime || '',
         bookingZoneChanged: Boolean(spot._bookingZoneChanged),
         hadPrevActive: Boolean(prevActive),
         customOrPlanBZoneChanged: Boolean((c.isPlanBApplied || c.isCustomEdited) && c.activeZone !== (spot.zone || '')),
@@ -4255,6 +4444,12 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
     if (!anchorSeen && !prevActive) flexStartMin = autoMin;
     if (leg) nextTransit = `${prevActive.name} → ${formatLegText(leg)}`;
 
+    const fromHotel = Boolean(viewLeg && !leg);
+    const isHotelDeparture = isHotelDepartureSpot({ dayId, spot, prevActive, fromHotel });
+    const isCheckoutSpot = spot.id === 'd3-checkout' || spot.flexTime === 'checkout';
+    const isFinalDayHotelDeparture = Boolean(
+      isHotelDeparture && (isCheckoutSpot || (isLastDay && !hasActiveCheckoutSpot)),
+    );
     const view = resolveSpotView(spot, state, dayId, tripData, {
       autoMin,
       transitFromPrev: nextTransit,
@@ -4262,7 +4457,9 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
       dayIsoDate,
       transitOptions,
       leg: viewLeg,
-      fromHotel: Boolean(viewLeg && !leg),
+      fromHotel,
+      isHotelDeparture,
+      isFinalDayHotelDeparture,
     });
     // 공항에서 바로 숙소로 가면 여유를 뺀 숙소 도착 시각을 공항·숙소 카드에 함께 보여 준다.
     const airportView = leg && prevActive.travelLeg === 'arrival' && spot.id === 'd1-checkin' ? resolvedSpots[prevActive.resolvedIndex] : null;
@@ -4305,6 +4502,7 @@ export function evaluateDaySchedule(day, state, tripData = null, checkoutTry = n
       ...travelMark,
       zone: travelMark.endZone || c.activeZone,
       isFixedTime: false,
+      flexTime: spot.flexTime || '',
       bookingZoneChanged: Boolean(spot._bookingZoneChanged),
       hadPrevActive: Boolean(prevActive),
       customOrPlanBZoneChanged: Boolean((c.isPlanBApplied || c.isCustomEdited) && c.activeZone !== (spot.zone || '')),
@@ -4832,7 +5030,7 @@ export function findNearestSpots(
       if (!includeCompleted && resolved.completed) continue;
       const coords = resolved.coords || getSpotCoords(resolved, tripData);
       const distanceMeters = calculateDistanceMeters(userCoords, coords);
-      if (distanceMeters === null) continue;
+      if (distanceMeters === null || !Number.isFinite(distanceMeters) || distanceMeters < 0) continue;
       candidates.push({
         dayId: day.id,
         dayShortLabel: day.shortLabel || day.id,
@@ -4861,7 +5059,7 @@ export function detectArrivedSpot(
   if (!isValidCoord(userCoords)) return null;
   if (accuracyMeters !== null && accuracyMeters !== undefined) {
     const acc = Number(accuracyMeters);
-    if (!Number.isFinite(acc) || acc > maxAccuracyMeters) return null;
+    if (!Number.isFinite(acc) || acc < 0 || acc > maxAccuracyMeters) return null;
   }
   const maxRadius = Number(radiusMeters) > 0 ? Number(radiusMeters) : 120;
   const excludedSet = new Set(Array.isArray(excludedSpotIds) ? excludedSpotIds : Array.from(excludedSpotIds || []));
@@ -4876,7 +5074,7 @@ export function detectArrivedSpot(
       if (excludedSet.has(resolved.id)) continue;
       const coords = resolved.coords || getSpotCoords(resolved, tripData);
       const distanceMeters = calculateDistanceMeters(userCoords, coords);
-      if (distanceMeters === null || distanceMeters > maxRadius) continue;
+      if (distanceMeters === null || !Number.isFinite(distanceMeters) || distanceMeters < 0 || distanceMeters > maxRadius) continue;
       if (!best || distanceMeters < best.distanceMeters) {
         best = {
           dayId: day.id,
@@ -5487,7 +5685,77 @@ export function clearManualNowSpot(state) {
   };
 }
 
-export function reorderDaySpots(state, dayId, orderedSpotIds, daySpots = null) {
+function detectMovedSpotIds(prevOrder, normalized) {
+  const moved = new Set();
+  if (!Array.isArray(prevOrder) || !Array.isArray(normalized) || prevOrder.length !== normalized.length) {
+    return moved;
+  }
+  const n = prevOrder.length;
+  let firstDiff = -1;
+  for (let i = 0; i < n; i += 1) {
+    if (prevOrder[i] !== normalized[i]) {
+      firstDiff = i;
+      break;
+    }
+  }
+  if (firstDiff === -1) return moved;
+
+  // 단일 아이템 드래그(위/아래 이동)인지 먼저 판별
+  const candidateUp = normalized[firstDiff];
+  const upFromIdx = prevOrder.indexOf(candidateUp);
+  if (upFromIdx !== -1) {
+    const simUp = [...prevOrder];
+    simUp.splice(upFromIdx, 1);
+    simUp.splice(firstDiff, 0, candidateUp);
+    if (simUp.every((id, idx) => id === normalized[idx])) {
+      moved.add(candidateUp);
+      return moved;
+    }
+  }
+
+  const candidateDown = prevOrder[firstDiff];
+  const downToIdx = normalized.indexOf(candidateDown);
+  if (downToIdx !== -1) {
+    const simDown = [...prevOrder];
+    simDown.splice(firstDiff, 1);
+    simDown.splice(downToIdx, 0, candidateDown);
+    if (simDown.every((id, idx) => id === normalized[idx])) {
+      moved.add(candidateDown);
+      return moved;
+    }
+  }
+
+  // 복합 재배치인 경우 LCS에 포함되지 않은 ID를 이동 대상으로 간주
+  const dp = Array.from({ length: n + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i][j] =
+        prevOrder[i] === normalized[j]
+          ? 1 + dp[i + 1][j + 1]
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const common = new Set();
+  let i = 0;
+  let j = 0;
+  while (i < n && j < n) {
+    if (prevOrder[i] === normalized[j]) {
+      common.add(prevOrder[i]);
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+  for (const id of normalized) {
+    if (!common.has(id)) moved.add(id);
+  }
+  return moved;
+}
+
+export function reorderDaySpots(state, dayId, orderedSpotIds, daySpots = null, options = {}) {
   if (!dayId || !Array.isArray(orderedSpotIds)) return state;
   const validIds = Array.isArray(daySpots) ? new Set(daySpots.map((s) => s?.id).filter(Boolean)) : null;
 
@@ -5511,21 +5779,235 @@ export function reorderDaySpots(state, dayId, orderedSpotIds, daySpots = null) {
     }
   }
 
-  const nextOrders = { ...(state.daySpotOrders || {}) };
-  const matchesBase =
+  const spotById = new Map();
+  if (Array.isArray(daySpots)) {
+    for (const s of daySpots) {
+      if (s && s.id) spotById.set(s.id, s);
+    }
+  }
+
+  const existingDayOrder = Array.isArray(state.daySpotOrders?.[dayId]) ? state.daySpotOrders[dayId] : null;
+  let prevOrder = [];
+  if (existingDayOrder && existingDayOrder.length > 0) {
+    const prevSeen = new Set();
+    for (const id of existingDayOrder) {
+      if (typeof id !== 'string' || prevSeen.has(id)) continue;
+      if (validIds && !validIds.has(id)) continue;
+      prevSeen.add(id);
+      prevOrder.push(id);
+    }
+    if (Array.isArray(daySpots)) {
+      for (const s of daySpots) {
+        if (s && s.id && !prevSeen.has(s.id)) {
+          prevSeen.add(s.id);
+          prevOrder.push(s.id);
+        }
+      }
+    }
+  } else if (Array.isArray(daySpots)) {
+    prevOrder = daySpots.map((s) => s?.id).filter(Boolean);
+  }
+
+  const explicitMovedId =
+    typeof options?.movedSpotId === 'string' && options.movedSpotId.trim() ? options.movedSpotId.trim() : '';
+  const movedIds = explicitMovedId ? new Set([explicitMovedId]) : detectMovedSpotIds(prevOrder, normalized);
+
+  let visitTimesChanged = false;
+  let timeOffsetsChanged = false;
+  let customListChanged = false;
+  const nextVisitTimes = { ...(state.spotVisitTimes || {}) };
+  const nextTimeOffsets = { ...(state.spotTimeOffsets || {}) };
+  const nextCustomDayList = Array.isArray(state.customAddedSpots?.[dayId])
+    ? state.customAddedSpots[dayId].map((item) => (item ? { ...item } : item))
+    : null;
+
+  const getCustomIdx = (spotId) =>
+    nextCustomDayList ? nextCustomDayList.findIndex((item) => item && item.id === spotId) : -1;
+
+  const getManualTime = (spotId) => {
+    const visit = normalizeOptionalSpotTime(nextVisitTimes[spotId]);
+    if (visit) return visit;
+    const cIdx = getCustomIdx(spotId);
+    if (cIdx !== -1) {
+      const customTime = normalizeOptionalSpotTime(nextCustomDayList[cIdx].time);
+      if (customTime) return customTime;
+    }
+    return '';
+  };
+
+  const clearManualTime = (spotId) => {
+    const spot = spotById.get(spotId);
+    if (spot?.isFixedTime) return false;
+    let changed = false;
+    if (Object.prototype.hasOwnProperty.call(nextVisitTimes, spotId)) {
+      delete nextVisitTimes[spotId];
+      visitTimesChanged = true;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(nextTimeOffsets, spotId)) {
+      delete nextTimeOffsets[spotId];
+      timeOffsetsChanged = true;
+      changed = true;
+    }
+    const cIdx = getCustomIdx(spotId);
+    if (cIdx !== -1 && normalizeOptionalSpotTime(nextCustomDayList[cIdx].time)) {
+      nextCustomDayList[cIdx] = { ...nextCustomDayList[cIdx], time: '' };
+      customListChanged = true;
+      changed = true;
+    }
+    return changed;
+  };
+
+  const assignStartTime = (spotId, timeStr) => {
+    const spot = spotById.get(spotId);
+    if (!timeStr || spot?.isFixedTime) return;
+    if (Object.prototype.hasOwnProperty.call(nextVisitTimes, spotId)) {
+      delete nextVisitTimes[spotId];
+      visitTimesChanged = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(nextTimeOffsets, spotId)) {
+      delete nextTimeOffsets[spotId];
+      timeOffsetsChanged = true;
+    }
+    const cIdx = getCustomIdx(spotId);
+    if (cIdx !== -1) {
+      if (nextCustomDayList[cIdx].time !== timeStr) {
+        nextCustomDayList[cIdx] = { ...nextCustomDayList[cIdx], time: timeStr };
+        customListChanged = true;
+      }
+    } else if (nextVisitTimes[spotId] !== timeStr) {
+      nextVisitTimes[spotId] = timeStr;
+      visitTimesChanged = true;
+    }
+  };
+
+  // 커스텀 일정만 있는 날에서 맨 앞 일정이 바뀌면 기존 첫 일정의 시작 시각을 승계
+  const hasNonCustomTimedSpot =
     Array.isArray(daySpots) &&
-    daySpots.length === normalized.length &&
-    daySpots.every((s, idx) => s && s.id === normalized[idx]);
+    daySpots.some((s) => s && !s.isCustomAdded && (s.isFixedTime || Boolean(normalizeOptionalSpotTime(s.time))));
+  const prevFirstId = prevOrder[0] || '';
+  const newFirstId = normalized[0] || '';
+  const prevFirstSpot = spotById.get(prevFirstId);
+  const newFirstSpot = spotById.get(newFirstId);
+  let inheritedFirstTime = '';
+  if (
+    !hasNonCustomTimedSpot &&
+    prevFirstId &&
+    newFirstId &&
+    prevFirstId !== newFirstId &&
+    movedIds.has(newFirstId) &&
+    prevFirstSpot?.isCustomAdded &&
+    !prevFirstSpot?.isFixedTime &&
+    newFirstSpot?.isCustomAdded &&
+    !newFirstSpot?.isFixedTime
+  ) {
+    inheritedFirstTime = getManualTime(prevFirstId);
+  }
+
+  for (const movedId of movedIds) {
+    clearManualTime(movedId);
+  }
+
+  if (inheritedFirstTime) {
+    clearManualTime(prevFirstId);
+    assignStartTime(newFirstId, inheritedFirstTime);
+  }
+
+  const buildCandidateState = () => {
+    const nextOrders = { ...(state.daySpotOrders || {}) };
+    if (normalized.length === 0) {
+      delete nextOrders[dayId];
+    } else {
+      nextOrders[dayId] = normalized;
+    }
+    const candidate = {
+      ...state,
+      daySpotOrders: nextOrders,
+    };
+    if (visitTimesChanged) candidate.spotVisitTimes = nextVisitTimes;
+    if (timeOffsetsChanged) candidate.spotTimeOffsets = nextTimeOffsets;
+    if (customListChanged && nextCustomDayList) {
+      candidate.customAddedSpots = {
+        ...(state.customAddedSpots || {}),
+        [dayId]: nextCustomDayList,
+      };
+    }
+    return candidate;
+  };
+
+  let candidateState = buildCandidateState();
+
+  // 순서 변경으로 뒤따르는 고정 아님(_userTime) 스팟이 앞 일정과 충돌하면 연쇄 해제해 자동 재계산
+  if (options?.day && normalized.length > 0) {
+    for (let pass = 0; pass < normalized.length; pass += 1) {
+      const evaluated = evaluateDaySchedule(options.day, candidateState, options.tripData || null);
+      const spots = Array.isArray(evaluated?.spots) ? evaluated.spots : [];
+      let clearedAny = false;
+      for (let i = 0; i < spots.length; i += 1) {
+        const hasUserConflict =
+          Array.isArray(spots[i]?.warnings) && spots[i].warnings.some((w) => w?.type === 'user-time-conflict');
+        if (!hasUserConflict) continue;
+        for (let j = i + 1; j < spots.length; j += 1) {
+          if (spots[j]?.skipped) continue;
+          if (!spots[j]?.isFixedTime && clearManualTime(spots[j].id)) {
+            clearedAny = true;
+          }
+          break;
+        }
+        if (clearedAny) break;
+      }
+      if (!clearedAny) break;
+      candidateState = buildCandidateState();
+    }
+  } else if (Array.isArray(daySpots) && normalized.length > 0) {
+    let runningEndMin = null;
+    let prevZone = null;
+    let fallbackCleared = false;
+    for (const id of normalized) {
+      const spot = spotById.get(id);
+      if (!spot || spot.skipped) continue;
+      const transitMin = prevZone ? estimateZoneTransit(prevZone, spot.zone).minutes : 0;
+      const durMin = Math.max(0, Number(getSpotDuration(candidateState, id) || spot.durationMin || 0));
+      const manualStr = getManualTime(id);
+      const manualMin = manualStr ? parseTimeToMinutes(manualStr) : null;
+      let startMin = null;
+      if (runningEndMin !== null && manualMin !== null && !spot.isFixedTime && runningEndMin + transitMin > manualMin) {
+        if (clearManualTime(id)) fallbackCleared = true;
+        startMin = runningEndMin + transitMin;
+      } else if (manualMin !== null) {
+        startMin = manualMin;
+      } else if (runningEndMin !== null) {
+        startMin = runningEndMin + transitMin;
+      } else {
+        const baseStr = normalizeOptionalSpotTime(spot.time);
+        startMin = baseStr ? parseTimeToMinutes(baseStr) : null;
+      }
+      if (startMin !== null) {
+        runningEndMin = startMin + durMin;
+        prevZone = spot.zone;
+      }
+    }
+    if (fallbackCleared) {
+      candidateState = buildCandidateState();
+    }
+  }
+
+  const finalOrders = { ...(candidateState.daySpotOrders || {}) };
+  const compareSpots = options?.day ? getDayAllSpots(options.day, candidateState) : daySpots;
+  const matchesBase =
+    Array.isArray(compareSpots) &&
+    compareSpots.length === normalized.length &&
+    compareSpots.every((s, idx) => s && s.id === normalized[idx]);
 
   if (matchesBase || normalized.length === 0) {
-    delete nextOrders[dayId];
+    delete finalOrders[dayId];
   } else {
-    nextOrders[dayId] = normalized;
+    finalOrders[dayId] = normalized;
   }
 
   return {
-    ...state,
-    daySpotOrders: nextOrders,
+    ...candidateState,
+    daySpotOrders: finalOrders,
   };
 }
 
@@ -6347,6 +6829,39 @@ export function dismissQuickGuide(state, dismissed = true) {
   return {
     ...state,
     quickGuideDismissed: Boolean(dismissed),
+  };
+}
+
+function sanitizeDismissedReminderKeys(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+/** 스팟별 현장 알림 배너의 로컬 닫기 상태를 저장·해제한다. */
+export function dismissSpotReminder(state, reminderKey, dismissed = true) {
+  const cleanKey = typeof reminderKey === 'string' ? reminderKey.trim() : '';
+  if (!cleanKey) return state;
+  const current = Array.isArray(state?.dismissedReminderKeys) ? state.dismissedReminderKeys : [];
+  if (dismissed) {
+    if (current.includes(cleanKey)) return state;
+    return {
+      ...state,
+      dismissedReminderKeys: [...current, cleanKey],
+    };
+  }
+  if (!current.includes(cleanKey)) return state;
+  return {
+    ...state,
+    dismissedReminderKeys: current.filter((key) => key !== cleanKey),
   };
 }
 
@@ -8741,7 +9256,7 @@ function normalizeState(raw, tripData) {
 
   const extraExpenses = Array.isArray(raw.extraExpenses)
     ? raw.extraExpenses
-        .filter((item) => item && typeof item === 'object' && Number(item.amountJpy) > 0)
+        .filter((item) => item && typeof item === 'object' && Number.isFinite(Number(item.amountJpy)) && Number(item.amountJpy) > 0)
         .map((item, idx) => ({
           id: typeof item.id === 'string' && item.id ? item.id : `extra-restored-${idx}`,
           dayId: typeof item.dayId === 'string' && validDayIds.has(item.dayId) ? item.dayId : base.activeDayId,
@@ -8908,6 +9423,7 @@ function normalizeState(raw, tripData) {
     coursePreset,
     onboardingDone,
     quickGuideDismissed: Boolean(raw.quickGuideDismissed),
+    dismissedReminderKeys: sanitizeDismissedReminderKeys(raw.dismissedReminderKeys),
     activeDayId: typeof raw.activeDayId === 'string' && validDayIds.has(raw.activeDayId) ? raw.activeDayId : base.activeDayId,
     activeTab: typeof raw.activeTab === 'string' && VALID_TABS.has(raw.activeTab) ? raw.activeTab : base.activeTab,
     manualNowSpotId,
@@ -10720,6 +11236,7 @@ export function stripSensitiveForSync(state, tripData) {
     checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
     yenWallet: createEmptyYenWallet(),
     vjwQrMeta: createEmptyVjwQrMeta(),
+    dismissedReminderKeys: [],
     showSensitive: false,
   };
 }
@@ -10771,6 +11288,7 @@ export function mergeRemoteSyncState(
     ],
     yenWallet: sanitizeYenWallet(localState?.yenWallet),
     vjwQrMeta: sanitizeVjwQrMeta(localState?.vjwQrMeta),
+    dismissedReminderKeys: sanitizeDismissedReminderKeys(localState?.dismissedReminderKeys),
     showSensitive: Boolean(localState?.showSensitive),
     activeTab: localState?.activeTab || normalizedRemote.activeTab,
     activeDayId: localState?.activeDayId || normalizedRemote.activeDayId,
@@ -10846,6 +11364,8 @@ export function createTripSyncClient({
   onStatusChange = null,
   pollIntervalMs = 5000,
   debounceMs = 450,
+  requestTimeoutMs = 8000,
+  maxConsecutiveFailures = 3,
 } = {}) {
   const cleanRoom = sanitizeSyncRoomCode(roomCode);
   const myClientId =
@@ -10862,8 +11382,14 @@ export function createTripSyncClient({
   let pollTimer = null;
   let pushTimer = null;
   let destroyed = false;
+  let inFlightPull = null;
+  let inFlightPush = null;
+  let activeAbortController = null;
+  let consecutiveFailures = 0;
+  let autoRetryPaused = false;
 
   function setStatus(nextStatus, nextMessage = '') {
+    if (destroyed) return;
     status = nextStatus;
     message = nextMessage;
     onStatusChange?.(getStatusSnapshot());
@@ -10878,7 +11404,81 @@ export function createTripSyncClient({
       updatedAt,
       message,
       hasPending: Boolean(pendingState),
+      consecutiveFailures,
+      autoRetryPaused,
     };
+  }
+
+  function markSuccess() {
+    consecutiveFailures = 0;
+    autoRetryPaused = false;
+  }
+
+  function markFailure({ nonRetryable = false, fallbackMessage = '' } = {}) {
+    consecutiveFailures += 1;
+    const limit = Math.max(1, Number(maxConsecutiveFailures) || 3);
+    if (nonRetryable || consecutiveFailures >= limit) {
+      autoRetryPaused = true;
+      stopPolling();
+      if (pushTimer) {
+        clearTimeout(pushTimer);
+        pushTimer = null;
+      }
+      setStatus(
+        'error',
+        '서버 응답 오류로 자동 동기화를 멈췄습니다. 잠시 후 동기화 버튼을 눌러 다시 시도해 주세요.',
+      );
+      return;
+    }
+    setStatus('error', fallbackMessage);
+  }
+
+  async function fetchWithTimeout(url, options = {}) {
+    const timeoutMs = Math.max(0, Number(requestTimeoutMs) || 0);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) {
+      activeAbortController = controller;
+    }
+    let timeoutId = null;
+    let timedOut = false;
+    try {
+      const fetchPromise = fetchFn(url, {
+        ...options,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timeoutMs <= 0) {
+        return await fetchPromise;
+      }
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch {
+              // ignore abort error
+            }
+          }
+          const err = new Error('SYNC_REQUEST_TIMEOUT');
+          err.name = 'AbortError';
+          err.isSyncTimeout = true;
+          reject(err);
+        }, timeoutMs);
+      });
+      return await Promise.race([fetchPromise, timeoutPromise]);
+    } catch (err) {
+      if (timedOut && err && typeof err === 'object') {
+        err.isSyncTimeout = true;
+      }
+      throw err;
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+      }
+    }
   }
 
   async function parseJsonSafe(res) {
@@ -10892,9 +11492,18 @@ export function createTripSyncClient({
     }
   }
 
-  async function pull({ silent = false } = {}) {
-    if (destroyed || !cleanRoom) {
+  async function pull({ silent = false, manual = false } = {}) {
+    if (destroyed) {
+      return { ok: false, reason: 'destroyed' };
+    }
+    if (!cleanRoom) {
       return { ok: false, reason: 'invalid-room' };
+    }
+    if (manual) {
+      consecutiveFailures = 0;
+      autoRetryPaused = false;
+    } else if (autoRetryPaused) {
+      return { ok: false, reason: 'retry-paused' };
     }
     if (!getOnline()) {
       setStatus('offline', '오프라인 대기 중 · 연결 시 자동 동기화');
@@ -10904,73 +11513,124 @@ export function createTripSyncClient({
       setStatus('unsupported', '동기화 네트워크 기능을 사용할 수 없습니다.');
       return { ok: false, reason: 'unsupported' };
     }
+    if (inFlightPull) {
+      return inFlightPull;
+    }
 
     const emitSyncing = !silent || status !== 'synced';
     if (emitSyncing) {
       setStatus('syncing', '동기화 확인 중...');
     }
-    try {
-      const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
-      const res = await fetchFn(targetUrl, {
-        method: 'GET',
-        headers: { accept: 'application/json' },
-        cache: 'no-store',
-      });
-      const parsed = await parseJsonSafe(res);
-      if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
-        setStatus('unsupported', 'Cloudflare Workers 주소(또는 동기화 API 연결)에서 자동 동기화가 활성화됩니다.');
-        return { ok: false, reason: 'unsupported' };
-      }
 
-      const data = parsed.data;
-      if (res.status === 404 && data.reason === 'not-found') {
+    const runPull = async () => {
+      try {
+        const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
+        const res = await fetchWithTimeout(targetUrl, {
+          method: 'GET',
+          headers: { accept: 'application/json' },
+          cache: 'no-store',
+        });
+        if (destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
+        const parsed = await parseJsonSafe(res);
+        if (destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
+        if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+          autoRetryPaused = true;
+          stopPolling();
+          setStatus('unsupported', '현재 주소에서는 자동 동기화가 지원되지 않습니다. 공식 공유 링크로 열거나 JSON 백업을 이용해 주세요.');
+          return { ok: false, reason: 'unsupported' };
+        }
+
+        const data = parsed.data;
+        if (res.status === 404 && data.reason === 'not-found') {
+          markSuccess();
+          if (status !== 'synced' || message) {
+            setStatus('synced', '');
+          }
+          return { ok: true, empty: true, rev: stateRev };
+        }
+
+        if (!res.ok || !data.ok) {
+          const nonRetryable = res.status >= 400 && res.status < 500;
+          markFailure({
+            nonRetryable,
+            fallbackMessage:
+              data.message || '동행자 동기화 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.',
+          });
+          return { ok: false, reason: data.reason || 'http-error', status: res.status };
+        }
+
+        markSuccess();
+        const nextRev = Number(data.rev || 0);
+        if (nextRev > stateRev) {
+          stateRev = nextRev;
+          updatedAt = Number(data.updatedAt || Date.now());
+          const isSelf = Boolean(data.updatedBy && data.updatedBy === myClientId);
+          if (!isSelf && data.state) {
+            onRemoteState?.(data);
+          }
+        }
         if (status !== 'synced' || message) {
           setStatus('synced', '');
         }
-        return { ok: true, empty: true, rev: stateRev };
-      }
-
-      if (!res.ok || !data.ok) {
-        setStatus('error', data.message || '동기화 확인에 실패했습니다.');
-        return { ok: false, reason: data.reason || 'http-error', status: res.status };
-      }
-
-      const nextRev = Number(data.rev || 0);
-      if (nextRev > stateRev) {
-        stateRev = nextRev;
-        updatedAt = Number(data.updatedAt || Date.now());
-        const isSelf = Boolean(data.updatedBy && data.updatedBy === myClientId);
-        if (!isSelf && data.state) {
-          onRemoteState?.(data);
+        return {
+          ok: true,
+          rev: stateRev,
+          updatedAt,
+          updatedBy: data.updatedBy || '',
+        };
+      } catch (err) {
+        if (destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
+        if (!getOnline()) {
+          setStatus('offline', '오프라인 대기 중 · 연결 시 자동 동기화');
+          return { ok: false, reason: 'offline' };
+        }
+        const isTimeout = Boolean(err?.isSyncTimeout || err?.name === 'AbortError');
+        if (isTimeout) {
+          markFailure({
+            fallbackMessage: '동행자 동기화 요청 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.',
+          });
+          return { ok: false, reason: 'timeout' };
+        }
+        markFailure({
+          fallbackMessage: '동기화 서버 연결을 확인해 주세요.',
+        });
+        return { ok: false, reason: 'network-error' };
+      } finally {
+        if (inFlightPull === pullPromise) {
+          inFlightPull = null;
         }
       }
-      if (status !== 'synced' || message) {
-        setStatus('synced', '');
-      }
-      return {
-        ok: true,
-        rev: stateRev,
-        updatedAt,
-        updatedBy: data.updatedBy || '',
-      };
-    } catch {
-      if (!getOnline()) {
-        setStatus('offline', '오프라인 대기 중 · 연결 시 자동 동기화');
-        return { ok: false, reason: 'offline' };
-      }
-      setStatus('error', '동기화 서버 연결을 확인해 주세요.');
-      return { ok: false, reason: 'network-error' };
-    }
+    };
+
+    const pullPromise = runPull();
+    inFlightPull = pullPromise;
+    return pullPromise;
   }
 
-  async function push(stateObj, tripData = latestTripData, { force = false } = {}) {
-    if (destroyed || !cleanRoom) {
+  async function push(stateObj, tripData = latestTripData, { force = false, manual = false } = {}) {
+    if (destroyed) {
+      return { ok: false, reason: 'destroyed' };
+    }
+    if (!cleanRoom) {
       return { ok: false, reason: 'invalid-room' };
     }
     if (tripData) {
       latestTripData = tripData;
     }
     const payloadState = stripSensitiveForSync(stateObj, tripData || latestTripData);
+    if (manual) {
+      consecutiveFailures = 0;
+      autoRetryPaused = false;
+    } else if (autoRetryPaused) {
+      pendingState = payloadState;
+      return { ok: false, reason: 'retry-paused' };
+    }
     if (!getOnline()) {
       pendingState = payloadState;
       setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
@@ -10980,61 +11640,106 @@ export function createTripSyncClient({
       setStatus('unsupported', '동기화 네트워크 기능을 사용할 수 없습니다.');
       return { ok: false, reason: 'unsupported' };
     }
+    if (inFlightPush) {
+      pendingState = payloadState;
+      return inFlightPush;
+    }
 
     setStatus('syncing', '동행자와 동기화 중...');
-    try {
-      const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
-      const res = await fetchFn(targetUrl, {
-        method: 'PUT',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json',
-        },
-        body: JSON.stringify({
-          state: payloadState,
-          baseRev: stateRev,
-          clientId: myClientId,
-          force: Boolean(force),
-        }),
-      });
-      const parsed = await parseJsonSafe(res);
-      if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
-        setStatus('unsupported', 'Cloudflare Workers 주소(또는 동기화 API 연결)에서 자동 동기화가 활성화됩니다.');
-        return { ok: false, reason: 'unsupported' };
-      }
-
-      const data = parsed.data;
-      if (res.status === 409 && data.reason === 'conflict') {
-        stateRev = Number(data.rev || stateRev);
-        updatedAt = Number(data.updatedAt || Date.now());
-        pendingState = null;
-        if (data.state) {
-          onRemoteState?.(data);
+    const runPush = async () => {
+      try {
+        const targetUrl = `${endpoint}?room=${encodeURIComponent(cleanRoom)}`;
+        const res = await fetchWithTimeout(targetUrl, {
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify({
+            state: payloadState,
+            baseRev: stateRev,
+            clientId: myClientId,
+            force: Boolean(force),
+          }),
+        });
+        if (destroyed) {
+          return { ok: false, reason: 'destroyed' };
         }
-        setStatus('synced', '다른 동행자의 최신 변경을 먼저 반영했습니다.');
-        return { ok: false, reason: 'conflict', remote: data };
-      }
+        const parsed = await parseJsonSafe(res);
+        if (destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
+        if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+          autoRetryPaused = true;
+          stopPolling();
+          setStatus('unsupported', '현재 주소에서는 자동 동기화가 지원되지 않습니다. 공식 공유 링크로 열거나 JSON 백업을 이용해 주세요.');
+          return { ok: false, reason: 'unsupported' };
+        }
 
-      if (!res.ok || !data.ok) {
+        const data = parsed.data;
+        if (res.status === 409 && data.reason === 'conflict') {
+          markSuccess();
+          stateRev = Number(data.rev || stateRev);
+          updatedAt = Number(data.updatedAt || Date.now());
+          if (!pendingState || pendingState === payloadState) {
+            pendingState = null;
+          }
+          if (data.state) {
+            onRemoteState?.(data);
+          }
+          setStatus('synced', '다른 동행자의 최신 변경을 먼저 반영했습니다.');
+          return { ok: false, reason: 'conflict', remote: data };
+        }
+
+        if (!res.ok || !data.ok) {
+          pendingState = payloadState;
+          const nonRetryable = res.status >= 400 && res.status < 500;
+          markFailure({
+            nonRetryable,
+            fallbackMessage:
+              data.message || '변경 내용을 동기화하지 못했습니다. 이 기기에는 안전하게 저장되어 있습니다.',
+          });
+          return { ok: false, reason: data.reason || 'http-error', status: res.status };
+        }
+
+        markSuccess();
+        stateRev = Number(data.rev || stateRev + 1);
+        updatedAt = Number(data.updatedAt || Date.now());
+        if (!pendingState || pendingState === payloadState) {
+          pendingState = null;
+        }
+        setStatus('synced', '');
+        return { ok: true, rev: stateRev, updatedAt };
+      } catch (err) {
+        if (destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
         pendingState = payloadState;
-        setStatus('error', data.message || '동기화 저장에 실패했습니다.');
-        return { ok: false, reason: data.reason || 'http-error', status: res.status };
+        if (!getOnline()) {
+          setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
+          return { ok: false, reason: 'offline' };
+        }
+        const isTimeout = Boolean(err?.isSyncTimeout || err?.name === 'AbortError');
+        if (isTimeout) {
+          markFailure({
+            fallbackMessage: '동기화 요청 시간이 초과되었습니다. 이 기기에는 안전하게 저장되어 있습니다.',
+          });
+          return { ok: false, reason: 'timeout' };
+        }
+        markFailure({
+          fallbackMessage: '네트워크 불안정으로 잠시 후 다시 동기화합니다.',
+        });
+        return { ok: false, reason: 'network-error' };
+      } finally {
+        if (inFlightPush === pushPromise) {
+          inFlightPush = null;
+        }
       }
+    };
 
-      stateRev = Number(data.rev || stateRev + 1);
-      updatedAt = Number(data.updatedAt || Date.now());
-      pendingState = null;
-      setStatus('synced', '');
-      return { ok: true, rev: stateRev, updatedAt };
-    } catch {
-      pendingState = payloadState;
-      if (!getOnline()) {
-        setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
-        return { ok: false, reason: 'offline' };
-      }
-      setStatus('error', '네트워크 불안정으로 잠시 후 다시 동기화합니다.');
-      return { ok: false, reason: 'network-error' };
-    }
+    const pushPromise = runPush();
+    inFlightPush = pushPromise;
+    return pushPromise;
   }
 
   function schedulePush(stateObj, tripData) {
@@ -11043,6 +11748,9 @@ export function createTripSyncClient({
       latestTripData = tripData;
     }
     pendingState = stripSensitiveForSync(stateObj, tripData || latestTripData);
+    if (autoRetryPaused) {
+      return;
+    }
     if (!getOnline()) {
       setStatus('offline', '오프라인 변경 대기 중 · 연결 시 자동 동기화');
       return;
@@ -11052,21 +11760,22 @@ export function createTripSyncClient({
     }
     pushTimer = setTimeout(() => {
       pushTimer = null;
-      if (pendingState && !destroyed) {
+      if (pendingState && !destroyed && !autoRetryPaused) {
         push(pendingState, latestTripData);
       }
     }, Math.max(0, Number(debounceMs) || 0));
   }
 
-  async function flushPending(tripData = latestTripData, { silent = false } = {}) {
-    if (destroyed || !cleanRoom) return { ok: false, reason: 'invalid-room' };
+  async function flushPending(tripData = latestTripData, { silent = false, manual = false } = {}) {
+    if (destroyed) return { ok: false, reason: 'destroyed' };
+    if (!cleanRoom) return { ok: false, reason: 'invalid-room' };
     if (tripData) {
       latestTripData = tripData;
     }
     if (!pendingState) {
-      return pull({ silent });
+      return pull({ silent, manual });
     }
-    return push(pendingState, latestTripData);
+    return push(pendingState, latestTripData, { manual });
   }
 
   function startPolling(tripData = null) {
@@ -11075,7 +11784,7 @@ export function createTripSyncClient({
     }
     if (destroyed || !cleanRoom || pollTimer) return;
     pollTimer = setInterval(() => {
-      if (!destroyed && getOnline() && status !== 'unsupported') {
+      if (!destroyed && getOnline() && status !== 'unsupported' && !autoRetryPaused && !inFlightPull && !inFlightPush) {
         if (pendingState) {
           flushPending(latestTripData);
         } else {
@@ -11099,6 +11808,16 @@ export function createTripSyncClient({
       clearTimeout(pushTimer);
       pushTimer = null;
     }
+    if (activeAbortController) {
+      try {
+        activeAbortController.abort();
+      } catch {
+        // ignore abort failure
+      }
+      activeAbortController = null;
+    }
+    inFlightPull = null;
+    inFlightPush = null;
     pendingState = null;
   }
 
@@ -11269,6 +11988,45 @@ export function formatFatalErrorDetail(err, { maxLength = 2000 } = {}) {
   }
   const limit = Number.isFinite(Number(maxLength)) && Number(maxLength) > 0 ? Math.round(Number(maxLength)) : 2000;
   return detail.length > limit ? `${detail.slice(0, limit)}...` : detail;
+}
+
+/** 원시 기술 오류(Failed to fetch, AbortError 등)를 사용자 친화적인 한국어 안내 문구로 변환한다. */
+export function formatUserFriendlyError(err, fallbackMessage = '요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.') {
+  const safeFallback =
+    typeof fallbackMessage === 'string' && fallbackMessage.trim()
+      ? fallbackMessage.trim()
+      : '요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.';
+  if (!err) return safeFallback;
+
+  let name = '';
+  let msg = '';
+  if (typeof err === 'string') {
+    msg = err.trim();
+  } else if (typeof err === 'object') {
+    name = typeof err.name === 'string' ? err.name.trim() : '';
+    msg = typeof err.message === 'string' ? err.message.trim() : '';
+  }
+
+  if (name === 'AbortError' || /\b(?:timeout|timed out|aborted)\b/i.test(msg)) {
+    return '요청 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.';
+  }
+  if (name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED' || /\bquota\b/i.test(msg)) {
+    return '기기 저장 공간이 부족합니다. 불필요한 사진·캐시를 정리한 뒤 다시 시도해 주세요.';
+  }
+  if (name === 'NotAllowedError' || name === 'SecurityError' || /\b(?:permission|not allowed|denied)\b/i.test(msg)) {
+    return '브라우저 권한이 제한되어 있습니다. 브라우저 설정에서 권한을 허용하거나 외부 브라우저에서 시도해 주세요.';
+  }
+  if (name === 'NotReadableError' || /could not be read/i.test(msg)) {
+    return '파일을 읽지 못했습니다. 다른 사진이나 파일로 다시 선택해 주세요.';
+  }
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
+    return '인터넷 연결이 불안정합니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요.';
+  }
+
+  if (msg && !/^(TypeError|ReferenceError|RangeError|SyntaxError|DOMException)\b/i.test(msg) && /[가-힣]/.test(msg)) {
+    return msg;
+  }
+  return safeFallback;
 }
 
 export function isIgnorableBrowserError(errOrMessage) {
@@ -11632,9 +12390,14 @@ export function speakText(
 
   const safeRate = Number.isFinite(Number(rate)) ? Math.max(0.5, Math.min(1.5, Number(rate))) : 1.0;
   const safeVoiceGender = sanitizeSpeechVoiceGender(voiceGender, 'female');
-  const utterance = new UtteranceCtor(cleanText);
-  utterance.lang = lang;
-  utterance.rate = safeRate;
+  let utterance;
+  try {
+    utterance = new UtteranceCtor(cleanText);
+    utterance.lang = lang;
+    utterance.rate = safeRate;
+  } catch {
+    return { ok: false, reason: 'unsupported', message: '이 브라우저에서는 음성 읽기가 지원되지 않습니다.' };
+  }
 
   let detectedGender = 'unknown';
   try {
@@ -11684,7 +12447,11 @@ export function speakText(
 }
 
 export function isSpeechRecognitionSupported(win = globalThis) {
-  return Boolean(win && (typeof win.SpeechRecognition === 'function' || typeof win.webkitSpeechRecognition === 'function'));
+  try {
+    return Boolean(win && (typeof win.SpeechRecognition === 'function' || typeof win.webkitSpeechRecognition === 'function'));
+  } catch {
+    return false;
+  }
 }
 
 export function createSpeechRecognizer({
@@ -12683,37 +13450,42 @@ export function resolveNearbyContext(
 
   if (anchor === 'gps') {
     if (isValidCoord(userCoords) && availableZones.length > 0) {
+      const safeUserCoords = { lat: Number(userCoords.lat), lng: Number(userCoords.lng) };
       let bestZone = availableZones[0];
       let bestDist = Infinity;
       for (const z of availableZones) {
         const coords = zoneCoordsMap[z];
-        const dist = calculateDistanceMeters(userCoords, coords);
-        if (dist !== null && dist < bestDist) {
+        const dist = calculateDistanceMeters(safeUserCoords, coords);
+        if (dist !== null && Number.isFinite(dist) && dist >= 0 && dist < bestDist) {
           bestDist = dist;
           bestZone = z;
         }
       }
-      const zoneLabel = zoneLabels[bestZone] || bestZone;
-      const distanceMeters = Number.isFinite(bestDist) ? bestDist : 0;
-      const distanceLabel = formatDistanceLabel(distanceMeters);
-      return {
-        anchor: 'gps',
-        zone: bestZone,
-        zoneLabel,
-        configured: true,
-        hasGps: true,
-        distanceMeters,
-        distanceLabel,
-        title: `📡 내 현재 위치 근처 (${zoneLabel})`,
-        subtitle: `${zoneLabel} 중심에서 ${distanceLabel} · 지금 가기 좋은 곳`,
-        originCoords: { lat: userCoords.lat, lng: userCoords.lng },
-      };
+      if (Number.isFinite(bestDist) && bestDist >= 0) {
+        const zoneLabel = zoneLabels[bestZone] || bestZone;
+        const distanceMeters = Math.round(bestDist);
+        const distanceLabel = formatDistanceLabel(distanceMeters);
+        return {
+          anchor: 'gps',
+          zone: bestZone,
+          zoneLabel,
+          configured: true,
+          hasGps: true,
+          distanceMeters,
+          distanceLabel,
+          title: `📡 내 현재 위치 근처 (${zoneLabel})`,
+          subtitle: `${zoneLabel} 중심에서 ${distanceLabel} · 지금 가기 좋은 곳`,
+          originCoords: safeUserCoords,
+        };
+      }
     }
     const fallbackDest = resolveNearbyContext(tripData, state, { anchor: 'destination', userCoords: null, spotId });
     return {
       ...fallbackDest,
       anchor: 'gps',
       hasGps: false,
+      distanceMeters: null,
+      distanceLabel: '',
       subtitle: 'GPS를 켜면 현재 내 위치 기준 가장 가까운 맛집·구경거리를 바로 보여줍니다.',
     };
   }
@@ -13110,7 +13882,7 @@ export function detectNearbyZoneAlert(
   if (!isValidCoord(userCoords)) return null;
   if (accuracyMeters !== null && accuracyMeters !== undefined) {
     const acc = Number(accuracyMeters);
-    if (!Number.isFinite(acc) || acc > maxAccuracyMeters) return null;
+    if (!Number.isFinite(acc) || acc < 0 || acc > maxAccuracyMeters) return null;
   }
 
   const criteria = sanitizeNearbyCriteria(state?.settings?.nearbyCriteria);
@@ -13137,7 +13909,7 @@ export function detectNearbyZoneAlert(
     if (excludedSet.has(z)) continue;
     const coords = zoneCoordsMap[z];
     const distanceMeters = calculateDistanceMeters(userCoords, coords);
-    if (distanceMeters === null || distanceMeters > maxRadius) continue;
+    if (distanceMeters === null || !Number.isFinite(distanceMeters) || distanceMeters < 0 || distanceMeters > maxRadius) continue;
     if (!best || distanceMeters < best.distanceMeters) {
       const foods = Array.isArray(foodPool[z]) ? foodPool[z] : [];
       const sights = Array.isArray(sightPool[z]) ? sightPool[z] : [];
@@ -14029,6 +14801,13 @@ export function createOfflineSyncQueue({
     if (!syncClient || typeof syncClient.push !== 'function') {
       return { ok: false, reason: 'no-client', pendingCount: entries.length };
     }
+    const clientRoom =
+      typeof syncClient.getStatusSnapshot === 'function'
+        ? sanitizeSyncRoomCode(syncClient.getStatusSnapshot()?.roomCode || '')
+        : '';
+    if (clientRoom && clientRoom !== cleanRoom) {
+      return { ok: false, reason: 'room-mismatch', pendingCount: entries.length };
+    }
 
     const totalQueued = entries.length;
     const allCategories = getSummary(cleanRoom).categories;
@@ -14057,8 +14836,16 @@ export function createOfflineSyncQueue({
             mergedConflict: true,
           };
         }
+        if (retryAfterMerge?.reason === 'destroyed' || retryAfterMerge?.reason === 'invalid-room') {
+          return { ok: false, reason: retryAfterMerge.reason, pendingCount: entries.length };
+        }
       }
-      if (res?.reason === 'offline' || res?.reason === 'unsupported') {
+      if (
+        res?.reason === 'offline' ||
+        res?.reason === 'unsupported' ||
+        res?.reason === 'destroyed' ||
+        res?.reason === 'invalid-room'
+      ) {
         return { ok: false, reason: res.reason, pendingCount: entries.length };
       }
 

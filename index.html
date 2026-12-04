@@ -9,8 +9,15 @@
       content="날짜와 숙소 위치에 맞춘 2박 3일 오사카 일정표. 지금 갈 곳과 다음 일정, 주변 맛집·이동·예산·입국 QR까지 한눈에 확인하세요."
     />
     <link rel="canonical" href="https://bbororo52.github.io/osaka-2n3d-trip-mate/" />
-    <meta name="theme-color" content="#5e5ce6" />
+    <meta name="theme-color" content="#f6f7fb" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f121d" media="(prefers-color-scheme: dark)" />
     <link rel="manifest" href="./manifest.json" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="오사카 여행" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="ko_KR" />
     <meta property="og:site_name" content="2박 3일 오사카 여행 가이드" />
@@ -416,7 +423,7 @@
       </div>
     </div>
 
-    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
     <script type="module" src="./src/app.js" onerror="window.__OSAKA_BOOT_FALLBACK__ && window.__OSAKA_BOOT_FALLBACK__('script-error')"></script>
   </body>

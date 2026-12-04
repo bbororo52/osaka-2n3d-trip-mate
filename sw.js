@@ -1,10 +1,13 @@
-const CACHE_NAME = 'osaka-trip-mate-static-v43';
+const CACHE_NAME = 'osaka-trip-mate-static-v47';
 const NETWORK_TIMEOUT_MS = 3500;
 const PRECACHE_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './manifest.json',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/apple-touch-icon.png',
   './src/app.js',
   './src/core/tripStore.js',
   './src/data/tripData.js',

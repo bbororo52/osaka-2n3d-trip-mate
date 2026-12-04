@@ -15,7 +15,6 @@ import {
   STORAGE_KEY,
   SYNC_ENDPOINT_STORAGE_KEY,
   SYNC_ROOM_STORAGE_KEY,
-  YEN_DENOMINATIONS,
   addCustomAddedSpot,
   addExtraExpense,
   addFlightAttachmentMeta,
@@ -28,7 +27,6 @@ import {
   applyRecommendedAccommodation,
   applyRecommendedClinic,
   applyRouteGapFoodRecommendation,
-  applyYenPaymentToWallet,
   applyAllIndoorAlternatives,
   buildDayRouteUrl,
   buildExternalTranslateLinks,
@@ -65,7 +63,6 @@ import {
   computeClinicChecklistProgress,
   computeDay3DepartureCountdown,
   computeFormattedNumericCursor,
-  computeOptimalYenPayment,
   computeOverlayHistoryTransition,
   computePreservedScrollY,
   computeScheduleTimeDiffs,
@@ -88,6 +85,7 @@ import {
   detectInAppBrowser,
   detectNearbyZoneAlert,
   dismissQuickGuide,
+  dismissSpotReminder,
   escapeHtml,
   evaluateDaySchedule,
   evaluateShoppingTaxFreeExpense,
@@ -103,6 +101,7 @@ import {
   formatDiningPhrase,
   formatDistanceLabel,
   formatFatalErrorDetail,
+  formatUserFriendlyError,
   formatHeaderPeriodLabel,
   formatKakaoScheduleNotice,
   formatKakaoSettlementNotice,
@@ -117,6 +116,8 @@ import {
   getDayExecutionSummary,
   getEmergencySosContacts,
   getFlightAttachments,
+  getSpotContextualReminder,
+  getSpotReminderDismissKey,
   getIndoorAlternativeForSpot,
   getJstTimeParts,
   getNearbyFoodCategories,
@@ -240,7 +241,6 @@ import {
   updateFlightBooking,
   updateSettings,
   updateTripPeriod,
-  updateYenWallet,
   upsertFlightTicket,
   validateSpotExpenseInput,
 } from './core/tripStore.js';
@@ -300,8 +300,6 @@ function isVjwFilePickerActive() {
 }
 let weatherUiState = { status: 'idle', liveData: null, forceRain: false, errorMessage: '' };
 const revealedLockerPins = new Set();
-let yenPayTargetInput = '';
-let yenPayResult = null;
 let attachmentHydrateToken = 0;
 let tesseractLoaderPromise = null;
 let flightOcrRunSeq = 0;
@@ -312,7 +310,35 @@ const ocrUiState = {
 };
 let activeFoodCategory = 'all';
 let planBFoodSearchQuery = '';
+let isImeComposing = false;
+let lastAdditiveSubmitSignature = '';
+let lastAdditiveSubmitAt = 0;
 const openSpotDrawers = new Set();
+
+function isImeComposingEvent(event) {
+  return Boolean(
+    event &&
+      (event.isComposing || event.keyCode === 229 || event.which === 229 || isImeComposing),
+  );
+}
+
+function normalizeSearchInputText(raw) {
+  return String(raw ?? '')
+    .replace(/[\u3000\u00A0]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isDuplicateAdditiveSubmit(formType, payloadKey, windowMs = 450) {
+  const sig = `${String(formType || '')}|${String(payloadKey || '')}`;
+  const now = Date.now();
+  if (sig && sig === lastAdditiveSubmitSignature && now - lastAdditiveSubmitAt <= windowMs) {
+    return true;
+  }
+  lastAdditiveSubmitSignature = sig;
+  lastAdditiveSubmitAt = now;
+  return false;
+}
 const openSpotDetails = new Set();
 const collapsedSpotDetails = new Set();
 const tabScrollPositions = {};
@@ -328,6 +354,7 @@ function isInfoSectionEditing(editKey, formKeys = []) {
   return editingInfoSections.has(editKey) || hasAnyBookingFormDraft(formKeys);
 }
 let toastTimer = null;
+let toastClearTimer = null;
 let recentTimeShifts = {};
 let recentTimeShiftDayId = null;
 let recentTimeShiftTimer = null;
@@ -472,12 +499,31 @@ function saveSpeechVoiceGenderPref(gender) {
     // ignore storage restriction
   }
 }
-if (typeof window !== 'undefined' && typeof window.speechSynthesis?.getVoices === 'function') {
+function getSafeSpeechSynthesis() {
   try {
-    window.speechSynthesis.getVoices();
-    window.speechSynthesis.addEventListener?.('voiceschanged', () => {
+    return typeof window !== 'undefined' ? window.speechSynthesis || null : globalThis?.speechSynthesis || null;
+  } catch {
+    return null;
+  }
+}
+
+function getSafeSpeechUtteranceCtor() {
+  try {
+    return typeof window !== 'undefined'
+      ? window.SpeechSynthesisUtterance || null
+      : globalThis?.SpeechSynthesisUtterance || null;
+  } catch {
+    return null;
+  }
+}
+
+const initSpeechSynth = getSafeSpeechSynthesis();
+if (initSpeechSynth && typeof initSpeechSynth.getVoices === 'function') {
+  try {
+    initSpeechSynth.getVoices();
+    initSpeechSynth.addEventListener?.('voiceschanged', () => {
       try {
-        window.speechSynthesis.getVoices();
+        initSpeechSynth.getVoices();
       } catch {
         // ignore voiceschanged refresh failure
       }
@@ -505,8 +551,132 @@ let quickIntroDismissed = (() => {
   }
 })();
 let quickIntroStep = 0;
+const OG_PHOTO_FAILED_SESSION_KEY = 'osaka-trip-mate-og-photo-failed-v1';
+const OG_PHOTO_FAILED_CACHE_LIMIT = 250;
 const ogPhotoMemoryCache = new Map();
 const ogPhotoInFlight = new Set();
+let placePhotoEndpointUnavailable = false;
+const PWA_INSTALL_DISMISSED_KEY = 'osaka-trip-mate:pwa-install-dismissed-v1';
+let deferredPwaInstallPrompt = null;
+let pwaInstallBannerDismissed = (() => {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(PWA_INSTALL_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+})();
+
+function isPwaStandaloneMode() {
+  return (
+    typeof window !== 'undefined' &&
+    (Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches) || window.navigator?.standalone === true)
+  );
+}
+
+let pwaInstalledNow = isPwaStandaloneMode();
+
+function isIosSafariBrowser() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = String(navigator.userAgent || '');
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1);
+  return isIos && /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|KAKAOTALK/i.test(ua);
+}
+
+function renderPwaInstallBarHtml() {
+  if (!deferredPwaInstallPrompt || pwaInstalledNow || pwaInstallBannerDismissed) return '';
+  return `
+    <section class="pwa-install-bar" data-section-key="pwa-install-bar" aria-label="홈 화면에 앱 설치">
+      <span class="small"><strong>📲 홈 화면에 앱으로 설치</strong></span>
+      <div class="pwa-install-bar-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-action="trigger-pwa-install">앱 설치</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-pwa-install-bar" aria-label="설치 안내 닫기">✕</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderPwaInstallCardHtml() {
+  const hint = pwaInstalledNow
+    ? '홈 화면 앱으로 실행 중입니다. 오프라인에서도 일정과 입국 QR을 바로 열 수 있습니다.'
+    : deferredPwaInstallPrompt
+      ? '홈 화면에 아이콘을 추가하면 주소창 없이 앱처럼 바로 열고 오프라인에서도 빠르게 실행됩니다.'
+      : inAppBrowserInfo?.isKakaoTalk
+        ? '카카오톡 안에서는 앱 설치가 제한됩니다. 오른쪽 아래 메뉴에서 외부 브라우저(Chrome·Safari)로 열어 주세요.'
+        : isIosSafariBrowser()
+          ? '하단 공유(□↑) 버튼을 누른 뒤 "홈 화면에 추가"를 선택하면 앱처럼 설치됩니다.'
+          : '브라우저 오른쪽 위 메뉴(⋮)에서 "홈 화면에 추가" 또는 "앱 설치"를 눌러 설치할 수 있습니다.';
+
+  return `
+    <section class="card pwa-install-card" data-section-key="pwa-install-card" aria-label="앱 설치 안내">
+      <div class="pwa-install-row">
+        <div>
+          <h2 class="section-title" style="margin:0;">📲 앱으로 설치</h2>
+          <p class="small muted" style="margin:4px 0 0;">${escapeHtml(hint)}</p>
+        </div>
+        ${
+          pwaInstalledNow
+            ? '<span class="badge badge-matcha">✅ 설치 완료</span>'
+            : '<button type="button" class="btn btn-sm btn-primary" data-action="trigger-pwa-install">📲 앱 설치하기</button>'
+        }
+      </div>
+    </section>
+  `;
+}
+
+function normalizeOgPhotoKey(url) {
+  return typeof url === 'string' ? url.trim() : '';
+}
+
+function loadOgPhotoFailedCache() {
+  const set = new Set();
+  if (typeof window === 'undefined') return set;
+  try {
+    const raw = window.sessionStorage?.getItem(OG_PHOTO_FAILED_SESSION_KEY);
+    if (!raw) return set;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        const key = normalizeOgPhotoKey(item);
+        if (key) set.add(key);
+        if (set.size >= OG_PHOTO_FAILED_CACHE_LIMIT) break;
+      }
+    }
+  } catch {
+    // ignore sessionStorage read/parse failure in restricted WebView
+  }
+  return set;
+}
+
+const ogPhotoFailedCache = loadOgPhotoFailedCache();
+
+function persistOgPhotoFailedCache() {
+  if (typeof window === 'undefined') return;
+  try {
+    const list = Array.from(ogPhotoFailedCache).slice(-OG_PHOTO_FAILED_CACHE_LIMIT);
+    window.sessionStorage?.setItem(OG_PHOTO_FAILED_SESSION_KEY, JSON.stringify(list));
+  } catch {
+    // ignore sessionStorage quota/security failure
+  }
+}
+
+function isOgPhotoFailed(url) {
+  const key = normalizeOgPhotoKey(url);
+  return Boolean(key && ogPhotoFailedCache.has(key));
+}
+
+function markOgPhotoFailed(url) {
+  const key = normalizeOgPhotoKey(url);
+  if (!key) return;
+  ogPhotoMemoryCache.delete(key);
+  if (ogPhotoFailedCache.has(key)) return;
+  if (ogPhotoFailedCache.size >= OG_PHOTO_FAILED_CACHE_LIMIT) {
+    const oldest = ogPhotoFailedCache.values().next().value;
+    if (oldest) ogPhotoFailedCache.delete(oldest);
+  }
+  ogPhotoFailedCache.add(key);
+  persistOgPhotoFailedCache();
+}
 let nearbyRecoUiState = {
   anchor: null,
   kind: 'all',
@@ -532,7 +702,9 @@ let activeSyncEndpoint = '/api/trip-sync';
 let tripSyncClient = null;
 const offlineSyncQueue = createOfflineSyncQueue({ storage: safeLocalStorage });
 let offlineQueueRetryTimer = null;
-let offlineQueueFlushing = false;
+let syncSessionSeq = 0;
+let offlineQueueFlushingSessionSeq = 0;
+let manualSyncInFlight = false;
 let syncUiState = {
   roomCode: '',
   status: 'off',
@@ -549,32 +721,47 @@ function clearOfflineQueueRetryTimer() {
   }
 }
 
-async function flushOfflineQueueToSyncRoom({ showFeedback = false, retryAttempt = 0 } = {}) {
-  if (!activeSyncRoomCode || !tripSyncClient || isOffline || offlineQueueFlushing) {
+async function flushOfflineQueueToSyncRoom({ showFeedback = false, retryAttempt = 0, manual = false } = {}) {
+  const sessionSeq = syncSessionSeq;
+  const targetRoom = activeSyncRoomCode;
+  const targetClient = tripSyncClient;
+  if (!targetRoom || !targetClient || isOffline || offlineQueueFlushingSessionSeq === sessionSeq) {
     return { ok: false, reason: isOffline ? 'offline' : 'skip' };
   }
-  const pendingCount = offlineSyncQueue.getPendingCount(activeSyncRoomCode);
+  if (!manual && syncUiState?.autoRetryPaused) {
+    return { ok: false, reason: 'retry-paused' };
+  }
+  if (manual && syncUiState?.autoRetryPaused) {
+    syncUiState = { ...syncUiState, autoRetryPaused: false };
+  }
+  const pendingCount = offlineSyncQueue.getPendingCount(targetRoom);
   if (pendingCount <= 0) {
     clearOfflineQueueRetryTimer();
     return { ok: true, flushedCount: 0, pendingCount: 0 };
   }
-  offlineQueueFlushing = true;
+  offlineQueueFlushingSessionSeq = sessionSeq;
   let res = null;
   try {
     res = await offlineSyncQueue.flush({
-      roomCode: activeSyncRoomCode,
-      syncClient: tripSyncClient,
+      roomCode: targetRoom,
+      syncClient: targetClient,
       tripData: TRIP_DATA,
       getOnline: () => !isOffline,
-      maxRetries: 2,
+      maxRetries: 1,
       retryDelayMs: 0,
     });
   } finally {
-    offlineQueueFlushing = false;
+    if (offlineQueueFlushingSessionSeq === sessionSeq) {
+      offlineQueueFlushingSessionSeq = 0;
+    }
+  }
+  if (sessionSeq !== syncSessionSeq || activeSyncRoomCode !== targetRoom || tripSyncClient !== targetClient) {
+    return { ok: false, reason: 'stale-room' };
   }
   renderProfileBar();
   if (res?.ok && res.flushedCount > 0) {
     clearOfflineQueueRetryTimer();
+    syncUiState = { ...syncUiState, autoRetryPaused: false };
     if (showFeedback) {
       showToast(
         `🔄 오프라인 대기 변경 ${res.flushedCount}건을 동행 방에 자동 반영했습니다.${res.mergedConflict ? ' (충돌 병합)' : ''}`,
@@ -582,32 +769,64 @@ async function flushOfflineQueueToSyncRoom({ showFeedback = false, retryAttempt 
     }
     return res;
   }
-  const remaining = offlineSyncQueue.getPendingCount(activeSyncRoomCode);
-  if (remaining > 0 && !isOffline && retryAttempt < 3 && typeof window !== 'undefined') {
-    const delays = [3000, 8000, 15000];
+  if (
+    res?.reason === 'unsupported' ||
+    res?.reason === 'retry-paused' ||
+    (Number(res?.status) >= 400 && Number(res?.status) < 500)
+  ) {
     clearOfflineQueueRetryTimer();
-    offlineQueueRetryTimer = setTimeout(() => {
-      offlineQueueRetryTimer = null;
-      flushOfflineQueueToSyncRoom({ showFeedback: true, retryAttempt: retryAttempt + 1 });
-    }, delays[retryAttempt] || 15000);
+    return res;
+  }
+  const remaining = offlineSyncQueue.getPendingCount(targetRoom);
+  if (remaining > 0 && !isOffline && typeof window !== 'undefined') {
+    if (retryAttempt < 2) {
+      const delays = [3000, 8000];
+      clearOfflineQueueRetryTimer();
+      offlineQueueRetryTimer = setTimeout(() => {
+        offlineQueueRetryTimer = null;
+        if (sessionSeq !== syncSessionSeq || activeSyncRoomCode !== targetRoom || tripSyncClient !== targetClient) {
+          return;
+        }
+        flushOfflineQueueToSyncRoom({ showFeedback: true, retryAttempt: retryAttempt + 1 });
+      }, delays[retryAttempt] || 8000);
+    } else {
+      clearOfflineQueueRetryTimer();
+      const pausedMsg = '서버 오류·지연으로 자동 재시도를 멈췄습니다. 잠시 후 동기화 버튼을 눌러 주세요.';
+      syncUiState = {
+        ...syncUiState,
+        status: 'error',
+        autoRetryPaused: true,
+        message: pausedMsg,
+      };
+      renderProfileBar();
+      if (showFeedback) {
+        showToast(pausedMsg, { tone: 'error' });
+      }
+    }
   }
   return res || { ok: false, pendingCount: remaining };
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener('error', (event) => {
+    if (event && event.target && event.target !== window && !event.error && !event.message) {
+      return;
+    }
     const candidate = event?.error || event?.message;
     if (isIgnorableBrowserError(candidate) || isIgnorableBrowserError(event?.filename || '')) {
       return;
     }
-    renderFatalErrorFallback(candidate);
+    renderFatalErrorFallback(candidate, { source: 'window-error' });
   });
 
   window.addEventListener('unhandledrejection', (event) => {
     if (isIgnorableBrowserError(event?.reason)) {
       return;
     }
-    renderFatalErrorFallback(event?.reason);
+    if (typeof event?.preventDefault === 'function') {
+      event.preventDefault();
+    }
+    renderFatalErrorFallback(event?.reason, { source: 'unhandledrejection' });
   });
 }
 
@@ -806,6 +1025,75 @@ function triggerUiFeedback(actionType, { spotId = null, label = '', dayId = null
 
 let overlayHistoryPrevScrollRestoration = null;
 let pendingOverlayHistoryScrollY = null;
+let pendingOverlayScrollRestoreRafId = null;
+let pendingOverlayScrollRestorationTimerId = null;
+
+function cancelPendingOverlayScrollRestore() {
+  if (
+    pendingOverlayScrollRestoreRafId !== null &&
+    typeof window !== 'undefined' &&
+    typeof window.cancelAnimationFrame === 'function'
+  ) {
+    window.cancelAnimationFrame(pendingOverlayScrollRestoreRafId);
+  }
+  pendingOverlayScrollRestoreRafId = null;
+  if (pendingOverlayScrollRestorationTimerId !== null) {
+    clearTimeout(pendingOverlayScrollRestorationTimerId);
+    pendingOverlayScrollRestorationTimerId = null;
+  }
+}
+
+function scheduleRestoreOverlayHistoryScrollRestoration() {
+  if (
+    typeof window === 'undefined' ||
+    !window.history ||
+    !('scrollRestoration' in window.history) ||
+    overlayHistoryPrevScrollRestoration === null
+  ) {
+    return;
+  }
+  if (pendingOverlayScrollRestorationTimerId !== null) {
+    clearTimeout(pendingOverlayScrollRestorationTimerId);
+    pendingOverlayScrollRestorationTimerId = null;
+  }
+  pendingOverlayScrollRestorationTimerId = setTimeout(() => {
+    pendingOverlayScrollRestorationTimerId = null;
+    if (
+      !hasOverlayHistoryGuard &&
+      !overlayScrollLocked &&
+      !hasBlockingOverlayOpen() &&
+      overlayHistoryPrevScrollRestoration !== null &&
+      typeof window !== 'undefined' &&
+      window.history &&
+      'scrollRestoration' in window.history
+    ) {
+      window.history.scrollRestoration = overlayHistoryPrevScrollRestoration;
+      overlayHistoryPrevScrollRestoration = null;
+    }
+  }, 0);
+}
+
+function restoreOverlayScrollPosition(rawY) {
+  if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') return;
+  cancelPendingTabScrollRestore();
+  cancelPendingOverlayScrollRestore();
+  const applyRestore = () => {
+    if (overlayScrollLocked || hasBlockingOverlayOpen()) return;
+    const targetY = clampWindowScrollY(rawY);
+    window.scrollTo({ top: targetY, behavior: 'auto' });
+  };
+  applyRestore();
+  if (typeof window.requestAnimationFrame === 'function') {
+    pendingOverlayScrollRestoreRafId = window.requestAnimationFrame(() => {
+      pendingOverlayScrollRestoreRafId = null;
+      if (overlayScrollLocked || hasBlockingOverlayOpen()) return;
+      const targetY = clampWindowScrollY(rawY);
+      if (Math.abs((window.scrollY || window.pageYOffset || 0) - targetY) > 2) {
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+      }
+    });
+  }
+}
 
 function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
   syncOverlayScrollLock();
@@ -834,6 +1122,10 @@ function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
 
   if (transition.action === 'push' && typeof window.history.pushState === 'function') {
     try {
+      if (pendingOverlayScrollRestorationTimerId !== null) {
+        clearTimeout(pendingOverlayScrollRestorationTimerId);
+        pendingOverlayScrollRestorationTimerId = null;
+      }
       if ('scrollRestoration' in window.history && overlayHistoryPrevScrollRestoration === null) {
         overlayHistoryPrevScrollRestoration = window.history.scrollRestoration;
         window.history.scrollRestoration = 'manual';
@@ -859,45 +1151,87 @@ function syncOverlayHistoryGuard({ fromPopstate = false } = {}) {
     overlayHistoryPrevScrollRestoration !== null &&
     'scrollRestoration' in window.history
   ) {
-    window.history.scrollRestoration = overlayHistoryPrevScrollRestoration;
-    overlayHistoryPrevScrollRestoration = null;
+    scheduleRestoreOverlayHistoryScrollRestoration();
   }
 }
 
-function showToast(message, { undoable = false } = {}) {
+function isErrorToastMessage(message) {
+  const text = String(message || '').trim();
+  if (!text) return false;
+  return /(실패|오류|못했습니다|지원하지 않|입력해 주세요|초과되었습니다|거부되어|1엔 이상|이미지 파일만|최대 \d+장까지|찾지 못했습니다|준비하지 못했습니다|정보가 없습니다|문구가 없습니다|항목이 아직 없습니다)/.test(
+    text,
+  );
+}
+
+function showToast(message, { undoable = false, tone = 'auto' } = {}) {
   if (!toastEl) return;
   if (toastTimer) {
     clearTimeout(toastTimer);
     toastTimer = null;
   }
+  if (toastClearTimer) {
+    clearTimeout(toastClearTimer);
+    toastClearTimer = null;
+  }
+
+  const resolvedTone = tone === 'error' || (tone === 'auto' && isErrorToastMessage(message)) ? 'error' : 'status';
+  const isError = resolvedTone === 'error';
+
+  toastEl.setAttribute('role', isError ? 'alert' : 'status');
+  toastEl.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+  toastEl.setAttribute('aria-atomic', 'true');
+  toastEl.dataset.toastTone = resolvedTone;
+  toastEl.classList.toggle('is-error', isError);
+  toastEl.textContent = '';
+  void toastEl.offsetWidth;
+
+  const scheduleToastHide = (durationMs) => {
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      toastEl.classList.remove('visible', 'has-action', 'is-error');
+      toastEl.setAttribute('role', 'status');
+      toastEl.setAttribute('aria-live', 'polite');
+      toastEl.setAttribute('aria-atomic', 'true');
+      toastEl.dataset.toastTone = 'status';
+      toastClearTimer = setTimeout(() => {
+        toastClearTimer = null;
+        if (!toastEl.classList.contains('visible')) {
+          toastEl.textContent = '';
+        }
+      }, 220);
+    }, durationMs);
+  };
+
   if (undoable && lastUndoSnapshot) {
     toastEl.innerHTML = `<span>${escapeHtml(message)}</span><button type="button" class="toast-undo-btn" data-action="undo-last-action">되돌리기</button>`;
     toastEl.classList.add('has-action', 'visible');
-    toastTimer = setTimeout(() => {
-      toastEl.classList.remove('visible', 'has-action');
-    }, 4500);
+    scheduleToastHide(4500);
     return;
   }
   toastEl.classList.remove('has-action');
   toastEl.textContent = message;
   toastEl.classList.add('visible');
-  toastTimer = setTimeout(() => {
-    toastEl.classList.remove('visible', 'has-action');
-  }, 2200);
+  scheduleToastHide(isError ? 3200 : 2200);
 }
 
 function setDragScrollLock(locked) {
-  if (typeof document === 'undefined' || !document.body) return;
-  document.body.classList.toggle('is-drag-scroll-locked', Boolean(locked));
+  if (typeof document === 'undefined') return;
+  const flag = Boolean(locked);
+  document.documentElement?.classList?.toggle('is-drag-scroll-locked', flag);
+  document.body?.classList?.toggle('is-drag-scroll-locked', flag);
 }
 
 let overlayScrollLocked = false;
 let overlayLockedScrollY = 0;
 let manualCopyModalOpen = false;
 let manualCopyModalCleanup = null;
+let rowMenuEl = null;
+let rowMenuOpenerRowEl = null;
+let rowMenuClosingForAction = false;
 
 function hasBlockingOverlayOpen() {
   return Boolean(
+    rowMenuEl?.open ||
     imageViewerSlot ||
     vjwModalOpen ||
     pendingArrivalSpot ||
@@ -916,10 +1250,100 @@ function getEffectiveWindowScrollY() {
   return Math.max(0, Math.round(window.scrollY || window.pageYOffset || 0));
 }
 
+function setElementBackgroundInert(el, isInert, { markStacked = false } = {}) {
+  if (!el || typeof el.setAttribute !== 'function') return;
+  if (isInert) {
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      typeof el.contains === 'function' &&
+      el.contains(document.activeElement) &&
+      typeof document.activeElement.blur === 'function'
+    ) {
+      try {
+        document.activeElement.blur();
+      } catch {
+        // ignore blur failure
+      }
+    }
+    el.inert = true;
+    el.setAttribute('inert', '');
+    el.setAttribute('aria-hidden', 'true');
+    if (markStacked) {
+      el.setAttribute('data-overlay-stacked-inert', 'true');
+    }
+    return;
+  }
+  el.inert = false;
+  el.removeAttribute('inert');
+  if (markStacked) {
+    el.removeAttribute('data-overlay-stacked-inert');
+    if (el.tagName === 'DIALOG') {
+      el.removeAttribute('aria-hidden');
+    } else {
+      el.setAttribute('aria-hidden', 'false');
+    }
+  } else {
+    el.removeAttribute('aria-hidden');
+  }
+}
+
+function syncOverlayBackgroundInert() {
+  if (typeof document === 'undefined') return;
+  const shellEl = appShellEl || document.querySelector('.app-shell');
+  const phraseOverlayEl = document.getElementById('phrase-overlay');
+  const manualCopyEl = document.getElementById('manual-copy-fallback-modal');
+  const knownOverlays = [
+    rowMenuEl,
+    manualCopyEl,
+    imageViewerModalEl,
+    vjwModalEl,
+    arrivalModalEl,
+    phraseOverlayEl,
+    resetModalEl,
+    basicInfoSheetEl,
+    planBSheetEl,
+  ];
+  const openOverlays = [
+    rowMenuEl?.open ? rowMenuEl : null,
+    manualCopyModalOpen ? manualCopyEl : null,
+    imageViewerSlot ? imageViewerModalEl : null,
+    vjwModalOpen ? vjwModalEl : null,
+    pendingArrivalSpot ? arrivalModalEl : null,
+    activePhraseId || activeCustomOverlay ? phraseOverlayEl : null,
+    pendingResetScope ? resetModalEl : null,
+    basicInfoSheetOpen ? basicInfoSheetEl : null,
+    planBSheetSpotId ? planBSheetEl : null,
+  ].filter(
+    (el) => Boolean(el && el.isConnected && !el.classList.contains('hidden') && (el.tagName !== 'DIALOG' || el.open)),
+  );
+
+  const topOverlay = openOverlays[0] || null;
+  const shouldHideBackground = hasBlockingOverlayOpen() || Boolean(topOverlay);
+  if (shellEl) {
+    setElementBackgroundInert(shellEl, shouldHideBackground, { markStacked: false });
+  }
+
+  const openSet = new Set(openOverlays);
+  const visited = new Set();
+  for (const overlayEl of knownOverlays) {
+    if (!overlayEl || visited.has(overlayEl)) continue;
+    visited.add(overlayEl);
+    if (!openSet.has(overlayEl)) {
+      overlayEl.inert = false;
+      overlayEl.removeAttribute('inert');
+      overlayEl.removeAttribute('data-overlay-stacked-inert');
+      continue;
+    }
+    setElementBackgroundInert(overlayEl, overlayEl !== topOverlay, { markStacked: true });
+  }
+}
+
 function syncOverlayScrollLock() {
   if (typeof document === 'undefined' || !document.body || !document.documentElement) return;
   const shouldLock = hasBlockingOverlayOpen();
   if (shouldLock && !overlayScrollLocked) {
+    cancelPendingOverlayScrollRestore();
     overlayLockedScrollY = Math.max(
       0,
       Math.round((typeof window !== 'undefined' && (window.scrollY || window.pageYOffset)) || 0),
@@ -935,17 +1359,17 @@ function syncOverlayScrollLock() {
     document.documentElement.classList.remove('is-overlay-scroll-locked');
     document.body.classList.remove('is-overlay-scroll-locked');
     document.body.style.top = '';
-    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-      window.scrollTo({ top: restoreY, behavior: 'auto' });
-    }
+    restoreOverlayScrollPosition(restoreY);
   }
+  syncOverlayBackgroundInert();
 }
 
 function saveRoomCodeToBrowser(roomCode) {
   if (!safeLocalStorage) return;
+  const cleanRoom = sanitizeSyncRoomCode(roomCode);
   try {
-    if (roomCode) {
-      safeLocalStorage.setItem(SYNC_ROOM_STORAGE_KEY, roomCode);
+    if (cleanRoom) {
+      safeLocalStorage.setItem(SYNC_ROOM_STORAGE_KEY, cleanRoom);
     } else {
       safeLocalStorage.removeItem(SYNC_ROOM_STORAGE_KEY);
     }
@@ -1040,6 +1464,9 @@ function applyRemoteSyncedState(remote, { isInitialConnect = false } = {}) {
 }
 
 function disconnectSyncRoom({ clearUrlAndStorage = true } = {}) {
+  syncSessionSeq += 1;
+  offlineQueueFlushingSessionSeq = 0;
+  manualSyncInFlight = false;
   clearOfflineQueueRetryTimer();
   if (tripSyncClient) {
     tripSyncClient.destroy();
@@ -1069,9 +1496,18 @@ function disconnectSyncRoom({ clearUrlAndStorage = true } = {}) {
 function connectSyncRoom(roomCode, { pushInitialIfEmpty = false } = {}) {
   const cleanRoom = sanitizeSyncRoomCode(roomCode);
   if (!cleanRoom) return false;
+  const prevRoom = activeSyncRoomCode;
+  syncSessionSeq += 1;
+  const sessionSeq = syncSessionSeq;
+  offlineQueueFlushingSessionSeq = 0;
+  manualSyncInFlight = false;
+  clearOfflineQueueRetryTimer();
   if (tripSyncClient) {
     tripSyncClient.destroy();
     tripSyncClient = null;
+  }
+  if (prevRoom && prevRoom !== cleanRoom) {
+    offlineSyncQueue.clear(prevRoom);
   }
   activeSyncRoomCode = cleanRoom;
   saveRoomCodeToBrowser(cleanRoom);
@@ -1084,14 +1520,14 @@ function connectSyncRoom(roomCode, { pushInitialIfEmpty = false } = {}) {
     roomCode: cleanRoom,
     endpoint: activeSyncEndpoint,
     onRemoteState(remote) {
-      if (tripSyncClient !== client) return;
+      if (tripSyncClient !== client || syncSessionSeq !== sessionSeq || activeSyncRoomCode !== cleanRoom) return;
       const res = applyRemoteSyncedState(remote, { isInitialConnect: isInitialConnectSync });
       if (res?.protectedLocal) {
         needsPushAfterProtectedConnect = true;
       }
     },
     onStatusChange(snapshot) {
-      if (tripSyncClient !== client) return;
+      if (tripSyncClient !== client || syncSessionSeq !== sessionSeq || activeSyncRoomCode !== cleanRoom) return;
       syncUiState = snapshot;
       renderProfileBar();
     },
@@ -1103,7 +1539,7 @@ function connectSyncRoom(roomCode, { pushInitialIfEmpty = false } = {}) {
   client
     .pull()
     .then(async (pullRes) => {
-      if (tripSyncClient !== client) return;
+      if (tripSyncClient !== client || syncSessionSeq !== sessionSeq || activeSyncRoomCode !== cleanRoom) return;
       if (needsPushAfterProtectedConnect) {
         needsPushAfterProtectedConnect = false;
         await client.push(state, TRIP_DATA);
@@ -1124,6 +1560,7 @@ function connectSyncRoom(roomCode, { pushInitialIfEmpty = false } = {}) {
 }
 
 function buildSyncShareUrl(roomCode = activeSyncRoomCode) {
+  const cleanRoom = sanitizeSyncRoomCode(roomCode);
   const dayNum = getDayQueryNumber(state.activeDayId);
   const endpointSuffix =
     activeSyncEndpoint && activeSyncEndpoint !== '/api/trip-sync'
@@ -1131,12 +1568,14 @@ function buildSyncShareUrl(roomCode = activeSyncRoomCode) {
       : '';
   if (typeof window === 'undefined' || window.location.protocol === 'file:') {
     const base = 'https://bbororo52.github.io/osaka-2n3d-trip-mate/';
-    return roomCode ? `${base}?day=${dayNum}&room=${encodeURIComponent(roomCode)}${endpointSuffix}#${state.activeTab}` : `${base}?day=${dayNum}#${state.activeTab}`;
+    return cleanRoom ? `${base}?day=${dayNum}&room=${encodeURIComponent(cleanRoom)}${endpointSuffix}#${state.activeTab}` : `${base}?day=${dayNum}#${state.activeTab}`;
   }
   const params = new URLSearchParams(window.location.search);
   params.set('day', dayNum);
-  if (roomCode) {
-    params.set('room', roomCode);
+  if (cleanRoom) {
+    params.set('room', cleanRoom);
+  } else {
+    params.delete('room');
   }
   if (activeSyncEndpoint && activeSyncEndpoint !== '/api/trip-sync') {
     params.set('syncApi', activeSyncEndpoint);
@@ -1723,7 +2162,7 @@ async function compressImageFileToJpegBlob(file, maxEdge = 1400, quality = 0.82)
     throw new Error(`파일 크기(${mb}MB)가 제한을 초과했습니다. 15MB 이하의 이미지 파일만 첨부할 수 있습니다.`);
   }
   if (typeof document === 'undefined') {
-    throw new Error('브라우저 이미지 처리 환경이 아닙니다.');
+    throw new Error('현재 환경에서는 이미지를 처리할 수 없습니다. 크롬·사파리 등 일반 브라우저에서 시도해 주세요.');
   }
 
   let source = null;
@@ -1796,7 +2235,7 @@ async function compressImageFileToJpegBlob(file, maxEdge = 1400, quality = 0.82)
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      throw new Error('이미지 압축 컨텍스트를 초기화하지 못했습니다.');
+      throw new Error('이미지를 처리하지 못했습니다. 페이지를 새로고침하거나 다른 사진으로 다시 시도해 주세요.');
     }
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, width, height);
@@ -2212,11 +2651,11 @@ async function runBookingImageOcr(slot, targetIds = null) {
     ocrUiState[slot] = {
       status: 'error',
       progress: 0,
-      message: `${err instanceof Error ? err.message : '이미지 인식에 실패했습니다.'} (아래 텍스트 붙여넣기 자동추출을 이용할 수 있습니다)`,
+      message: `${formatUserFriendlyError(err, '이미지 자동 인식에 실패했습니다.')} (아래 텍스트 붙여넣기 자동추출을 이용할 수 있습니다)`,
       parsed: null,
       rawText: '',
     };
-    showToast('이미지 자동 인식에 실패했습니다. 아래 텍스트 붙여넣기를 이용해 주세요.');
+    showToast('이미지 자동 인식에 실패했습니다. 아래 텍스트 붙여넣기를 이용해 주세요.', { tone: 'error' });
   } finally {
     await Promise.allSettled(
       workers.map((w) => (w && typeof w.terminate === 'function' ? w.terminate() : Promise.resolve())),
@@ -2242,8 +2681,6 @@ function resetTransientUiForProfileSwitch() {
   clearVjwQrPreviewMemory();
   vjwModalOpen = false;
   revealedLockerPins.clear();
-  yenPayResult = null;
-  yenPayTargetInput = '';
   activePhraseId = null;
   activeCustomOverlay = null;
   stopAllSpeech();
@@ -2517,16 +2954,47 @@ function clampWindowScrollY(rawY) {
 function scrollElementIntoViewSafe(el, { block = 'start', behavior } = {}) {
   if (!el || typeof el.scrollIntoView !== 'function') return;
   cancelPendingTabScrollRestore();
+  cancelPendingOverlayScrollRestore();
   el.scrollIntoView({
     behavior: behavior || (prefersReducedMotion() ? 'auto' : 'smooth'),
     block,
   });
 }
 
+function scrollNearbyResultsToTop({ toSection = false } = {}) {
+  const resultsBody = document.getElementById('nearby-reco-results-body');
+  const grid = resultsBody?.querySelector('.nearby-reco-grid');
+  if (grid && 'scrollTop' in grid) grid.scrollTop = 0;
+  if (resultsBody && 'scrollTop' in resultsBody) resultsBody.scrollTop = 0;
+  const anchorEl =
+    (toSection ? document.getElementById('nearby-reco-section') : resultsBody) ||
+    document.getElementById('nearby-reco-section');
+  if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+    const rect = anchorEl.getBoundingClientRect();
+    if (rect.top < 0 || rect.top > 180) {
+      scrollElementIntoViewSafe(anchorEl, { block: 'start', behavior: 'auto' });
+    }
+  }
+}
+
+function scrollPlanBListToTop() {
+  const listEl = document.getElementById('planb-options-list');
+  if (listEl && 'scrollTop' in listEl) listEl.scrollTop = 0;
+  const panel = planBSheetEl?.querySelector('.sheet-panel');
+  if (!panel) return;
+  const targetEl =
+    planBSheetBodyEl?.querySelector('.planb-search-row, .food-cat-bar') || listEl;
+  panel.scrollTop =
+    targetEl && typeof targetEl.offsetTop === 'number'
+      ? Math.max(0, targetEl.offsetTop - 12)
+      : 0;
+}
+
 function switchTab(nextTab, { syncHash = true } = {}) {
   if (!nextTab) return;
   stopAllSpeech();
   cancelPendingTabScrollRestore();
+  cancelPendingOverlayScrollRestore();
   const prevTab = state.activeTab;
   if (nextTab === prevTab) {
     tabScrollPositions[nextTab] = 0;
@@ -3048,9 +3516,13 @@ function renderMagazinePhotoHtml({
   const zoneTheme = resolvePhotoZoneTheme({ zone, area, title, category });
   const fallbackSvg = buildPlaceFallbackArtDataUrl(resolvedMedia.kindLabel || category, title, zoneTheme);
   const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
-  const initialSrc = offlineNow ? fallbackSvg : resolvedMedia.photoUrl || fallbackSvg;
-  const officialUrl = resolvedMedia.officialSiteUrl || '';
-  const cachedOg = officialUrl ? ogPhotoMemoryCache.get(officialUrl) || '' : '';
+  const rawInitialSrc = offlineNow ? fallbackSvg : resolvedMedia.photoUrl || fallbackSvg;
+  const initialSrc =
+    rawInitialSrc && !rawInitialSrc.startsWith('data:') && isOgPhotoFailed(rawInitialSrc)
+      ? fallbackSvg
+      : rawInitialSrc;
+  const officialUrl = normalizeOgPhotoKey(resolvedMedia.officialSiteUrl);
+  const cachedOg = officialUrl && !isOgPhotoFailed(officialUrl) ? ogPhotoMemoryCache.get(officialUrl) || '' : '';
   const apiBase = resolvePlacePhotoApiBase();
   const displaySrc =
     !offlineNow && cachedOg && apiBase
@@ -3124,6 +3596,15 @@ function renderMagazinePhotoHtml({
 
 function applyMagazinePhotoFallback(img) {
   if (!img || !img.classList?.contains('magazine-photo-img')) return;
+  const failedSrc = normalizeOgPhotoKey(img.getAttribute('src') || '');
+  const officialSiteUrl = normalizeOgPhotoKey(img.dataset?.officialSiteUrl || '');
+  if (failedSrc && !failedSrc.startsWith('data:')) {
+    if (failedSrc.includes('mode=image') && officialSiteUrl) {
+      markOgPhotoFailed(officialSiteUrl);
+    } else {
+      markOgPhotoFailed(failedSrc);
+    }
+  }
   const mediaBox = typeof img.closest === 'function' ? img.closest('.magazine-card-media') : null;
   if (mediaBox) {
     mediaBox.classList.add('is-photo-fallback');
@@ -3170,11 +3651,11 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
   }
   if (offlineNow) return;
   const apiBase = resolvePlacePhotoApiBase();
-  if (!apiBase || typeof fetch !== 'function') return;
+  if (!apiBase || placePhotoEndpointUnavailable || typeof fetch !== 'function') return;
 
   for (const img of scopeEl.querySelectorAll('img.magazine-photo-img[data-official-site-url]')) {
-    const siteUrl = img.dataset.officialSiteUrl || '';
-    if (!siteUrl) continue;
+    const siteUrl = normalizeOgPhotoKey(img.dataset.officialSiteUrl || '');
+    if (!siteUrl || isOgPhotoFailed(siteUrl)) continue;
     const cached = ogPhotoMemoryCache.get(siteUrl);
     if (cached === '') continue;
     if (cached) {
@@ -3196,14 +3677,31 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
     if (ogPhotoInFlight.has(siteUrl)) continue;
     ogPhotoInFlight.add(siteUrl);
     fetchWithTimeout(`${apiBase}?url=${encodeURIComponent(siteUrl)}`, {}, 7000)
-      .then((res) => (res && res.ok ? res.json() : null))
+      .then((res) => {
+        if (!res) return null;
+        if (res.status === 404) {
+          const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+          if (!ct.includes('application/json')) {
+            placePhotoEndpointUnavailable = true;
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then((data) => {
         const ogUrl = data?.ok && typeof data.imageUrl === 'string' ? data.imageUrl : '';
+        if (!ogUrl) {
+          markOgPhotoFailed(siteUrl);
+          return;
+        }
         ogPhotoMemoryCache.set(siteUrl, ogUrl);
-        if (!ogUrl || !mainEl) return;
         const proxySrc = `${apiBase}?mode=image&img=${encodeURIComponent(ogUrl)}`;
-        for (const el of mainEl.querySelectorAll('img.magazine-photo-img[data-official-site-url]')) {
-          if (el.dataset.officialSiteUrl === siteUrl && !el.dataset.fallbackApplied) {
+        const targetImgs = new Set([
+          ...(mainEl ? mainEl.querySelectorAll('img.magazine-photo-img[data-official-site-url]') : []),
+          ...(planBSheetBodyEl ? planBSheetBodyEl.querySelectorAll('img.magazine-photo-img[data-official-site-url]') : []),
+        ]);
+        for (const el of targetImgs) {
+          if (normalizeOgPhotoKey(el.dataset.officialSiteUrl) === siteUrl && !el.dataset.fallbackApplied) {
             el.addEventListener(
               'load',
               () => {
@@ -3218,7 +3716,7 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
         }
       })
       .catch(() => {
-        ogPhotoMemoryCache.set(siteUrl, '');
+        markOgPhotoFailed(siteUrl);
       })
       .finally(() => {
         ogPhotoInFlight.delete(siteUrl);
@@ -3336,6 +3834,27 @@ function renderScheduleBizWarningBadgesHtml(warnings = []) {
         `<span class="badge ${w.severity === 'danger' ? 'badge-danger' : 'badge-amber'} schedule-biz-warning-badge is-${escapeHtml(w.type)}" data-biz-warning="${escapeHtml(w.type)}" title="${escapeHtml(w.detail || w.label)}">${escapeHtml(w.label)}</span>`,
     )
     .join('');
+}
+
+function renderPassportDepartureReminderHtml(resolved, { variant = 'card' } = {}) {
+  const reminder = getSpotContextualReminder(resolved, state);
+  if (!reminder) return '';
+  const dismissKey = getSpotReminderDismissKey(resolved, reminder);
+  const toneClass = reminder.tone ? ` is-tone-${escapeHtml(reminder.tone)}` : '';
+  return `
+    <div class="passport-depart-reminder is-${escapeHtml(variant)}${reminder.isFinalDay ? ' is-final-day' : ''}${toneClass}" data-reminder-kind="${escapeHtml(reminder.kind || '')}" data-reminder-key="${escapeHtml(dismissKey)}" role="note" aria-label="${escapeHtml(reminder.badge)}">
+      <span class="passport-depart-icon" aria-hidden="true">${escapeHtml(reminder.icon || '🛂')}</span>
+      <div class="passport-depart-body">
+        <strong>${escapeHtml(reminder.badge)}</strong>
+        <span class="passport-depart-text">${escapeHtml(reminder.text)}</span>
+      </div>
+      ${
+        dismissKey
+          ? `<button type="button" class="passport-depart-dismiss-btn" data-action="dismiss-spot-reminder" data-reminder-key="${escapeHtml(dismissKey)}" aria-label="${escapeHtml(reminder.badge)} 알림 닫기" title="알림 닫기">✕</button>`
+          : ''
+      }
+    </div>
+  `;
 }
 
 function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
@@ -3583,6 +4102,7 @@ function renderNowBanner(nowInfo, summary, activeData, nowMs = Date.now()) {
           ? `<div class="spot-conflict-box ${escapeHtml(resolved.conflictLevel)}">⚠️ ${escapeHtml(resolved.warnings.map((w) => `${w.label} (${w.detail})`).join(' · '))}</div>`
           : ''
       }
+      ${renderPassportDepartureReminderHtml(resolved, { variant: 'now' })}
       ${renderRainySpotAltStripHtml(resolved, activeData)}
       ${nowTransitOptionsHtml}
       <div class="now-actions">
@@ -3818,11 +4338,12 @@ function buildNearbyCriteriaSummaryParts(criteria) {
 }
 
 function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now()) {
+  const normalizedQuery = normalizeSearchInputText(nearbyRecoUiState.query);
   const reco = getNearbyRecommendations(activeData, state, {
     anchor: nearbyRecoUiState.anchor || undefined,
     kind: nearbyRecoUiState.kind,
     foodCategory: nearbyRecoUiState.foodCategory,
-    query: nearbyRecoUiState.query,
+    query: normalizedQuery,
     userCoords: gpsState.coords,
     spotId: nearbyRecoUiState.spotId,
     zone: nearbyRecoUiState.zone,
@@ -3948,8 +4469,31 @@ function renderNearbyRecoResultsHtml(activeData, currentDay, nowMs = Date.now())
           })
           .join('')
       : reco.isSearchActive
-        ? `<p class="small muted" style="margin:6px 0;">"${escapeHtml(reco.query)}"에 해당하는 맛집·장소가 없습니다. 다른 이름이나 메뉴명으로 검색하거나, ⚙️ 기준 변경에서 거리 범위를 넓혀 보세요.</p>`
-        : '<p class="small muted" style="margin:6px 0;">선택한 조건·기준에 맞는 추천이 없습니다. 메뉴 필터나 ⚙️ 기준 변경에서 거리·영업 조건을 조정해 보세요.</p>';
+        ? `
+          <div class="empty-state-box is-compact" role="status">
+            <strong class="small">"${escapeHtml(reco.query)}"에 맞는 추천 맛집·장소가 없습니다.</strong>
+            <div class="small muted">다른 이름이나 메뉴명으로 찾아보거나 검색어를 지워 전체 추천을 확인해 보세요.</div>
+            <div class="empty-state-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-action="clear-nearby-search">↺ 검색어 지우기</button>
+              ${
+                nearbyRecoUiState.kind !== 'all' || nearbyRecoUiState.foodCategory !== 'all'
+                  ? '<button type="button" class="btn btn-sm btn-soft" data-action="reset-nearby-filters">✨ 전체 필터 초기화</button>'
+                  : ''
+              }
+              <button type="button" class="btn btn-sm btn-ghost" data-action="open-nearby-criteria-settings">⚙️ 기준 변경</button>
+            </div>
+          </div>
+        `
+        : `
+          <div class="empty-state-box is-compact" role="status">
+            <strong class="small">선택한 조건에 맞는 주변 추천이 없습니다.</strong>
+            <div class="small muted">필터를 전체로 되돌리거나 거리·영업시간 기준을 넓혀 보세요.</div>
+            <div class="empty-state-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-action="reset-nearby-filters">✨ 전체 추천 보기</button>
+              <button type="button" class="btn btn-sm btn-soft" data-action="open-nearby-criteria-settings">⚙️ 기준 변경</button>
+            </div>
+          </div>
+        `;
 
   const resultsHtml = `
     ${
@@ -4218,23 +4762,32 @@ function renderFoodStampRallyCard(activeData, detailsKey = 'sched-food-stamps') 
     .join('');
 
   return `
-    <details class="card card-accordion info-card-accordion food-stamp-card" data-details-key="${escapeHtml(detailsKey)}" aria-label="먹거리 도장깨기">
+    <details class="card card-accordion info-card-accordion food-stamp-card${rally.isAllComplete ? ' is-complete' : ''}" data-details-key="${escapeHtml(detailsKey)}" aria-label="먹거리 도장깨기">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
           <div class="info-card-summary-title">🍽️ 먹거리 도장깨기</div>
           <div class="info-card-summary-sub">${escapeHtml(subtitleText)}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge ${rally.isAllComplete ? 'badge-matcha' : 'badge-accent'}">${rally.completedCount}/${rally.totalCount}</span>
+          <span class="badge ${rally.isAllComplete ? 'badge-matcha' : 'badge-accent'} food-stamp-progress-badge">${rally.completedCount}/${rally.totalCount} (${rally.percent}%)</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
       <div class="card-accordion-body">
         <div class="food-stamp-intro">
-          <div class="progress-track">
+          <div class="progress-track" role="progressbar" aria-valuenow="${rally.percent}" aria-valuemin="0" aria-valuemax="100" aria-label="먹거리 도장깨기 진행률">
             <div class="progress-fill matcha" style="${renderProgressFillStyle(rally.percent)}"></div>
           </div>
-          <p class="small muted" style="margin:6px 0 0;">남은 먹거리 ${rally.remainingCount}곳 · 일정 완료 체크 시 자동 연동, 아래 도장을 눌러 수동 체크도 가능합니다.</p>
+          ${
+            rally.isAllComplete
+              ? `
+                <div class="completion-notice-box food-stamp-complete-banner" role="status">
+                  <strong class="completion-notice-title">🎉 모든 일정 맛집 도장깨기 100% 완료! (${rally.completedCount}/${rally.totalCount})</strong>
+                  <p class="small completion-notice-sub">일정 완료 자동 연동과 수동 체크가 모두 반영되었습니다. 아래 도장을 눌러 개별 해제할 수 있습니다.</p>
+                </div>
+              `
+              : `<p class="small muted food-stamp-intro-note">진행률 ${rally.percent}% · 남은 먹거리 ${rally.remainingCount}곳 · 일정 완료 체크 시 자동 연동, 아래 도장을 눌러 수동 체크도 가능합니다.</p>`
+          }
         </div>
         <div class="food-stamp-grid">${stampsHtml}</div>
       </div>
@@ -5021,6 +5574,7 @@ function renderScheduleTab(summary) {
           </div>
           ${(() => {
             const expenseError = spotExpenseErrors[r.id] || '';
+            const expenseErrorId = `spot-expense-error-${r.id}`;
             const expenseInputVal =
               spotExpenseDrafts[r.id] ?? (r.actualJpy !== null ? formatSpotExpenseWithCommas(r.actualJpy) : '');
             return `
@@ -5033,10 +5587,11 @@ function renderScheduleTab(summary) {
                   placeholder="${count}인 실제 지출 엔화 (예: 7,500)"
                   value="${escapeHtml(expenseInputVal)}"
                   aria-invalid="${Boolean(expenseError)}"
+                  ${expenseError ? `aria-describedby="${escapeHtml(expenseErrorId)}"` : ''}
                 />
                 <button type="submit" class="btn btn-sm btn-primary">지출 저장</button>
               </form>
-              ${expenseError ? `<div class="field-error-text" role="alert">⚠️ ${escapeHtml(expenseError)}</div>` : ''}
+              ${expenseError ? `<div id="${escapeHtml(expenseErrorId)}" class="field-error-text" role="alert" aria-live="assertive" aria-atomic="true">⚠️ ${escapeHtml(expenseError)}</div>` : ''}
             `;
           })()}
           <form class="input-row" data-form="spot-note" data-spot-id="${escapeHtml(r.id)}">
@@ -5229,6 +5784,7 @@ function renderScheduleTab(summary) {
                 ? `<div class="spot-conflict-box ${escapeHtml(r.conflictLevel)}">⚠️ ${escapeHtml(r.warnings.map((w) => `${w.label}: ${w.detail}`).join(' · '))}</div>`
                 : ''
             }
+            ${!r.completed && !r.skipped ? renderPassportDepartureReminderHtml(r, { variant: 'card' }) : ''}
             ${!r.completed && !r.skipped ? renderRainySpotAltStripHtml(r, activeData) : ''}
             <div class="spot-actions is-simple">
               <button type="button" class="btn ${r.completed ? 'btn-matcha' : 'btn-ghost'}" data-action="toggle-complete" data-spot-id="${escapeHtml(r.id)}">
@@ -5267,10 +5823,22 @@ function renderScheduleTab(summary) {
       `
       : '';
 
+  const emptyDayScheduleHtml = `
+      <div class="empty-state-box is-compact empty-day-schedule-box">
+        <div class="small muted">아직 ${escapeHtml(currentDay.shortLabel)}에 등록된 일정이 없습니다. 아래에서 직접 추가하거나 주변 맛집·우천 추천에서 1탭으로 담아 보세요.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-action="jump-nearby-reco">🍽️ 주변 맛집 담기</button>
+          <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="details[data-details-key='custom-spot-add-${escapeHtml(currentDay.id)}'] summary">+ 일정 직접 추가</button>
+        </div>
+      </div>
+    `;
+
   const timelineHtml =
     remainingView.activeCount > 0
       ? remainingView.visibleSpots.map((sp, idx, arr) => renderSpotCardItem(sp, idx, arr)).join('')
-      : `<div class="small muted" style="margin:6px 0;">
+      : remainingView.pastCount === 0
+        ? emptyDayScheduleHtml
+        : `<div class="small muted" style="margin:6px 0;">
           <p style="margin:0 0 6px;">${
             hideCompletedSpots && remainingView.pastCount > 0
               ? `이 일차의 방문 완료·건너뛴 일정 ${remainingView.pastCount}건이 숨겨져 있으며 남은 일정이 없습니다.`
@@ -5495,8 +6063,8 @@ function renderQuickOnboardingCard(summaryData) {
 
     const wizOcrStatusHtml =
       flightOcr.status !== 'idle' && flightOcr.message
-        ? `<div class="async-status-bar ${flightOcr.status === 'running' ? 'is-loading' : flightOcr.status === 'error' ? 'is-error' : flightOcr.status === 'done' ? 'is-ready' : ''}" data-ocr-status="flight" role="status" aria-live="polite"><span>${escapeHtml(flightOcr.message)}</span></div>`
-        : '<div class="async-status-bar hidden" data-ocr-status="flight" role="status" aria-live="polite"></div>';
+        ? `<div class="async-status-bar ${flightOcr.status === 'running' ? 'is-loading' : flightOcr.status === 'error' ? 'is-error' : flightOcr.status === 'done' ? 'is-ready' : ''}" data-ocr-status="flight" role="${flightOcr.status === 'error' ? 'alert' : 'status'}" aria-live="${flightOcr.status === 'error' ? 'assertive' : 'polite'}" aria-atomic="true"><span>${escapeHtml(flightOcr.message)}</span></div>`
+        : '<div class="async-status-bar hidden" data-ocr-status="flight" role="status" aria-live="polite" aria-atomic="true"></div>';
 
     const wizardThumbStripHtml =
       flightAtts.length > 0
@@ -5718,7 +6286,7 @@ function renderQuickOnboardingCard(summaryData) {
   const quickIntroHtml = !initialArrivalSpot && !initialNearbyZone ? renderQuickIntroCardHtml() : '';
   const showBlankFlightStartOnly = !hasUserTripPlan(state) && !state.quickGuideDismissed;
   if (showBlankFlightStartOnly) {
-    return renderScheduleTopSummaryHtml(summary) + renderWizardFlightStartHtml();
+    return renderScheduleTopSummaryHtml(summary) + renderWizardFlightStartHtml() + renderPwaInstallBarHtml();
   }
 
   const firstRunCtaBarHtml = needsFlightStartWizard
@@ -5752,7 +6320,7 @@ function renderQuickOnboardingCard(summaryData) {
         <section class="custom-spot-add-card" aria-label="이 일차에 새 스팟 추가">
           <details class="custom-spot-add-details" data-details-key="custom-spot-add-${escapeHtml(currentDay.id)}">
             <summary class="custom-spot-add-summary">➕ ${escapeHtml(currentDay.shortLabel)}에 카페·식당·쇼핑 직접 추가</summary>
-            <form class="custom-spot-form-grid" data-form="add-custom-spot" data-day-id="${escapeHtml(currentDay.id)}">
+            <form class="custom-spot-form-grid" data-form="add-custom-spot" data-day-id="${escapeHtml(currentDay.id)}" novalidate>
               <label class="field-label">
                 장소명 (필수)
                 <input type="text" name="name" class="input" placeholder="예: 블루보틀 우메다" required />
@@ -5811,15 +6379,6 @@ function renderQuickOnboardingCard(summaryData) {
       </div>
     `
         : '';
-    const emptyDayScheduleHtml = `
-      <div class="empty-state-box is-compact empty-day-schedule-box">
-        <div class="small muted">아직 ${escapeHtml(currentDay.shortLabel)}에 등록된 일정이 없습니다. 아래에서 직접 추가하거나 주변 맛집·우천 추천에서 1탭으로 담아 보세요.</div>
-        <div class="empty-state-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-action="jump-nearby-reco">🍽️ 주변 맛집 담기</button>
-          <button type="button" class="btn btn-sm btn-soft" data-action="focus-selector" data-target="details[data-details-key='custom-spot-add-${escapeHtml(currentDay.id)}'] summary">+ 일정 직접 추가</button>
-        </div>
-      </div>
-    `;
     const skippedRows = dayEval.spots.filter((r) => r.skipped);
     const skippedRowsHtml = skippedRows.length
       ? `<details class="simple-skipped" data-details-key="simple-skipped-${escapeHtml(currentDay.id)}">
@@ -5840,6 +6399,7 @@ function renderQuickOnboardingCard(summaryData) {
         const nowHtml = renderNowBanner(nowInfo, summary, activeData, nowMs);
         return nowHtml ? `<h2 class="simple-section-title">📍 현재 일정</h2>${nowHtml}${renderFieldQuickBarHtml()}` : renderFieldQuickBarHtml();
       })()}
+      ${renderPwaInstallBarHtml()}
       ${renderSimpleTimelineHeadHtml(activeData, currentDay, dayEval)}
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
         <summary>🗓️ 전체 일정</summary>
@@ -5862,6 +6422,7 @@ function renderQuickOnboardingCard(summaryData) {
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${renderFieldQuickBarHtml()}
+    ${renderPwaInstallBarHtml()}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
     <details class="card card-accordion info-card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
       <summary class="card-accordion-summary info-card-summary">
@@ -6109,100 +6670,6 @@ function renderShoppingSection(rate) {
           </div>
         </form>
         <div class="list-stack">${storeBlocksHtml}</div>
-      </div>
-    </details>
-  `;
-}
-
-function renderYenChipBreakdown(walletObj) {
-  return YEN_DENOMINATIONS.filter((d) => Number(walletObj?.[d] || 0) > 0)
-    .map((d) => `<span class="badge">${formatJpy(d)} × ${Number(walletObj[d])}</span>`)
-    .join('');
-}
-
-function renderYenWalletSection() {
-  const wallet = state?.yenWallet || {};
-  let totalHeldJpy = 0;
-  let totalCoinCount = 0;
-  for (const d of YEN_DENOMINATIONS) {
-    const cnt = Number(wallet[d] || 0);
-    totalHeldJpy += d * cnt;
-    if (d < 1000) totalCoinCount += cnt;
-  }
-
-  const denomCellsHtml = YEN_DENOMINATIONS.map((denom) => {
-    const cnt = Number(wallet[denom] || 0);
-    return `
-      <div class="yen-denom-cell">
-        <strong class="small">${denom >= 1000 ? '💴' : '🪙'} ${formatJpy(denom)}</strong>
-        <div class="yen-denom-stepper">
-          <button type="button" class="btn btn-sm btn-ghost" data-action="yen-wallet-step" data-denom="${denom}" data-delta="-1" aria-label="${denom}엔 1개 줄이기">-</button>
-          <input type="number" inputmode="numeric" class="input" min="0" max="999" step="1" value="${cnt}" data-yen-denom="${denom}" aria-label="${denom}엔 보유 개수" />
-          <button type="button" class="btn btn-sm btn-ghost" data-action="yen-wallet-step" data-denom="${denom}" data-delta="1" aria-label="${denom}엔 1개 늘리기">+</button>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  let resultHtml = '';
-  if (yenPayResult) {
-    if (!yenPayResult.ok) {
-      resultHtml = `
-        <div class="yen-result-box is-error" role="status" aria-live="polite">
-          <strong class="small" style="color:var(--danger);">⚠️ ${escapeHtml(yenPayResult.message || '지불 계산을 완료하지 못했습니다.')}</strong>
-        </div>
-      `;
-    } else {
-      const usedChips = renderYenChipBreakdown(yenPayResult.used) || '<span class="small muted">0엔</span>';
-      const changeChips =
-        yenPayResult.changeJpy > 0
-          ? renderYenChipBreakdown(yenPayResult.changeBreakdown)
-          : '<span class="badge badge-matcha">거스름돈 없음 (딱 맞음!)</span>';
-      resultHtml = `
-        <div class="yen-result-box" aria-live="polite">
-          <div class="input-row" style="justify-content:space-between;">
-            <strong>✨ 추천 지불 ${formatJpy(yenPayResult.paidJpy)} → 거스름돈 ${formatJpy(yenPayResult.changeJpy)}</strong>
-            <span class="badge badge-matcha">잔돈 동전 ${yenPayResult.changeCoinCount}개 · 결제 후 동전 ${yenPayResult.remainingCoinCount}개</span>
-          </div>
-          <div>
-            <div class="small muted" style="margin-bottom:4px;">내야 할 지폐·동전</div>
-            <div class="yen-chip-row">${usedChips}</div>
-          </div>
-          <div>
-            <div class="small muted" style="margin-bottom:4px;">받을 거스름돈</div>
-            <div class="yen-chip-row">${changeChips}</div>
-          </div>
-          <div class="input-row" style="justify-content:flex-end;">
-            <button type="button" class="btn btn-sm btn-matcha" data-action="apply-yen-payment">✓ 결제 반영 (내 지갑 업데이트)</button>
-          </div>
-        </div>
-      `;
-    }
-  }
-
-  return `
-    <details class="card card-accordion info-card-accordion yen-wallet-card" id="yen-wallet-section" data-section-key="yen-wallet" data-details-key="budget-yen-wallet" aria-label="엔화 지폐·동전 최소 거스름돈 계산기">
-      <summary class="card-accordion-summary info-card-summary">
-        <div class="info-card-summary-main">
-          <div class="info-card-summary-title">🪙 엔화 잔돈 계산기</div>
-          <div class="info-card-summary-sub">🔒 내 폰 전용 지갑 · 보유 권종 기준 동전 최소화 지불 조합 계산</div>
-        </div>
-        <div class="info-card-summary-right">
-          <span class="badge badge-accent" id="yen-wallet-total-badge">${formatJpy(totalHeldJpy)}</span>
-          <span class="info-card-chevron" aria-hidden="true">▾</span>
-        </div>
-      </summary>
-      <div class="card-accordion-body">
-        <div class="yen-wallet-grid">${denomCellsHtml}</div>
-        <form class="input-row" data-form="yen-payment-calc" style="align-items:flex-end;">
-          <label class="field-label" style="flex:1 1 160px;min-width:0;max-width:100%;">
-            결제할 금액 (JPY)
-            <input type="number" name="targetJpy" class="input" min="1" step="1" placeholder="예: 680" value="${escapeHtml(yenPayTargetInput)}" required />
-          </label>
-          <button type="submit" class="btn btn-primary">🧮 최적 지불 계산</button>
-          <button type="button" class="btn btn-ghost" data-action="reset-yen-wallet">지갑 초기화</button>
-        </form>
-        ${resultHtml}
       </div>
     </details>
   `;
@@ -7177,7 +7644,7 @@ function renderBookingAttachmentPanel(slot) {
   const statusHtml =
     ocr.status !== 'idle' && ocr.message
       ? `
-        <div class="async-status-bar ${ocrStatusClass}" data-ocr-status="${escapeHtml(slot)}" role="status" aria-live="polite">
+        <div class="async-status-bar ${ocrStatusClass}" data-ocr-status="${escapeHtml(slot)}" role="${ocr.status === 'error' ? 'alert' : 'status'}" aria-live="${ocr.status === 'error' ? 'assertive' : 'polite'}" aria-atomic="true">
           <span>${escapeHtml(ocr.message)}</span>
           ${
             ocr.status === 'error'
@@ -7191,7 +7658,7 @@ function renderBookingAttachmentPanel(slot) {
           }
         </div>
       `
-      : `<div class="async-status-bar hidden" data-ocr-status="${escapeHtml(slot)}" aria-live="polite"></div>`;
+      : `<div class="async-status-bar hidden" data-ocr-status="${escapeHtml(slot)}" role="status" aria-live="polite" aria-atomic="true"></div>`;
 
   return `
     <div class="booking-attachment-panel" data-attachment-slot="${escapeHtml(slot)}">
@@ -8082,13 +8549,14 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
   const totalCount = groupProgress ? groupProgress.total : part.totalCount;
   const percent = groupProgress ? groupProgress.percent : part.percent;
   const isCompletedExpanded = expandedCompletedChecklists.has(groupId);
+  const isGroupComplete = totalCount > 0 && part.activeCount === 0;
 
   const renderCheckItemBtn = (item) => {
     const checked = checkedSet.has(item.id);
     return `
       <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
         <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
-        <span>
+        <span class="check-copy">
           <div class="check-title">${escapeHtml(item.label)}</div>
           <div class="check-hint">${escapeHtml(item.hint)}</div>
         </span>
@@ -8099,7 +8567,9 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
   const activeItemsHtml =
     part.activeCount > 0
       ? part.activeItems.map(renderCheckItemBtn).join('')
-      : '<p class="small muted" style="margin:4px 0;">✅ 이 그룹의 모든 준비물을 완료했습니다!</p>';
+      : isGroupComplete
+        ? `<div class="completion-notice-box is-compact checklist-group-complete-note" role="status">✅ 이 그룹의 모든 준비물을 완료했습니다! (${percent}%)</div>`
+        : '<p class="small muted" style="margin:4px 0;">등록된 준비물이 없습니다.</p>';
 
   const completedSectionHtml =
     part.completedCount > 0
@@ -8115,21 +8585,25 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
       : '';
 
   return `
-    <details class="card card-accordion info-card-accordion" data-section-key="checklist-${escapeHtml(groupId)}" data-details-key="cl-group-${escapeHtml(groupId)}">
+    <details class="card card-accordion info-card-accordion checklist-group-card${isGroupComplete ? ' is-complete' : ''}" data-section-key="checklist-${escapeHtml(groupId)}" data-details-key="cl-group-${escapeHtml(groupId)}">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
           <div class="info-card-summary-title">${escapeHtml(title)}</div>
           <div class="info-card-summary-sub">${escapeHtml(
-            part.activeCount > 0 ? `미완료 ${part.activeCount}개 · 내 폰 전용` : '완료 · 내 폰 전용',
+            part.activeCount > 0
+              ? `미완료 ${part.activeCount}개 · 내 폰 전용`
+              : isGroupComplete
+                ? '✅ 100% 완료 · 내 폰 전용'
+                : '항목 없음 · 내 폰 전용',
           )}</div>
         </div>
         <div class="info-card-summary-right">
-          <span class="badge badge-matcha">${doneCount}/${totalCount}</span>
+          <span class="badge badge-matcha checklist-group-badge">${doneCount}/${totalCount} (${percent}%)</span>
           <span class="info-card-chevron" aria-hidden="true">▾</span>
         </div>
       </summary>
       <div class="card-accordion-body">
-        <div class="progress-track" style="margin-bottom:10px;">
+        <div class="progress-track" style="margin-bottom:10px;" role="progressbar" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100" aria-label="${escapeHtml(title)} 진행률">
           <div class="progress-fill matcha" style="${renderProgressFillStyle(percent)}"></div>
         </div>
         <div class="list-stack">
@@ -8186,7 +8660,7 @@ function stopAllSpeech() {
       // ignore abort error
     }
   }
-  stopSpeech(typeof window !== 'undefined' ? window.speechSynthesis : globalThis?.speechSynthesis);
+  stopSpeech(getSafeSpeechSynthesis());
   if (activePhraseAudioCleanup) {
     const cleanup = activePhraseAudioCleanup;
     activePhraseAudioCleanup = null;
@@ -8230,9 +8704,23 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
   const fallbackToWebSpeech = () => {
     if (fellBack || playbackId !== speechPlaybackSeq) return;
     fellBack = true;
-    const res = speakText(text, { lang, rate: safeRate, voiceGender: activeSpeechVoiceGender });
+    const res = speakText(text, {
+      lang,
+      rate: safeRate,
+      voiceGender: activeSpeechVoiceGender,
+      speechSynthesisObj: getSafeSpeechSynthesis(),
+      UtteranceCtor: getSafeSpeechUtteranceCtor(),
+    });
     if (!res.ok) {
-      showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
+      if (res.reason === 'unsupported') {
+        showToast(
+          inAppBrowserInfo.isInApp
+            ? '인앱 브라우저에서는 음성 읽기가 제한됩니다. 큰 글씨 카드를 보여주거나 외부 브라우저에서 열어 주세요.'
+            : '이 브라우저에서는 음성 읽기가 지원되지 않습니다. 큰 글씨 카드를 보여주거나 외부 브라우저에서 열어 주세요.',
+        );
+      } else {
+        showToast(res.message || '음성 읽기가 지원되지 않는 브라우저입니다. 큰 글씨 카드를 보여주세요.');
+      }
     } else if (
       (activeSpeechVoiceGender === 'male' && !res.matchedGender) ||
       (activeSpeechVoiceGender === 'female' && res.usedPitchFallback)
@@ -8304,7 +8792,17 @@ function playSpeechFeedback(text, { lang = 'ja-JP', rate = 1.0, phraseId = '', i
       audio.src = sourceUrl;
       if (typeof audio.load === 'function') audio.load();
     }
-    const playPromise = typeof audio.play === 'function' ? audio.play() : null;
+    if (typeof audio.play !== 'function') {
+      handleError();
+      return;
+    }
+    let playPromise = null;
+    try {
+      playPromise = audio.play();
+    } catch {
+      handleError();
+      return;
+    }
     if (playPromise && typeof playPromise.then === 'function') {
       playPromise.then(
         () => {
@@ -8654,18 +9152,33 @@ function renderChecklistTab() {
     })
     .join('');
 
+  const isAllChecklistComplete = clProgress.total > 0 && clProgress.remaining === 0;
+
   return `
     <h2 class="simple-section-title checklist-section-label">🎒 여행 준비 · 현장 도구</h2>
 
-    <section class="card checklist-summary-card" aria-label="출국 및 귀국 준비물 완료율 요약">
-      <div class="input-row" style="justify-content:space-between;margin-bottom:8px;">
-        <h2 class="section-title" style="margin:0;">🧳 준비물 완료율</h2>
-        <span class="badge badge-matcha" style="font-size:0.9rem;">${clProgress.completed}/${clProgress.total} (${clProgress.percent}%)</span>
+    <section class="card checklist-summary-card${isAllChecklistComplete ? ' is-complete' : ''}" aria-label="출국 및 귀국 준비물 완료율 요약">
+      <div class="input-row checklist-summary-head">
+        <h2 class="section-title checklist-summary-title">🧳 준비물 완료율</h2>
+        <span class="badge badge-matcha checklist-summary-badge">${clProgress.completed}/${clProgress.total} (${clProgress.percent}%)</span>
       </div>
-      <div class="progress-track">
+      <div class="progress-track" role="progressbar" aria-valuenow="${clProgress.percent}" aria-valuemin="0" aria-valuemax="100" aria-label="준비물 전체 완료율">
         <div class="progress-fill matcha" style="${renderProgressFillStyle(clProgress.percent)}"></div>
       </div>
-      <p class="small muted" style="margin:8px 0 0;">${clProgress.remaining === 0 ? '모든 준비물을 완료했습니다!' : `남은 ${clProgress.remaining}개 · 🔒 내 폰 전용 보관`}</p>
+      ${
+        isAllChecklistComplete
+          ? `
+            <div class="completion-notice-box checklist-complete-banner" role="status">
+              <strong class="completion-notice-title">🎉 모든 준비물을 완료했습니다! (${clProgress.percent}%)</strong>
+              <p class="small completion-notice-sub">출발 전·현지 준비물 ${clProgress.total}개 모두 체크 완료 · 🔒 내 폰 전용 보관</p>
+            </div>
+          `
+          : `<p class="small muted checklist-summary-note">${
+              clProgress.total === 0
+                ? '등록된 준비물이 없습니다 · 🔒 내 폰 전용 보관'
+                : `남은 ${clProgress.remaining}개 · 🔒 내 폰 전용 보관`
+            }</p>`
+      }
     </section>
 
     ${renderChecklistGroup('preTrip', '🧳 출발 전 준비물', TRIP_DATA.checklist.preTrip, clProgress.groups.preTrip)}
@@ -8732,6 +9245,8 @@ function renderChecklistTab() {
       </div>
       <p class="small muted" style="margin:8px 0 0;">이 폰에만 저장됩니다. 숨긴 내용은 지워지지 않습니다.</p>
     </section>
+
+    ${renderPwaInstallCardHtml()}
 
     ${isSimpleMode() ? '' : renderScheduleToolsCardHtml()}
 
@@ -8958,7 +9473,7 @@ function renderChecklistTab() {
 
 function isElementFocusableVisible(el) {
   if (!el || el.nodeType !== 1 || !el.isConnected || el.disabled) return false;
-  if (el.closest?.('.hidden') || el.closest?.('[aria-hidden="true"]')) return false;
+  if (el.closest?.('.hidden') || el.closest?.('[aria-hidden="true"]') || el.closest?.('[inert]')) return false;
   const closedDetails = el.closest?.('details:not([open])');
   if (closedDetails) {
     const summaryEl = el.closest?.('summary');
@@ -8976,6 +9491,8 @@ function isElementFocusableVisible(el) {
 function getTopmostOpenDialogEl() {
   if (typeof document === 'undefined') return null;
   const candidates = [
+    rowMenuEl?.open ? rowMenuEl : null,
+    document.getElementById('manual-copy-fallback-modal'),
     imageViewerModalEl,
     vjwModalEl,
     arrivalModalEl,
@@ -8985,7 +9502,11 @@ function getTopmostOpenDialogEl() {
     planBSheetEl,
   ];
   for (const el of candidates) {
-    if (el && !el.classList.contains('hidden') && el.getAttribute('aria-hidden') !== 'true') {
+    if (
+      el &&
+      !el.classList.contains('hidden') &&
+      (el.getAttribute('aria-hidden') !== 'true' || el.hasAttribute('data-overlay-stacked-inert'))
+    ) {
       return el;
     }
   }
@@ -9037,6 +9558,14 @@ function buildOverlayOpenerSelector(el) {
     selector = `#arrival-confirm-modal ${selector}`;
   } else if (el.closest?.('#phrase-overlay')) {
     selector = `#phrase-overlay ${selector}`;
+  } else if (el.closest?.('.now-card')) {
+    selector = `.now-card ${selector}`;
+  } else if (el.closest?.('.first-run-cta-bar')) {
+    selector = `.first-run-cta-bar ${selector}`;
+  } else if (el.closest?.('.onboarding-card')) {
+    selector = `.onboarding-card ${selector}`;
+  } else if (el.closest?.('.profile-bar')) {
+    selector = `.profile-bar ${selector}`;
   } else {
     const spotCard = el.closest?.('[id^="spot-card-"]');
     if (spotCard?.id) {
@@ -9055,10 +9584,10 @@ function captureOverlayOpener(overlayKey, triggerEl = null) {
   if (!overlayKey || typeof document === 'undefined') return;
   let target = null;
   if (triggerEl && triggerEl.nodeType === 1) {
-    if (triggerEl.matches?.('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])')) {
+    if (triggerEl.matches?.('button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])')) {
       target = triggerEl;
     } else {
-      target = triggerEl.closest?.('button, a[href], [tabindex]:not([tabindex="-1"])') || null;
+      target = triggerEl.closest?.('button, a[href], summary, [tabindex]:not([tabindex="-1"])') || null;
       if (!target && triggerEl.dataset?.action) {
         const container =
           triggerEl.closest?.('#vjw-qr-modal, #basic-info-sheet, #planb-sheet, #reset-confirm-modal, #arrival-confirm-modal, #phrase-overlay, main, .app-shell') ||
@@ -9157,17 +9686,39 @@ function renderPlanBOptionCardsHtml({
   count,
   categoryMetaMap,
 }) {
+  const cleanSearch = normalizeSearchInputText(planBFoodSearchQuery);
   const candidateList = isFoodSpot
-    ? getNearbyFoodOptions(spot, activeData, activeFoodCategory, planBFoodSearchQuery)
+    ? getNearbyFoodOptions(spot, activeData, activeFoodCategory, cleanSearch)
     : spot.planBs || [];
-  const cleanSearch = String(planBFoodSearchQuery || '').trim();
 
   if (!candidateList.length) {
-    return isFoodSpot
-      ? cleanSearch
-        ? `<p class="small muted">"${escapeHtml(cleanSearch)}"에 해당하는 맛집이 없습니다. 다른 이름이나 카테고리로 찾아보세요.</p>`
-        : '<p class="small muted">해당 카테고리의 근처 맛집이 없습니다. 상단 "전체"를 눌러 확인하세요.</p>'
-      : '<p class="small muted">이 일정은 고정 대안이 없으며 아래에서 직접 수정하거나 빼기를 선택할 수 있습니다.</p>';
+    if (!isFoodSpot) {
+      return '<p class="small muted">이 일정은 고정 대안이 없으며 아래에서 직접 수정하거나 빼기를 선택할 수 있습니다.</p>';
+    }
+    return cleanSearch
+      ? `
+        <div class="empty-state-box is-compact" role="status">
+          <strong class="small">"${escapeHtml(cleanSearch)}"에 해당하는 대체 맛집이 없습니다.</strong>
+          <div class="small muted">다른 이름이나 카테고리로 찾아보거나 검색어를 지워 보세요.</div>
+          <div class="empty-state-actions">
+            <button type="button" class="btn btn-sm btn-primary" data-action="clear-planb-search">↺ 검색어 지우기</button>
+            ${
+              activeFoodCategory !== 'all'
+                ? '<button type="button" class="btn btn-sm btn-soft" data-action="select-food-category" data-category-id="all">✨ 전체 카테고리 보기</button>'
+                : ''
+            }
+          </div>
+        </div>
+      `
+      : `
+        <div class="empty-state-box is-compact" role="status">
+          <strong class="small">해당 카테고리의 근처 맛집이 없습니다.</strong>
+          <div class="small muted">전체 카테고리로 되돌려 다른 추천 맛집을 확인해 보세요.</div>
+          <div class="empty-state-actions">
+            <button type="button" class="btn btn-sm btn-primary" data-action="select-food-category" data-category-id="all">✨ 전체 맛집 보기</button>
+          </div>
+        </div>
+      `;
   }
 
   return candidateList
@@ -9435,7 +9986,7 @@ function renderPlanBSheet() {
   const visitSectionHtml = `
     <section class="sheet-section" id="spot-visit-section">
       <h3 class="sheet-section-title">🕒 방문 시각</h3>
-      <form data-form="spot-visit-time" data-spot-id="${escapeHtml(spot.id)}">
+      <form data-form="spot-visit-time" data-spot-id="${escapeHtml(spot.id)}" novalidate>
         <label class="field-label">
           ${visitInputLabel}
           <span class="input-row">
@@ -9446,7 +9997,7 @@ function renderPlanBSheet() {
       </form>
       ${
         resolved.hotelLegMin !== null && visitMin !== null
-          ? `<form data-form="spot-hotel-depart" data-spot-id="${escapeHtml(spot.id)}" data-leg-min="${resolved.hotelLegMin}">
+          ? `<form data-form="spot-hotel-depart" data-spot-id="${escapeHtml(spot.id)}" data-leg-min="${resolved.hotelLegMin}" novalidate>
         <label class="field-label">
           숙소에서 나오는 시각 (이동·여유 ${resolved.hotelLegMin}분)
           <span class="input-row">
@@ -9454,6 +10005,11 @@ function renderPlanBSheet() {
             <button type="submit" class="btn btn-primary">저장</button>
           </span>
         </label>
+        <div class="small passport-sheet-hint">${
+          resolved.isFinalDayHotelDeparture
+            ? '🛂❄️ 숙소에서 나오기 전 실물 여권과 냉장고에 둔 마운자로(보냉백·기내 가방)를 꼭 챙기세요.'
+            : '🛂 숙소에서 나오기 전 실물 여권을 꼭 챙기세요.'
+        }</div>
       </form>`
           : ''
       }
@@ -9466,7 +10022,7 @@ function renderPlanBSheet() {
   const customEditSectionHtml = `
     <section class="sheet-section">
       <h3 class="sheet-section-title">✏️ 다른 장소로 직접 수정</h3>
-      <form class="form-grid" data-form="custom-spot" data-spot-id="${escapeHtml(spot.id)}" data-prev-name="${escapeHtml(resolved.name)}" data-prev-map-query="${escapeHtml(resolved.mapQuery)}">
+      <form class="form-grid" data-form="custom-spot" data-spot-id="${escapeHtml(spot.id)}" data-prev-name="${escapeHtml(resolved.name)}" data-prev-map-query="${escapeHtml(resolved.mapQuery)}" novalidate>
         <label class="field-label">
           변경할 장소·일정명
           <input type="text" name="name" class="input" value="${escapeHtml(resolved.name)}" placeholder="예: 츠텐카쿠 전망대 또는 이치란" required />
@@ -10659,8 +11215,8 @@ async function startArrivalWatch({ silent = false, isAuto = false, requestNotifi
     (err) => {
       const msg =
         err && err.code === 1
-          ? '위치 권한이 거부되어 도착 자동 알림을 켰을 수 없습니다.'
-          : 'GPS 신호를 받아오지 못해 도착 감지를 일시 중지했습니다.';
+          ? '위치 권한이 거부되어 도착 자동 알림을 켤 수 없습니다. 브라우저 설정에서 위치 권한을 허용해 주세요.'
+          : 'GPS 신호가 약해 도착 감지를 잠시 멈췄습니다. 실외로 이동한 뒤 다시 켜 주세요.';
       stopArrivalWatch({ silent: true });
       gpsState = { ...gpsState, status: 'error', error: msg };
       renderInBackground();
@@ -10860,9 +11416,18 @@ function readFallbackBackupInfo() {
   });
 }
 
-function renderFatalErrorFallback(err) {
-  if (hasFatalRenderError) return;
+function renderFatalErrorFallback(err, { source = 'render' } = {}) {
+  if (
+    hasFatalRenderError &&
+    typeof document !== 'undefined' &&
+    document.querySelector('.fatal-error-card')
+  ) {
+    return;
+  }
   hasFatalRenderError = true;
+  if (typeof window !== 'undefined') {
+    window.__OSAKA_APP_BOOTED__ = true;
+  }
 
   try {
     activeDrag = null;
@@ -10885,11 +11450,44 @@ function renderFatalErrorFallback(err) {
     pendingResetScope = null;
     activePhraseId = null;
     activeCustomOverlay = null;
+    manualCopyModalOpen = false;
+    if (typeof manualCopyModalCleanup === 'function') {
+      manualCopyModalCleanup({ preserveScrollLock: false });
+    }
     stopAllSpeech();
+    overlayScrollLocked = false;
+    overlayLockedScrollY = 0;
     if (typeof document !== 'undefined') {
-      for (const elId of ['image-viewer-modal', 'vjw-qr-modal', 'arrival-confirm-modal', 'basic-info-sheet', 'planb-sheet', 'reset-confirm-modal', 'phrase-overlay']) {
+      for (const elId of [
+        'image-viewer-modal',
+        'vjw-qr-modal',
+        'arrival-confirm-modal',
+        'basic-info-sheet',
+        'planb-sheet',
+        'reset-confirm-modal',
+        'phrase-overlay',
+      ]) {
         const el = document.getElementById(elId);
-        if (el) el.classList.add('hidden');
+        if (el) {
+          el.classList.add('hidden');
+          el.setAttribute('aria-hidden', 'true');
+          el.inert = false;
+          el.removeAttribute('inert');
+          el.removeAttribute('data-overlay-stacked-inert');
+        }
+      }
+      const manualModalEl = document.getElementById('manual-copy-fallback-modal');
+      if (manualModalEl) manualModalEl.remove();
+      const shellEl = appShellEl || document.querySelector('.app-shell');
+      if (shellEl) {
+        shellEl.inert = false;
+        shellEl.removeAttribute('inert');
+        shellEl.removeAttribute('aria-hidden');
+      }
+      document.documentElement?.classList?.remove('is-overlay-scroll-locked');
+      if (document.body) {
+        document.body.classList.remove('is-overlay-scroll-locked');
+        document.body.style.top = '';
       }
     }
   } catch {
@@ -10909,10 +11507,18 @@ function renderFatalErrorFallback(err) {
       clearTimeout(toastTimer);
       toastTimer = null;
     }
+    if (toastClearTimer) {
+      clearTimeout(toastClearTimer);
+      toastClearTimer = null;
+    }
     if (actionCheckPopTimer) {
       clearTimeout(actionCheckPopTimer);
       actionCheckPopTimer = null;
     }
+    syncSessionSeq += 1;
+    offlineQueueFlushingSessionSeq = 0;
+    manualSyncInFlight = false;
+    clearOfflineQueueRetryTimer();
     if (tripSyncClient) {
       tripSyncClient.destroy();
       tripSyncClient = null;
@@ -10926,18 +11532,30 @@ function renderFatalErrorFallback(err) {
     const host =
       typeof document !== 'undefined' ? document.getElementById('app-main') || document.body : null;
     if (!host) return;
+    host.style.minHeight = '';
+
+    const headingText =
+      source === 'window-error'
+        ? '⚠️ 실행 중 오류가 발생했습니다'
+        : source === 'unhandledrejection'
+          ? '⚠️ 비동기 작업 처리 중 오류가 발생했습니다'
+          : source === 'recover'
+            ? '⚠️ 자동 화면 복구 중 오류가 다시 발생했습니다'
+            : '⚠️ 화면 표시 중 오류가 발생했습니다';
 
     host.innerHTML = `
-      <section class="fatal-error-card" role="alert">
-        <h2>⚠️ 화면 표시 중 오류가 발생했습니다</h2>
-        <p class="small">입력한 여행 기록은 브라우저 저장소에 안전하게 남아 있습니다. 먼저 아래 버튼으로 현재 데이터 JSON을 백업·복사한 뒤 안전 새로고침을 실행해 주세요.</p>
+      <section class="fatal-error-card" role="alert" tabindex="-1" data-error-source="${escapeHtml(source)}">
+        <h2>${headingText}</h2>
+        <p class="small">입력한 여행 기록은 브라우저 저장소에 안전하게 남아 있습니다. 아래 버튼으로 화면 복구·새로고침을 시도하거나 먼저 현재 데이터 JSON을 백업·복사하세요.</p>
         <pre class="fatal-error-detail">${escapeHtml(rawErrorText)}</pre>
         <div class="fatal-error-actions">
+          <button type="button" id="fatal-recover-btn" class="btn btn-primary">🛠️ 화면 복구 시도</button>
+          <button type="button" id="fatal-reload-btn" class="btn btn-soft">🔄 안전 새로고침</button>
+          <button type="button" id="fatal-clear-cache-btn" class="btn btn-soft">🧹 캐시 비우고 복구</button>
           <button type="button" id="fatal-download-json-btn" class="btn btn-matcha">⬇️ 현재 데이터 JSON 즉시 백업</button>
-          <button type="button" id="fatal-copy-json-btn" class="btn btn-soft">📋 JSON 복사</button>
-          <button type="button" id="fatal-reload-btn" class="btn btn-primary">🔄 안전 새로고침</button>
+          <button type="button" id="fatal-copy-json-btn" class="btn btn-ghost">📋 JSON 복사</button>
         </div>
-        <p id="fatal-copy-status" class="small muted" role="status"></p>
+        <p id="fatal-copy-status" class="small muted" role="status" aria-live="polite" aria-atomic="true"></p>
         <div id="fatal-backup-textarea-wrap" class="fatal-backup-fallback hidden">
           <label class="small muted" for="fatal-backup-textarea">자동 다운로드·복사가 제한된 환경에서는 아래 백업 JSON을 길게 눌러 전체 복사해 보관하세요.</label>
           <textarea id="fatal-backup-textarea" class="fatal-backup-textarea" readonly></textarea>
@@ -10945,6 +11563,8 @@ function renderFatalErrorFallback(err) {
       </section>
     `;
 
+    const recoverBtn = document.getElementById('fatal-recover-btn');
+    const clearCacheBtn = document.getElementById('fatal-clear-cache-btn');
     const downloadBtn = document.getElementById('fatal-download-json-btn');
     const copyBtn = document.getElementById('fatal-copy-json-btn');
     const reloadBtn = document.getElementById('fatal-reload-btn');
@@ -10965,6 +11585,57 @@ function renderFatalErrorFallback(err) {
       }
     };
 
+    if (recoverBtn) {
+      recoverBtn.addEventListener('click', () => {
+        hasFatalRenderError = false;
+        bootLoadError = null;
+        skipNextScrollRestore = true;
+        try {
+          if (!state || typeof state !== 'object' || !Array.isArray(state.completedSpotIds)) {
+            const loaded = profileStore?.loadActiveState?.(TRIP_DATA);
+            state = loaded?.state || createInitialState(TRIP_DATA);
+          }
+        } catch {
+          state = createInitialState(TRIP_DATA);
+        }
+        try {
+          render();
+          showToast('✓ 화면을 복구했습니다.');
+        } catch (recoverErr) {
+          renderFatalErrorFallback(recoverErr, { source: 'recover' });
+        }
+      });
+    }
+
+    if (clearCacheBtn) {
+      clearCacheBtn.addEventListener('click', () => {
+        clearCacheBtn.disabled = true;
+        if (statusEl) statusEl.textContent = '캐시와 서비스 워커를 정리한 뒤 다시 불러옵니다...';
+        const tasks = [];
+        try {
+          if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+            tasks.push(
+              caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))),
+            );
+          }
+          if (typeof navigator !== 'undefined' && navigator?.serviceWorker?.getRegistrations) {
+            tasks.push(
+              navigator.serviceWorker
+                .getRegistrations()
+                .then((regs) => Promise.all(regs.map((r) => r.unregister()))),
+            );
+          }
+        } catch {
+          // ignore cache cleanup error
+        }
+        Promise.all(tasks)
+          .catch(() => {})
+          .finally(() => {
+            window.location.reload();
+          });
+      });
+    }
+
     if (downloadBtn) {
       downloadBtn.addEventListener('click', () => {
         const { json, filename } = readFallbackBackupInfo();
@@ -10979,7 +11650,13 @@ function renderFatalErrorFallback(err) {
             document.body.appendChild(link);
             link.click();
             link.remove();
-            URL.revokeObjectURL(url);
+            setTimeout(() => {
+              try {
+                URL.revokeObjectURL(url);
+              } catch {
+                // ignore revoke error
+              }
+            }, 1500);
             downloaded = true;
           } catch {
             downloaded = false;
@@ -11012,6 +11689,16 @@ function renderFatalErrorFallback(err) {
       reloadBtn.addEventListener('click', () => {
         window.location.reload();
       });
+    }
+
+    try {
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      const cardEl = host.querySelector('.fatal-error-card');
+      cardEl?.focus?.({ preventScroll: true });
+    } catch {
+      // ignore focus/scroll failure
     }
   } catch {
     // absolute last-resort guard: never rethrow from fatal error handler
@@ -11211,9 +11898,16 @@ function render() {
   }
 }
 
-function openManualCopyFallbackModal(text, promptLabel = '') {
+let lastClickedActionEl = null;
+let lastClickedActionAtMs = 0;
+
+function openManualCopyFallbackModal(text, promptLabel = '', triggerEl = null) {
   if (typeof document === 'undefined' || !document.body) return false;
   const str = String(text ?? '');
+  const prevActiveEl = triggerEl && triggerEl.nodeType === 1 ? triggerEl : document.activeElement;
+  if (!manualCopyModalOpen) {
+    captureOverlayOpener('manual-copy', prevActiveEl);
+  }
   if (typeof manualCopyModalCleanup === 'function') {
     manualCopyModalCleanup({ preserveScrollLock: true });
   }
@@ -11229,6 +11923,7 @@ function openManualCopyFallbackModal(text, promptLabel = '') {
   const modalEl = document.createElement('div');
   modalEl.id = 'manual-copy-fallback-modal';
   modalEl.className = 'modal';
+  modalEl.style.zIndex = '130';
   modalEl.setAttribute('role', 'dialog');
   modalEl.setAttribute('aria-modal', 'true');
   modalEl.setAttribute('aria-label', '직접 복사하기');
@@ -11256,14 +11951,7 @@ function openManualCopyFallbackModal(text, promptLabel = '') {
     textarea.value = str;
   }
 
-  const onKeyDown = (ev) => {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      closeModal();
-    }
-  };
   function closeModal({ preserveScrollLock = false } = {}) {
-    document.removeEventListener('keydown', onKeyDown);
     modalEl.remove();
     if (manualCopyModalCleanup === closeModal) {
       manualCopyModalCleanup = null;
@@ -11271,11 +11959,11 @@ function openManualCopyFallbackModal(text, promptLabel = '') {
     manualCopyModalOpen = false;
     if (!preserveScrollLock) {
       syncOverlayScrollLock();
+      restoreOverlayFocus('manual-copy');
     }
   }
   manualCopyModalCleanup = closeModal;
 
-  document.addEventListener('keydown', onKeyDown);
   modalEl.addEventListener('click', (ev) => {
     if (ev.target?.closest?.('[data-manual-copy-close="true"]')) {
       ev.preventDefault();
@@ -11328,7 +12016,21 @@ function openManualCopyFallbackModal(text, promptLabel = '') {
   return true;
 }
 
-function copyWithFeedback(text, successMsg, promptLabel) {
+function copyWithFeedback(text, successMsg, promptLabel, triggerEl = null) {
+  const activeEl =
+    typeof document !== 'undefined' &&
+    document.activeElement &&
+    document.activeElement !== document.body &&
+    document.activeElement !== document.documentElement
+      ? document.activeElement
+      : null;
+  const recentClickEl =
+    lastClickedActionEl &&
+    lastClickedActionEl.isConnected &&
+    Date.now() - lastClickedActionAtMs < 500
+      ? lastClickedActionEl
+      : null;
+  const openerEl = (triggerEl && triggerEl.nodeType === 1 ? triggerEl : null) || recentClickEl || activeEl;
   return Promise.resolve()
     .then(() => copyTextWithFallback(text))
     .catch(() => ({ ok: false, method: 'failed' }))
@@ -11341,7 +12043,7 @@ function copyWithFeedback(text, successMsg, promptLabel) {
         inAppBannerDismissed = false;
         renderInBackground();
       }
-      if (openManualCopyFallbackModal(text, promptLabel)) {
+      if (openManualCopyFallbackModal(text, promptLabel, openerEl)) {
         showToast(
           inAppBrowserInfo.isKakaoTalk
             ? '카카오톡 인앱 브라우저에서 자동 복사가 제한되어 복사 창을 열었습니다.'
@@ -11581,6 +12283,8 @@ document.addEventListener('click', (event) => {
 
   const actionEl = event.target.closest('[data-action]');
   if (!actionEl) return;
+  lastClickedActionEl = actionEl;
+  lastClickedActionAtMs = Date.now();
 
   const { action } = actionEl.dataset;
   pendingScrollAnchorSelector = captureInteractionAnchor(actionEl);
@@ -11675,26 +12379,51 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'sync-now') {
-    if (!tripSyncClient) return;
+    if (!tripSyncClient || manualSyncInFlight) return;
+    const targetClient = tripSyncClient;
+    const targetSessionSeq = syncSessionSeq;
+    manualSyncInFlight = true;
+    const finishManualSync = () => {
+      if (tripSyncClient === targetClient && syncSessionSeq === targetSessionSeq) {
+        manualSyncInFlight = false;
+      }
+    };
     if (activeSyncRoomCode && offlineSyncQueue.getPendingCount(activeSyncRoomCode) > 0) {
-      flushOfflineQueueToSyncRoom({ showFeedback: true }).then((res) => {
-        if (res?.reason === 'offline') {
-          showToast('📴 오프라인 상태입니다. 연결 시 자동 동기화됩니다.');
-        } else if (res?.reason === 'unsupported') {
-          showToast('ℹ️ 공유 서버가 연결된 주소에서 동행자 자동 동기화가 동작합니다.');
-        }
-      });
+      flushOfflineQueueToSyncRoom({ showFeedback: true, manual: true })
+        .then((res) => {
+          if (tripSyncClient !== targetClient || syncSessionSeq !== targetSessionSeq) return;
+          if (res?.reason === 'offline') {
+            showToast('📴 오프라인 상태입니다. 연결 시 자동 동기화됩니다.');
+          } else if (res?.reason === 'unsupported') {
+            showToast('ℹ️ 공유 서버가 연결된 주소에서 동행자 자동 동기화가 동작합니다.');
+          } else if (res?.reason === 'timeout' || res?.reason === 'http-error' || res?.reason === 'network-error') {
+            showToast(
+              syncUiState?.message || '동기화 서버 응답이 지연되거나 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.',
+              { tone: 'error' },
+            );
+          }
+        })
+        .finally(finishManualSync);
       return;
     }
-    tripSyncClient.flushPending(TRIP_DATA).then((res) => {
-      if (res?.ok) {
-        showToast('🔄 최신 동행자 기록과 동기화를 완료했습니다.');
-      } else if (res?.reason === 'unsupported') {
-        showToast('ℹ️ 공유 서버가 연결된 주소에서 동행자 자동 동기화가 동작합니다.');
-      } else if (res?.reason === 'offline') {
-        showToast('📴 오프라인 상태입니다. 연결 시 자동 동기화됩니다.');
-      }
-    });
+    targetClient
+      .flushPending(TRIP_DATA, { manual: true })
+      .then((res) => {
+        if (tripSyncClient !== targetClient || syncSessionSeq !== targetSessionSeq) return;
+        if (res?.ok) {
+          showToast('🔄 최신 동행자 기록과 동기화를 완료했습니다.');
+        } else if (res?.reason === 'unsupported') {
+          showToast('ℹ️ 공유 서버가 연결된 주소에서 동행자 자동 동기화가 동작합니다.');
+        } else if (res?.reason === 'offline') {
+          showToast('📴 오프라인 상태입니다. 연결 시 자동 동기화됩니다.');
+        } else if (res?.reason === 'timeout' || res?.reason === 'http-error' || res?.reason === 'network-error') {
+          showToast(
+            syncUiState?.message || '동기화 서버 응답이 지연되거나 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.',
+            { tone: 'error' },
+          );
+        }
+      })
+      .finally(finishManualSync);
     return;
   }
 
@@ -11968,41 +12697,6 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (action === 'yen-wallet-step') {
-    const denom = Number(actionEl.dataset.denom);
-    const delta = Number(actionEl.dataset.delta || 0);
-    if (!YEN_DENOMINATIONS.includes(denom) || !Number.isFinite(delta)) return;
-    const cur = Number(state?.yenWallet?.[denom] || 0);
-    const nextVal = Math.max(0, Math.min(999, cur + delta));
-    const nextState = updateYenWallet(state, { [denom]: nextVal });
-    const parsedTarget = Number(yenPayTargetInput);
-    if (Number.isFinite(parsedTarget) && parsedTarget > 0) {
-      yenPayResult = computeOptimalYenPayment(nextState.yenWallet, Math.round(parsedTarget));
-    }
-    commitState(nextState, '');
-    return;
-  }
-
-  if (action === 'reset-yen-wallet') {
-    yenPayTargetInput = '';
-    yenPayResult = null;
-    const emptyPatch = {};
-    for (const d of YEN_DENOMINATIONS) emptyPatch[d] = 0;
-    commitState(updateYenWallet(state, emptyPatch), '엔화 보유 권종을 0으로 초기화했습니다.');
-    return;
-  }
-
-  if (action === 'apply-yen-payment') {
-    if (!yenPayResult || !yenPayResult.ok) return;
-    const nextState = applyYenPaymentToWallet(state, yenPayResult);
-    const paid = yenPayResult.paidJpy;
-    const change = yenPayResult.changeJpy;
-    yenPayResult = null;
-    yenPayTargetInput = '';
-    commitState(nextState, `✓ ${formatJpy(paid)} 지불 · 거스름돈 ${formatJpy(change)}을(를) 내 지갑에 반영했습니다.`);
-    return;
-  }
-
   if (action === 'open-photo-gallery') {
     const gallery = collectPagePhotoGalleryItems(actionEl);
     if (!gallery.items || gallery.items.length === 0) return;
@@ -12153,7 +12847,7 @@ document.addEventListener('click', (event) => {
     if (!ATTACHMENT_SLOTS.includes(slot)) return;
     const parsed = ocrUiState[slot]?.parsed;
     if (!parsed || !Array.isArray(parsed.matchedFields) || parsed.matchedFields.length === 0) {
-      showToast('적용할 추출 항목이 없습니다.');
+      showToast('적용할 예약 항목이 아직 없습니다. 먼저 자동 인식이나 텍스트 붙여넣기로 항목을 추출해 주세요.');
       return;
     }
     if (slot === 'flight') {
@@ -12502,18 +13196,17 @@ document.addEventListener('click', (event) => {
       let parentDetails = targetEl.closest('details');
       while (parentDetails) {
         parentDetails.open = true;
+        if (parentDetails.dataset?.detailsKey) {
+          pendingOpenDetailsKeys.add(parentDetails.dataset.detailsKey);
+        }
         parentDetails = parentDetails.parentElement?.closest('details') || null;
       }
-      const focusTarget =
-        targetEl.tagName === 'SUMMARY'
-          ? targetEl.parentElement?.querySelector('input:not([type="hidden"]), textarea, select') || targetEl
-          : targetEl;
-      if (typeof targetEl.scrollIntoView === 'function') {
-        targetEl.scrollIntoView({
-          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-          block: 'center',
-        });
-      }
+      const isSummary = targetEl.tagName === 'SUMMARY';
+      const focusTarget = isSummary
+        ? targetEl.parentElement?.querySelector('input:not([type="hidden"]), textarea, select') || targetEl
+        : targetEl;
+      const scrollTarget = isSummary ? targetEl.closest('details') || targetEl : targetEl;
+      scrollElementIntoViewSafe(scrollTarget, { block: isSummary ? 'start' : 'center' });
       if (typeof focusTarget.focus === 'function') {
         try {
           focusTarget.focus({ preventScroll: true });
@@ -12647,6 +13340,54 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'trigger-pwa-install') {
+    if (pwaInstalledNow || isPwaStandaloneMode()) {
+      pwaInstalledNow = true;
+      showToast('✅ 이미 홈 화면 앱으로 실행 중입니다.');
+      return;
+    }
+    if (deferredPwaInstallPrompt && typeof deferredPwaInstallPrompt.prompt === 'function') {
+      const promptEvent = deferredPwaInstallPrompt;
+      deferredPwaInstallPrompt = null;
+      Promise.resolve(promptEvent.prompt())
+        .then(() => promptEvent.userChoice)
+        .then((choice) => {
+          if (choice?.outcome === 'accepted') {
+            pwaInstalledNow = true;
+            showToast('📲 홈 화면에 앱이 설치되었습니다!');
+          } else {
+            showToast('브라우저 메뉴에서 언제든 홈 화면에 추가할 수 있습니다.');
+          }
+          render();
+        })
+        .catch(() => {
+          render();
+        });
+      return;
+    }
+    if (inAppBrowserInfo?.isKakaoTalk) {
+      showToast('카카오톡 안에서는 앱 설치가 제한됩니다. 외부 브라우저(Chrome·Safari)로 열어 주세요.');
+      return;
+    }
+    if (isIosSafariBrowser()) {
+      showToast('iPhone Safari 하단 공유(□↑) → "홈 화면에 추가"를 눌러 설치하세요.');
+      return;
+    }
+    showToast('브라우저 오른쪽 위 메뉴(⋮)에서 "앱 설치" 또는 "홈 화면에 추가"를 눌러 주세요.');
+    return;
+  }
+
+  if (action === 'dismiss-pwa-install-bar') {
+    pwaInstallBannerDismissed = true;
+    try {
+      sessionStorage?.setItem?.(PWA_INSTALL_DISMISSED_KEY, '1');
+    } catch {
+      // ignore storage error
+    }
+    render();
+    return;
+  }
+
   if (action === 'fill-payer-input') {
     const form = actionEl.closest('form');
     const payerInput = form?.querySelector('input[name="payer"]');
@@ -12724,6 +13465,17 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'dismiss-spot-reminder') {
+    const reminderKey = String(actionEl.dataset.reminderKey || '').trim();
+    if (!reminderKey) return;
+    const nextState = dismissSpotReminder(state, reminderKey, true);
+    if (nextState !== state) {
+      skipNextScrollRestore = true;
+      commitState(nextState, '안내 배너를 닫았습니다.');
+    }
+    return;
+  }
+
   if (action === 'set-nearby-anchor') {
     const anchor = actionEl.dataset.anchor || 'destination';
     nearbyRecoUiState = {
@@ -12739,7 +13491,10 @@ document.addEventListener('click', (event) => {
         { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 },
       );
     }
+    skipNextScrollRestore = true;
+    pendingScrollAnchorSelector = null;
     render();
+    scrollNearbyResultsToTop({ toSection: true });
     return;
   }
 
@@ -12748,7 +13503,10 @@ document.addEventListener('click', (event) => {
       ...nearbyRecoUiState,
       kind: actionEl.dataset.kind || 'all',
     };
+    skipNextScrollRestore = true;
+    pendingScrollAnchorSelector = null;
     render();
+    scrollNearbyResultsToTop();
     return;
   }
 
@@ -12757,7 +13515,10 @@ document.addEventListener('click', (event) => {
       ...nearbyRecoUiState,
       sortBy: actionEl.dataset.sort === 'default' ? 'default' : 'distance',
     };
+    skipNextScrollRestore = true;
+    pendingScrollAnchorSelector = null;
     render();
+    scrollNearbyResultsToTop();
     return;
   }
 
@@ -12790,7 +13551,24 @@ document.addEventListener('click', (event) => {
       ...nearbyRecoUiState,
       foodCategory: actionEl.dataset.foodCategory || 'all',
     };
+    skipNextScrollRestore = true;
+    pendingScrollAnchorSelector = null;
     render();
+    scrollNearbyResultsToTop();
+    return;
+  }
+
+  if (action === 'reset-nearby-filters') {
+    nearbyRecoUiState = {
+      ...nearbyRecoUiState,
+      kind: 'all',
+      foodCategory: 'all',
+      query: '',
+    };
+    skipNextScrollRestore = true;
+    pendingScrollAnchorSelector = null;
+    render();
+    scrollNearbyResultsToTop();
     return;
   }
 
@@ -12920,11 +13698,18 @@ document.addEventListener('click', (event) => {
       const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
       const { reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
       resultsBody.innerHTML = resultsHtml;
+      resultsBody.scrollTop = 0;
+      const resultsGrid = resultsBody.querySelector('.nearby-reco-grid');
+      if (resultsGrid) resultsGrid.scrollTop = 0;
       const countBadge = document.getElementById('nearby-reco-count-badge');
       if (countBadge) countBadge.textContent = `${reco.totalFoodCount + reco.totalSightCount}곳`;
       hydrateOfficialOgPhotosInDom(resultsBody);
+      scrollNearbyResultsToTop();
     } else {
+      skipNextScrollRestore = true;
+      pendingScrollAnchorSelector = null;
       render();
+      scrollNearbyResultsToTop();
     }
     inputEl?.focus?.();
     return;
@@ -13026,10 +13811,10 @@ document.addEventListener('click', (event) => {
       (err) => {
         const msg =
           err && err.code === 1
-            ? '위치 권한이 거부되어 거리를 계산할 수 없습니다.'
+            ? '위치 권한이 거부되어 거리를 계산할 수 없습니다. 브라우저 설정에서 위치 권한을 허용해 주세요.'
             : err && err.code === 3
               ? '위치 확인 시간이 초과되었습니다. 실외에서 다시 시도해 주세요.'
-              : '현재 위치를 가져올 수 없습니다.';
+              : '현재 위치를 찾지 못했습니다. 실내·지하라면 실외나 창가에서 다시 시도해 주세요.';
         gpsState = { status: 'error', coords: null, updatedAt: null, error: msg };
         render();
       },
@@ -13228,7 +14013,9 @@ document.addEventListener('click', (event) => {
     const nextRally = buildFoodStampRally(activeData, nextState);
     const nextTarget = nextRally.stamps.find((st) => st.spotId === spotId);
     const toastMsg = nextTarget?.stamped
-      ? `🍽️ ${target?.name || '맛집'} 도장 체크! (${nextRally.completedCount}/${nextRally.totalCount})`
+      ? nextRally.isAllComplete
+        ? `🎉 모든 먹거리 도장깨기 완료! (${nextRally.completedCount}/${nextRally.totalCount} · 100%)`
+        : `🍽️ ${target?.name || '맛집'} 도장 체크! (${nextRally.completedCount}/${nextRally.totalCount})`
       : `${target?.name || '맛집'} 도장을 해제했습니다. (${nextRally.completedCount}/${nextRally.totalCount})`;
     commitState(nextState, toastMsg, { undoable: true });
     return;
@@ -13328,7 +14115,13 @@ document.addEventListener('click', (event) => {
   if (action === 'open-planb') {
     activeFoodCategory = 'all';
     planBFoodSearchQuery = '';
-    if (!planBSheetSpotId) captureOverlayOpener('planb', actionEl);
+    const openerTrigger =
+      actionEl.closest?.('dialog.row-menu') && rowMenuOpenerRowEl
+        ? rowMenuOpenerRowEl.querySelector(
+            'button[data-action="open-planb"], button, a[href], summary, [tabindex]:not([tabindex="-1"])',
+          ) || rowMenuOpenerRowEl
+        : actionEl;
+    if (!planBSheetSpotId) captureOverlayOpener('planb', openerTrigger);
     planBSheetSpotId = actionEl.dataset.spotId;
     renderPlanBSheet();
     syncOverlayHistoryGuard();
@@ -13370,9 +14163,12 @@ document.addEventListener('click', (event) => {
         count,
         categoryMetaMap,
       });
+      listEl.scrollTop = 0;
       hydrateOfficialOgPhotosInDom(listEl);
+      scrollPlanBListToTop();
     } else {
       renderPlanBSheet();
+      scrollPlanBListToTop();
     }
     inputEl?.focus?.();
     return;
@@ -13381,6 +14177,7 @@ document.addEventListener('click', (event) => {
   if (action === 'select-food-category') {
     activeFoodCategory = actionEl.dataset.categoryId || 'all';
     renderPlanBSheet();
+    scrollPlanBListToTop();
     return;
   }
 
@@ -13606,7 +14403,11 @@ document.addEventListener('click', (event) => {
 
   if (action === 'toggle-voice-input') {
     if (!isSpeechRecognitionSupported(typeof window !== 'undefined' ? window : globalThis)) {
-      showToast('이 브라우저에서는 음성 인식을 지원하지 않습니다. 문장을 직접 입력하거나 파파고/구글 번역을 이용해 주세요.');
+      showToast(
+        inAppBrowserInfo.isInApp
+          ? '인앱 브라우저에서는 음성 인식이 제한됩니다. 문장을 직접 입력하거나 파파고/구글 번역·외부 브라우저를 이용해 주세요.'
+          : '이 브라우저에서는 음성 인식을 지원하지 않습니다. 문장을 직접 입력하거나 파파고/구글 번역을 이용해 주세요.',
+      );
       return;
     }
     if (translatorUiState.isListening && activeSpeechRecognizer) {
@@ -13640,11 +14441,17 @@ document.addEventListener('click', (event) => {
       onError(errCode) {
         translatorUiState.isListening = false;
         activeSpeechRecognizer = null;
-        showToast(
-          errCode === 'not-allowed'
+        const speechMsg =
+          errCode === 'not-allowed' || errCode === 'service-not-allowed'
             ? '마이크 권한이 차단되었습니다. 브라우저 설정에서 허용하거나 직접 입력해 주세요.'
-            : '음성 인식에 실패했습니다. 문장을 직접 입력해 주세요.',
-        );
+            : errCode === 'no-speech'
+              ? '음성이 들리지 않았습니다. 마이크 가까이에서 다시 말하거나 직접 입력해 주세요.'
+              : errCode === 'audio-capture'
+                ? '마이크를 찾지 못했습니다. 기기 마이크 연결을 확인하거나 직접 입력해 주세요.'
+                : errCode === 'network'
+                  ? '인터넷 연결이 불안정해 음성 인식을 진행하지 못했습니다. 네트워크를 확인하거나 직접 입력해 주세요.'
+                  : '음성을 인식하지 못했습니다. 다시 시도하거나 문장을 직접 입력해 주세요.';
+        showToast(speechMsg);
         render();
       },
     });
@@ -13731,20 +14538,28 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'jump-nearby-reco') {
-    pendingOpenDetailsKeys.add('sched-nearby-reco');
-    const section = document.getElementById('nearby-reco-section');
-    if (section) {
-      if ('open' in section) section.open = true;
-      scrollElementIntoViewSafe(section, { block: 'start' });
-      return;
-    }
     const activeData = getActiveTripData();
     const dest = activeData?.destination || resolveTripDestination(state);
     if (dest && dest.isOsaka === false) {
       showToast('현재 설정된 여행지에서는 오사카 주변 추천이 표시되지 않습니다.');
       return;
     }
-    openNearbyRecoSection({ anchor: 'destination' });
+    pendingOpenDetailsKeys.add('sched-nearby-reco');
+    if (nearbyRecoUiState.kind === 'sight') {
+      openNearbyRecoSection({
+        anchor: nearbyRecoUiState.anchor || 'destination',
+        zone: nearbyRecoUiState.zone || null,
+        itemType: 'food',
+      });
+      return;
+    }
+    const section = document.getElementById('nearby-reco-section');
+    if (section) {
+      if ('open' in section) section.open = true;
+      scrollElementIntoViewSafe(section, { block: 'start' });
+      return;
+    }
+    openNearbyRecoSection({ anchor: 'destination', itemType: 'food' });
     return;
   }
 
@@ -13940,20 +14755,38 @@ document.addEventListener('click', (event) => {
 
   if (action === 'export-download' || action === 'export-download-from-reset') {
     const json = exportStateJson(state);
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'osaka-3men-2n3d-backup.json';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    let downloaded = false;
+    try {
+      if (typeof URL?.createObjectURL === 'function') {
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'osaka-3men-2n3d-backup.json';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+            // ignore revoke error
+          }
+        }, 1500);
+        downloaded = true;
+      }
+    } catch {
+      downloaded = false;
+    }
     if (action === 'export-download-from-reset') {
       resetModalBackedUp = true;
       renderResetConfirmModal();
     }
-    showToast('백업 JSON 파일을 저장했습니다.');
+    if (downloaded) {
+      showToast('백업 JSON 파일을 저장했습니다.');
+    } else {
+      copyWithFeedback(json, '파일 저장이 제한되어 백업 JSON을 클립보드에 복사했습니다.', '아래 백업 JSON을 복사해 보관하세요.');
+    }
     return;
   }
 
@@ -14186,8 +15019,6 @@ document.addEventListener('click', (event) => {
     clearVjwQrPreviewMemory();
     vjwModalOpen = false;
     revealedLockerPins.clear();
-    yenPayResult = null;
-    yenPayTargetInput = '';
     imageViewerSlot = null;
     imageViewerAttachmentId = null;
     imageViewerZoomed = false;
@@ -14227,7 +15058,7 @@ document.addEventListener('click', (event) => {
     const prevSaveRes = profileStore.saveActiveState(state);
     const res = profileStore.switchProfile(targetId, TRIP_DATA);
     if (!res.ok) {
-      showToast('선택한 사람 기록으로 전환하지 못했습니다.');
+      showToast('선택한 사람 기록으로 전환하지 못했습니다. 잠시 후 다시 시도해 주세요.');
       return;
     }
     const prevHealth = storageHealth;
@@ -14299,10 +15130,124 @@ document.addEventListener('click', (event) => {
   }
 });
 
+function validateClockTimeInput(rawTime, { required = false } = {}) {
+  const trimmed = String(rawTime ?? '').trim();
+  if (!trimmed) {
+    return required
+      ? { ok: false, minutes: null, formatted: '', error: '방문 시각을 00:00~23:59 형식으로 입력해 주세요.' }
+      : { ok: true, minutes: null, formatted: '', error: '' };
+  }
+  const mins = parseTimeToMinutes(trimmed);
+  if (mins === null || mins < 0 || mins >= 1440) {
+    return { ok: false, minutes: null, formatted: '', error: '시각은 00:00~23:59 형식(예: 15:30)으로 입력해 주세요.' };
+  }
+  return { ok: true, minutes: mins, formatted: formatMinutesToTime(mins), error: '' };
+}
+
+function clearInlineFieldError(inputEl) {
+  if (!inputEl) return;
+  inputEl.classList.remove('is-invalid');
+  inputEl.removeAttribute('aria-invalid');
+  inputEl.removeAttribute('aria-describedby');
+  const fieldName = String(inputEl.name || '');
+  const holder = inputEl.closest('.field-label') || inputEl.closest('form') || inputEl.parentElement;
+  if (!holder || !fieldName) return;
+  for (const errEl of holder.querySelectorAll('.field-error-text[data-field-error-for]')) {
+    if (errEl.dataset.fieldErrorFor === fieldName) {
+      errEl.remove();
+    }
+  }
+}
+
+function clearFormInlineErrors(form) {
+  if (!form) return;
+  for (const el of form.querySelectorAll('.is-invalid')) {
+    el.classList.remove('is-invalid');
+    el.removeAttribute('aria-invalid');
+    el.removeAttribute('aria-describedby');
+  }
+  for (const errEl of form.querySelectorAll('.field-error-text[data-field-error-for]')) {
+    errEl.remove();
+  }
+}
+
+function applyFormInlineErrors(form, fieldErrors = []) {
+  if (!form) return null;
+  clearFormInlineErrors(form);
+  let firstInvalidInput = null;
+  const formTag = String(form.dataset?.form || 'form').replace(/[^a-zA-Z0-9_-]/g, '');
+
+  for (const item of fieldErrors) {
+    const fieldName = String(item?.name || '');
+    const message = String(item?.message || '');
+    if (!fieldName || !message) continue;
+    const inputEl =
+      Array.from(form.querySelectorAll('[name]')).find(
+        (el) => el.name === fieldName && el.type !== 'hidden',
+      ) || null;
+    if (!inputEl) continue;
+
+    if (!firstInvalidInput) firstInvalidInput = inputEl;
+    const errId = `err-${formTag}-${fieldName.replace(/[^a-zA-Z0-9_-]/g, '')}-${Math.random().toString(36).slice(2, 6)}`;
+    inputEl.classList.add('is-invalid');
+    inputEl.setAttribute('aria-invalid', 'true');
+    inputEl.setAttribute('aria-describedby', errId);
+
+    const errEl = document.createElement('div');
+    errEl.id = errId;
+    errEl.className = 'field-error-text';
+    errEl.setAttribute('role', 'alert');
+    errEl.setAttribute('aria-live', 'assertive');
+    errEl.setAttribute('aria-atomic', 'true');
+    errEl.dataset.fieldErrorFor = fieldName;
+    errEl.textContent = `⚠️ ${message}`;
+
+    const labelHolder = inputEl.closest('.field-label');
+    if (labelHolder) {
+      labelHolder.appendChild(errEl);
+    } else {
+      const rowHolder = inputEl.closest('.input-row');
+      if (rowHolder && rowHolder.parentElement) {
+        rowHolder.insertAdjacentElement('afterend', errEl);
+      } else {
+        inputEl.insertAdjacentElement('afterend', errEl);
+      }
+    }
+  }
+
+  if (firstInvalidInput) {
+    try {
+      if (typeof firstInvalidInput.scrollIntoView === 'function') {
+        firstInvalidInput.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+      }
+    } catch {
+      // ignore scrollIntoView errors
+    }
+    try {
+      firstInvalidInput.focus({ preventScroll: true });
+    } catch {
+      try {
+        firstInvalidInput.focus();
+      } catch {
+        // ignore focus errors
+      }
+    }
+    if (firstInvalidInput.value && typeof firstInvalidInput.select === 'function' && firstInvalidInput.type !== 'time') {
+      try {
+        firstInvalidInput.select();
+      } catch {
+        // ignore selection errors
+      }
+    }
+  }
+  return firstInvalidInput;
+}
+
 document.addEventListener('submit', (event) => {
   const form = event.target.closest('form[data-form]');
   if (!form) return;
   event.preventDefault();
+  if (isImeComposing) return;
 
   const formType = form.dataset.form;
   const formData = new FormData(form);
@@ -14311,17 +15256,51 @@ document.addEventListener('submit', (event) => {
   if (formType === 'add-custom-spot') {
     const { dayId } = form.dataset;
     const name = String(formData.get('name') || '').trim();
+    const rawTime = String(formData.get('time') || '');
+    const timeCheck = validateClockTimeInput(rawTime, { required: false });
+    const rawDuration = String(formData.get('durationMin') ?? '').trim();
+    const parsedDuration = rawDuration === '' ? 45 : Number(rawDuration);
+    const rawEstimated = String(formData.get('estimatedJpy') ?? '').trim();
+    const parsedEstimated = rawEstimated === '' ? 0 : Number(rawEstimated);
+
+    const errors = [];
     if (!name) {
-      showToast('추가할 장소 이름을 입력해 주세요.');
+      errors.push({ name: 'name', message: '추가할 장소 이름을 입력해 주세요.' });
+    }
+    if (!timeCheck.ok) {
+      errors.push({ name: 'time', message: timeCheck.error });
+    }
+    if (rawDuration !== '' && (!Number.isFinite(parsedDuration) || parsedDuration < 15 || parsedDuration > 360)) {
+      errors.push({ name: 'durationMin', message: '소요 시간은 15~360분 사이로 입력해 주세요.' });
+    }
+    if (rawEstimated !== '' && (!Number.isFinite(parsedEstimated) || parsedEstimated < 0)) {
+      errors.push({ name: 'estimatedJpy', message: '예상 비용은 0 이상 숫자로 입력해 주세요.' });
+    }
+    if (errors.length > 0) {
+      applyFormInlineErrors(form, errors);
+      showToast(errors[0].message, { tone: 'error' });
       return;
     }
+
+    const spotType = String(formData.get('spotType') || 'restaurant');
+    const mapQuery = String(formData.get('mapQuery') || '').trim();
+    if (
+      isDuplicateAdditiveSubmit(
+        'add-custom-spot',
+        `${dayId}|${name}|${spotType}|${timeCheck.formatted}|${parsedDuration}|${parsedEstimated}|${mapQuery}`,
+      )
+    ) {
+      return;
+    }
+
+    clearFormInlineErrors(form);
     const nextState = addCustomAddedSpot(state, dayId, {
       name,
-      spotType: String(formData.get('spotType') || 'restaurant'),
-      time: String(formData.get('time') || ''),
-      durationMin: Number(formData.get('durationMin') || 45),
-      estimatedJpy: Number(formData.get('estimatedJpy') || 0),
-      mapQuery: String(formData.get('mapQuery') || ''),
+      spotType,
+      time: timeCheck.formatted,
+      durationMin: parsedDuration,
+      estimatedJpy: parsedEstimated,
+      mapQuery,
     });
     commitState(nextState, '새 스팟을 일정에 추가했습니다.');
     return;
@@ -14335,6 +15314,7 @@ document.addEventListener('submit', (event) => {
       spotExpenseErrors[spotId] = validation.error;
       spotExpenseDrafts[spotId] = rawAmount;
       render();
+      showToast(validation.error, { tone: 'error' });
       return;
     }
     delete spotExpenseErrors[spotId];
@@ -14353,28 +15333,31 @@ document.addEventListener('submit', (event) => {
 
   if (formType === 'spot-note') {
     const { spotId } = form.dataset;
-    commitState(setSpotNote(state, spotId, String(formData.get('note') || '')), '현장 메모를 저장했습니다.');
+    const note = String(formData.get('note') || '').trim();
+    commitState(setSpotNote(state, spotId, note), note ? '현장 메모를 저장했습니다.' : '현장 메모를 비웠습니다.');
     return;
   }
 
   if (formType === 'spot-review') {
     const { spotId } = form.dataset;
-    const comment = String(formData.get('comment') || '');
+    const comment = String(formData.get('comment') || '').trim();
     commitState(
       setSpotReview(state, spotId, { comment }),
-      comment.trim() ? '⭐ 한 줄 후기를 저장했습니다.' : '한 줄 후기를 비웠습니다.',
+      comment ? '⭐ 한 줄 후기를 저장했습니다.' : '한 줄 후기를 비웠습니다.',
     );
     return;
   }
 
   if (formType === 'spot-visit-time' || formType === 'spot-hotel-depart') {
-    const min = parseTimeToMinutes(String(formData.get('time') || ''));
-    if (min === null) {
-      showToast('시각을 입력해 주세요.');
+    const timeCheck = validateClockTimeInput(formData.get('time'), { required: true });
+    if (!timeCheck.ok || timeCheck.minutes === null) {
+      applyFormInlineErrors(form, [{ name: 'time', message: timeCheck.error }]);
+      showToast(timeCheck.error, { tone: 'error' });
       return;
     }
+    clearFormInlineErrors(form);
     const legMin = formType === 'spot-hotel-depart' ? Number(form.dataset.legMin) || 0 : 0;
-    applySpotVisitTime(form.dataset.spotId, formatMinutesToTime((min + legMin) % 1440));
+    applySpotVisitTime(form.dataset.spotId, formatMinutesToTime((timeCheck.minutes + legMin) % 1440));
     return;
   }
 
@@ -14385,7 +15368,30 @@ document.addEventListener('submit', (event) => {
 
   if (formType === 'custom-spot') {
     const { spotId } = form.dataset;
-    const nextName = String(formData.get('name') || '');
+    const nextName = String(formData.get('name') || '').trim();
+    const visibleDurationEl = form.querySelector('input[name="durationMin"]:not([type="hidden"])');
+    const rawDuration = String(formData.get('durationMin') ?? '').trim();
+    const parsedDuration = Number(rawDuration);
+    const rawEstimated = String(formData.get('estimatedJpy') ?? '').trim();
+    const parsedEstimated = Number(rawEstimated);
+
+    const errors = [];
+    if (!nextName) {
+      errors.push({ name: 'name', message: '변경할 장소 이름을 입력해 주세요.' });
+    }
+    if (visibleDurationEl && (!rawDuration || !Number.isFinite(parsedDuration) || parsedDuration < 15 || parsedDuration > 360)) {
+      errors.push({ name: 'durationMin', message: '소요 시간은 15~360분 사이로 입력해 주세요.' });
+    }
+    if (rawEstimated === '' || !Number.isFinite(parsedEstimated) || parsedEstimated < 0) {
+      errors.push({ name: 'estimatedJpy', message: '예상 비용은 0 이상 숫자로 입력해 주세요.' });
+    }
+    if (errors.length > 0) {
+      applyFormInlineErrors(form, errors);
+      showToast(errors[0].message, { tone: 'error' });
+      return;
+    }
+
+    clearFormInlineErrors(form);
     const nextMapQuery = resolveCustomSpotMapQuery({
       prevName: form.dataset.prevName || '',
       prevMapQuery: form.dataset.prevMapQuery || '',
@@ -14399,8 +15405,8 @@ document.addEventListener('submit', (event) => {
       spotId,
       setCustomSpot(state, spotId, {
         name: nextName,
-        durationMin: Number(formData.get('durationMin')),
-        estimatedJpy: Number(formData.get('estimatedJpy')),
+        durationMin: parsedDuration,
+        estimatedJpy: parsedEstimated,
         mapQuery: nextMapQuery,
       }),
       '일정을 수정했습니다. 이후 시각·경로·예산이 자동 재계산되었습니다.',
@@ -14414,6 +15420,12 @@ document.addEventListener('submit', (event) => {
     const label = String(formData.get('label') || '').trim();
     const amountJpy = formData.get('amountJpy');
     const isPersonal = Boolean(formData.get('isPersonal'));
+    if (
+      Number(amountJpy) > 0 &&
+      isDuplicateAdditiveSubmit('payer-expense', `${payer}|${label}|${Number(amountJpy)}|${isPersonal}`)
+    ) {
+      return;
+    }
     const nextState = addExtraExpense(state, {
       dayId: state.activeDayId || 'day1',
       category: '식비·편의점·간식',
@@ -14434,12 +15446,23 @@ document.addEventListener('submit', (event) => {
 
   if (formType === 'extra-expense') {
     const isPersonal = Boolean(formData.get('isPersonal'));
+    const dayId = String(formData.get('dayId') || 'day1');
+    const category = String(formData.get('category') || '기타');
+    const payer = String(formData.get('payer') || '').trim();
+    const label = String(formData.get('label') || '').trim();
+    const amountJpy = formData.get('amountJpy');
+    if (
+      Number(amountJpy) > 0 &&
+      isDuplicateAdditiveSubmit('extra-expense', `${dayId}|${category}|${payer}|${label}|${Number(amountJpy)}|${isPersonal}`)
+    ) {
+      return;
+    }
     const nextState = addExtraExpense(state, {
-      dayId: String(formData.get('dayId') || 'day1'),
-      category: String(formData.get('category') || '기타'),
-      payer: String(formData.get('payer') || ''),
-      label: String(formData.get('label') || ''),
-      amountJpy: formData.get('amountJpy'),
+      dayId,
+      category,
+      payer,
+      label,
+      amountJpy,
       isPersonal,
     });
     if (nextState !== state) {
@@ -14453,7 +15476,7 @@ document.addEventListener('submit', (event) => {
     const { expenseId } = form.dataset;
     const parsedAmount = Number(formData.get('amountJpy'));
     if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      showToast('금액은 1엔 이상으로 입력해 주세요.');
+      showToast('금액은 1엔 이상으로 입력해 주세요.', { tone: 'error' });
       return;
     }
     editingExpenseId = null;
@@ -14549,8 +15572,9 @@ document.addEventListener('submit', (event) => {
       commitState(nextState, '여행 기본 설정을 저장하고 시작합니다!');
     } else if (formType === 'basic-info-sheet') {
       basicInfoSheetOpen = false;
-      commitState(nextState, '여행 기본정보를 저장했습니다.');
+      renderBasicInfoSheet();
       syncOverlayHistoryGuard();
+      commitState(nextState, '여행 기본정보를 저장했습니다.');
       restoreOverlayFocus('basic-info');
     } else {
       editingInfoSections.delete('integrated-settings');
@@ -14648,7 +15672,7 @@ document.addEventListener('submit', (event) => {
         rawText,
       };
       render();
-      showToast('추출 가능한 예약 항목을 찾지 못했습니다.');
+      showToast('예약 항목을 찾지 못했습니다. 날짜·항공편·숙소명·금액이 포함되었는지 확인하거나 직접 입력해 주세요.');
     }
     return;
   }
@@ -14756,12 +15780,23 @@ document.addEventListener('submit', (event) => {
   }
 
   if (formType === 'add-flight-ticket') {
+    const passengerName = String(formData.get('passengerName') || '').trim();
+    const agencyRef = String(formData.get('agencyRef') || '').trim();
+    const ticketNo = String(formData.get('ticketNo') || '').trim();
+    const airlineRef = String(formData.get('airlineRef') || '').trim();
+    const seatNo = String(formData.get('seatNo') || '').trim();
+    if (
+      (passengerName || agencyRef || ticketNo || airlineRef || seatNo) &&
+      isDuplicateAdditiveSubmit('add-flight-ticket', `${passengerName}|${agencyRef}|${ticketNo}|${airlineRef}|${seatNo}`)
+    ) {
+      return;
+    }
     const nextState = upsertFlightTicket(state, {
-      passengerName: String(formData.get('passengerName') || ''),
-      agencyRef: String(formData.get('agencyRef') || ''),
-      ticketNo: String(formData.get('ticketNo') || ''),
-      airlineRef: String(formData.get('airlineRef') || ''),
-      seatNo: String(formData.get('seatNo') || ''),
+      passengerName,
+      agencyRef,
+      ticketNo,
+      airlineRef,
+      seatNo,
     });
     clearBookingFormDrafts(['add-flight-ticket']);
     form.reset();
@@ -14842,8 +15877,11 @@ document.addEventListener('submit', (event) => {
   }
 
   if (formType === 'add-profile') {
-    const name = String(formData.get('profileName') || '');
+    const name = String(formData.get('profileName') || '').trim();
     const copyCurrent = Boolean(formData.get('copyCurrent'));
+    if (name && isDuplicateAdditiveSubmit('add-profile', `${name}|${copyCurrent}`)) {
+      return;
+    }
     profileStore.saveActiveState(state);
     const res = profileStore.createProfile(name, TRIP_DATA, {
       copyFromState: copyCurrent ? state : null,
@@ -14889,12 +15927,19 @@ document.addEventListener('submit', (event) => {
   }
 
   if (formType === 'locker-memo') {
-    const location = String(formData.get('location') || '');
-    const number = String(formData.get('number') || '');
-    const pin = String(formData.get('pin') || '');
-    const sizeLabel = String(formData.get('sizeLabel') || '');
+    const location = String(formData.get('location') || '').trim();
+    const number = String(formData.get('number') || '').trim();
+    const pin = String(formData.get('pin') || '').trim();
+    const sizeLabel = String(formData.get('sizeLabel') || '').trim();
     const feeJpy = Number(formData.get('feeJpy') || 0);
-    const memo = String(formData.get('memo') || '');
+    const memo = String(formData.get('memo') || '').trim();
+    if (!location && !number) {
+      showToast('라커 위치나 번호 중 하나 이상 입력해 주세요.');
+      return;
+    }
+    if (isDuplicateAdditiveSubmit('locker-memo', `${location}|${number}|${pin}|${sizeLabel}|${feeJpy}|${memo}`)) {
+      return;
+    }
     const nextState = addLockerMemo(state, { location, number, pin, sizeLabel, feeJpy, memo });
     if (nextState === state) {
       showToast('라커 위치나 번호 중 하나 이상 입력해 주세요.');
@@ -14905,26 +15950,25 @@ document.addEventListener('submit', (event) => {
   }
 
   if (formType === 'shopping-item') {
-    const store = String(formData.get('store') || '돈키호테');
-    const name = String(formData.get('name') || '');
+    const store = String(formData.get('store') || '돈키호테').trim() || '돈키호테';
+    const name = String(formData.get('name') || '').trim();
     const unitJpy = Number(formData.get('unitJpy') || 0);
     const qty = Number(formData.get('qty') || 1);
     const taxRate = Number(formData.get('taxRate') || 10);
-    const owner = String(formData.get('owner') || '');
+    const owner = String(formData.get('owner') || '').trim();
+    if (!name) {
+      showToast('쇼핑 품목명을 입력해 주세요.');
+      return;
+    }
+    if (isDuplicateAdditiveSubmit('shopping-item', `${store}|${name}|${unitJpy}|${qty}|${taxRate}|${owner}`)) {
+      return;
+    }
     const nextState = addShoppingItem(state, { store, name, unitJpy, qty, taxRate, owner });
     if (nextState === state) {
       showToast('쇼핑 품목명을 입력해 주세요.');
       return;
     }
     commitState(nextState, `🛒 ${store} · ${name}을(를) 쇼핑 목록에 추가했습니다.`);
-    return;
-  }
-
-  if (formType === 'yen-payment-calc') {
-    const targetRaw = Number(formData.get('targetJpy') || 0);
-    yenPayTargetInput = targetRaw > 0 ? String(Math.round(targetRaw)) : '';
-    yenPayResult = computeOptimalYenPayment(state?.yenWallet, Math.round(targetRaw));
-    render();
     return;
   }
 
@@ -15032,7 +16076,7 @@ function handleVjwQrFileInputChange(inputEl, event = null) {
     })
     .catch((err) => {
       if (uploadSeq !== vjwUploadSeq) return;
-      const baseMsg = err instanceof Error && err.message ? err.message : 'QR 이미지 저장에 실패했습니다.';
+      const baseMsg = formatUserFriendlyError(err, 'QR 이미지를 저장하지 못했습니다. 다른 사진으로 다시 시도해 주세요.');
       if (inAppBrowserInfo.isKakaoTalk) {
         inAppBannerDismissed = false;
         vjwUploadErrorMessage = `${baseMsg} 카카오톡 인앱 브라우저에서 파일 업로드가 제한될 수 있으니 [외부 브라우저로 열기] 후 다시 등록해 주세요.`;
@@ -15062,21 +16106,6 @@ document.addEventListener('change', (event) => {
   const extraExpenseForm = event.target?.closest?.('form[data-form="extra-expense"]');
   if (extraExpenseForm) {
     updateExtraExpenseTaxFreeHint(extraExpenseForm);
-    return;
-  }
-
-  const yenDenomStr = event.target?.dataset?.yenDenom;
-  if (yenDenomStr) {
-    const denom = Number(yenDenomStr);
-    if (YEN_DENOMINATIONS.includes(denom)) {
-      const nextCount = Math.max(0, Math.min(999, Math.round(Number(event.target.value || 0))));
-      const nextState = updateYenWallet(state, { [denom]: nextCount });
-      const parsedTarget = Number(yenPayTargetInput);
-      if (Number.isFinite(parsedTarget) && parsedTarget > 0) {
-        yenPayResult = computeOptimalYenPayment(nextState.yenWallet, Math.round(parsedTarget));
-      }
-      commitState(nextState, '');
-    }
     return;
   }
 
@@ -15179,7 +16208,7 @@ document.addEventListener('change', (event) => {
           runBookingImageOcr('flight', allFlightIds.length > 0 ? allFlightIds : addedIds);
         }
       })().catch((err) => {
-        const baseMsg = err instanceof Error && err.message ? err.message : '항공권 이미지 추가에 실패했습니다.';
+        const baseMsg = formatUserFriendlyError(err, '항공권 이미지를 추가하지 못했습니다. 다른 사진으로 다시 시도해 주세요.');
         let errMsg = baseMsg;
         if (inAppBrowserInfo.isKakaoTalk) {
           inAppBannerDismissed = false;
@@ -15230,7 +16259,7 @@ document.addEventListener('change', (event) => {
         }
       })
       .catch((err) => {
-        const baseMsg = err instanceof Error && err.message ? err.message : '이미지 첨부에 실패했습니다.';
+        const baseMsg = formatUserFriendlyError(err, '예약 확인서 이미지를 첨부하지 못했습니다. 다른 사진으로 다시 시도해 주세요.');
         let errMsg = baseMsg;
         if (inAppBrowserInfo.isKakaoTalk) {
           inAppBannerDismissed = false;
@@ -15258,7 +16287,10 @@ document.addEventListener('change', (event) => {
         zone: nextZone.replace(/^point:/, ''),
         query: '',
       };
+      skipNextScrollRestore = true;
+      pendingScrollAnchorSelector = null;
       render();
+      scrollNearbyResultsToTop({ toSection: true });
     }
     return;
   }
@@ -15288,7 +16320,7 @@ document.addEventListener('change', (event) => {
         );
       })
       .catch((err) => {
-        showToast(err instanceof Error ? err.message : '백업 파일을 읽지 못했습니다.');
+        showToast(formatUserFriendlyError(err, '백업 파일을 읽지 못했습니다. JSON 백업 파일인지 확인해 주세요.'));
       });
     return;
   }
@@ -15301,52 +16333,94 @@ document.addEventListener('change', (event) => {
   }
 });
 
+function applyNearbySearchQuery(rawValue, { syncInputValue = false } = {}) {
+  const normalized = normalizeSearchInputText(rawValue);
+  if (syncInputValue) {
+    const inputEl = document.getElementById('nearby-reco-search-input');
+    if (inputEl && inputEl.value !== normalized) {
+      inputEl.value = normalized;
+    }
+  }
+  nearbyRecoUiState = {
+    ...nearbyRecoUiState,
+    query: normalized,
+  };
+  const clearBtn = document.getElementById('nearby-reco-search-clear');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !normalized);
+  const resultsBody = document.getElementById('nearby-reco-results-body');
+  if (resultsBody) {
+    const activeData = getActiveTripData();
+    const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
+    const { reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
+    resultsBody.innerHTML = resultsHtml;
+    resultsBody.scrollTop = 0;
+    const resultsGrid = resultsBody.querySelector('.nearby-reco-grid');
+    if (resultsGrid) resultsGrid.scrollTop = 0;
+    const countBadge = document.getElementById('nearby-reco-count-badge');
+    if (countBadge) countBadge.textContent = `${reco.totalFoodCount + reco.totalSightCount}곳`;
+    hydrateOfficialOgPhotosInDom(resultsBody);
+  }
+}
+
+function applyPlanBFoodSearchQuery(rawValue, { syncInputValue = false } = {}) {
+  const normalized = normalizeSearchInputText(rawValue);
+  if (syncInputValue) {
+    const inputEl = document.getElementById('planb-food-search-input');
+    if (inputEl && inputEl.value !== normalized) {
+      inputEl.value = normalized;
+    }
+  }
+  planBFoodSearchQuery = normalized;
+  const clearBtn = document.getElementById('planb-food-search-clear');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !normalized);
+  const listEl = document.getElementById('planb-options-list');
+  const found = planBSheetSpotId ? findSpotById(planBSheetSpotId) : null;
+  if (listEl && found) {
+    const activeData = getActiveTripData();
+    const { day, spot } = found;
+    const dayEval = evaluateDaySchedule(day, state, activeData);
+    const resolved =
+      dayEval.spots.find((item) => item.id === spot.id) || resolveSpotView(spot, state, day.id, activeData);
+    const count = state.settings.travelerCount || 3;
+    const categoryMetaMap = new Map(FOOD_CATEGORIES.map((c) => [c.id, c]));
+    listEl.innerHTML = renderPlanBOptionCardsHtml({
+      spot,
+      day,
+      dayEval,
+      resolved,
+      activeData,
+      isFoodSpot: Boolean(spot.isFoodSpot),
+      count,
+      categoryMetaMap,
+    });
+    listEl.scrollTop = 0;
+    hydrateOfficialOgPhotosInDom(listEl);
+  }
+}
+
+document.addEventListener('compositionstart', () => {
+  isImeComposing = true;
+});
+
+document.addEventListener('compositionend', (event) => {
+  isImeComposing = false;
+  if (event.target?.id === 'nearby-reco-search-input') {
+    applyNearbySearchQuery(event.target.value);
+    return;
+  }
+  if (event.target?.id === 'planb-food-search-input') {
+    applyPlanBFoodSearchQuery(event.target.value);
+  }
+});
+
 document.addEventListener('input', (event) => {
   if (event.target?.id === 'nearby-reco-search-input') {
-    nearbyRecoUiState = {
-      ...nearbyRecoUiState,
-      query: String(event.target.value || ''),
-    };
-    const clearBtn = document.getElementById('nearby-reco-search-clear');
-    if (clearBtn) clearBtn.classList.toggle('hidden', !nearbyRecoUiState.query);
-    const resultsBody = document.getElementById('nearby-reco-results-body');
-    if (resultsBody) {
-      const activeData = getActiveTripData();
-      const currentDay = activeData.days.find((d) => d.id === state.activeDayId) || activeData.days[0];
-      const { reco, resultsHtml } = renderNearbyRecoResultsHtml(activeData, currentDay, Date.now());
-      resultsBody.innerHTML = resultsHtml;
-      const countBadge = document.getElementById('nearby-reco-count-badge');
-      if (countBadge) countBadge.textContent = `${reco.totalFoodCount + reco.totalSightCount}곳`;
-      hydrateOfficialOgPhotosInDom(resultsBody);
-    }
+    applyNearbySearchQuery(event.target.value);
     return;
   }
 
   if (event.target?.id === 'planb-food-search-input') {
-    planBFoodSearchQuery = String(event.target.value || '');
-    const clearBtn = document.getElementById('planb-food-search-clear');
-    if (clearBtn) clearBtn.classList.toggle('hidden', !planBFoodSearchQuery);
-    const listEl = document.getElementById('planb-options-list');
-    const found = planBSheetSpotId ? findSpotById(planBSheetSpotId) : null;
-    if (listEl && found) {
-      const activeData = getActiveTripData();
-      const { day, spot } = found;
-      const dayEval = evaluateDaySchedule(day, state, activeData);
-      const resolved = dayEval.spots.find((item) => item.id === spot.id) || resolveSpotView(spot, state, day.id, activeData);
-      const count = state.settings.travelerCount || 3;
-      const categoryMetaMap = new Map(FOOD_CATEGORIES.map((c) => [c.id, c]));
-      listEl.innerHTML = renderPlanBOptionCardsHtml({
-        spot,
-        day,
-        dayEval,
-        resolved,
-        activeData,
-        isFoodSpot: Boolean(spot.isFoodSpot),
-        count,
-        categoryMetaMap,
-      });
-      hydrateOfficialOgPhotosInDom(listEl);
-    }
+    applyPlanBFoodSearchQuery(event.target.value);
     return;
   }
 
@@ -15382,6 +16456,16 @@ document.addEventListener('input', (event) => {
     return;
   }
 
+  if (
+    event.target?.classList?.contains('is-invalid') &&
+    event.target.closest(
+      'form[data-form="add-custom-spot"], form[data-form="custom-spot"], form[data-form="spot-visit-time"], form[data-form="spot-hotel-depart"]',
+    )
+  ) {
+    clearInlineFieldError(event.target);
+    return;
+  }
+
   if (event.target && event.target.id === 'translate-source-input') {
     translatorUiState.sourceText = String(event.target.value ?? '');
     const countEl = document.getElementById('translate-char-count');
@@ -15408,29 +16492,6 @@ document.addEventListener('input', (event) => {
   const extraExpenseForm = event.target?.closest?.('form[data-form="extra-expense"]');
   if (extraExpenseForm) {
     updateExtraExpenseTaxFreeHint(extraExpenseForm);
-    return;
-  }
-
-  if (event.target?.dataset?.yenDenom) {
-    const badgeEl = document.getElementById('yen-wallet-total-badge');
-    if (badgeEl) {
-      let total = 0;
-      let coins = 0;
-      for (const inp of document.querySelectorAll('input[data-yen-denom]')) {
-        const d = Number(inp.dataset.yenDenom);
-        const c = Math.max(0, Math.min(999, Math.round(Number(inp.value || 0))));
-        if (YEN_DENOMINATIONS.includes(d)) {
-          total += d * c;
-          if (d < 1000) coins += c;
-        }
-      }
-      badgeEl.textContent = formatJpy(total);
-    }
-    return;
-  }
-
-  if (event.target?.closest?.('form[data-form="yen-payment-calc"]') && event.target.name === 'targetJpy') {
-    yenPayTargetInput = String(event.target.value ?? '');
     return;
   }
 
@@ -15573,6 +16634,28 @@ if (imageViewerStageEl) {
 }
 
 document.addEventListener('keydown', (event) => {
+  if (
+    event.key === 'Enter' &&
+    isImeComposingEvent(event) &&
+    event.target?.closest?.('form[data-form], #nearby-reco-search-input, #planb-food-search-input')
+  ) {
+    event.preventDefault();
+    return;
+  }
+
+  if (event.key === 'Enter' && !isImeComposingEvent(event)) {
+    if (event.target?.id === 'nearby-reco-search-input') {
+      event.preventDefault();
+      applyNearbySearchQuery(event.target.value, { syncInputValue: true });
+      return;
+    }
+    if (event.target?.id === 'planb-food-search-input') {
+      event.preventDefault();
+      applyPlanBFoodSearchQuery(event.target.value, { syncInputValue: true });
+      return;
+    }
+  }
+
   if (event.key === 'Tab') {
     const topDialog = getTopmostOpenDialogEl();
     if (topDialog) {
@@ -15605,7 +16688,7 @@ document.addEventListener('keydown', (event) => {
 
   if (
     imageViewerSlot &&
-    !event.isComposing &&
+    !isImeComposingEvent(event) &&
     !event.altKey &&
     !event.ctrlKey &&
     !event.metaKey &&
@@ -15620,7 +16703,7 @@ document.addEventListener('keydown', (event) => {
 
   if (
     (event.key === 'Enter' || event.key === ' ') &&
-    !event.isComposing &&
+    !isImeComposingEvent(event) &&
     event.target &&
     typeof event.target.closest === 'function'
   ) {
@@ -15635,7 +16718,7 @@ document.addEventListener('keydown', (event) => {
   if (
     event.key === 'Enter' &&
     (event.ctrlKey || event.metaKey) &&
-    !event.isComposing &&
+    !isImeComposingEvent(event) &&
     event.target?.tagName === 'TEXTAREA' &&
     !event.target.readOnly
   ) {
@@ -15655,7 +16738,19 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && !isImeComposingEvent(event)) {
+    if (rowMenuEl?.open) {
+      event.preventDefault();
+      event.stopImmediatePropagation?.();
+      rowMenuEl.close();
+      return;
+    }
+    if (manualCopyModalOpen && typeof manualCopyModalCleanup === 'function') {
+      event.preventDefault();
+      event.stopImmediatePropagation?.();
+      manualCopyModalCleanup();
+      return;
+    }
     if (imageViewerSlot) {
       event.preventDefault();
       closeImageViewerModal();
@@ -15717,16 +16812,9 @@ if (typeof window !== 'undefined') {
       const restoreY = pendingOverlayHistoryScrollY;
       pendingOverlayHistoryScrollY = null;
       if (restoreY !== null && !overlayScrollLocked && !hasBlockingOverlayOpen()) {
-        window.scrollTo({ top: restoreY, behavior: 'auto' });
+        restoreOverlayScrollPosition(restoreY);
       }
-      if (
-        !hasOverlayHistoryGuard &&
-        overlayHistoryPrevScrollRestoration !== null &&
-        'scrollRestoration' in window.history
-      ) {
-        window.history.scrollRestoration = overlayHistoryPrevScrollRestoration;
-        overlayHistoryPrevScrollRestoration = null;
-      }
+      scheduleRestoreOverlayHistoryScrollRestoration();
       return;
     }
     const target = resolveNextOverlayToClose({
@@ -15899,6 +16987,31 @@ function moveDragGhost(clientY) {
   dragGhostEl.style.top = `${Math.max(8, Math.min(maxTop, rawTop))}px`;
 }
 
+function releaseActiveDragCapture(dragState) {
+  const handle = dragState?.handleEl;
+  const pid = dragState?.pointerId;
+  if (!handle || pid === undefined || pid === null) return;
+  if (typeof handle.releasePointerCapture === 'function') {
+    try {
+      if (typeof handle.hasPointerCapture !== 'function' || handle.hasPointerCapture(pid)) {
+        handle.releasePointerCapture(pid);
+      }
+    } catch {
+      // ignore releasePointerCapture error
+    }
+  }
+}
+
+function cancelActiveDrag() {
+  if (!activeDrag) return;
+  const dragState = activeDrag;
+  activeDrag = null;
+  releaseActiveDragCapture(dragState);
+  stopDragAutoScroll();
+  setDragScrollLock(false);
+  clearDragVisuals();
+}
+
 function clearDragVisuals() {
   stopDragAutoScroll();
   if (typeof document === 'undefined') return;
@@ -15953,7 +17066,6 @@ function updateDropTargetFromPointer(clientY) {
 }
 
 const ROW_PRESS_MS = 550;
-let rowMenuEl = null;
 let suppressClickAfterPress = false;
 
 // 길게 누른 줄에서 할 수 있는 일. 실제 동작은 기존 버튼의 data-action을 그대로 쓴다.
@@ -15987,13 +17099,36 @@ function openRowMenu(rowEl) {
     rowMenuEl.className = 'row-menu';
     // 버튼의 동작은 document의 클릭 처리로 넘어가므로 여기서는 닫기만 한다
     rowMenuEl.addEventListener('click', (event) => {
-      if (event.target === rowMenuEl || event.target.closest('button')) rowMenuEl.close();
+      const clickedBtn = event.target.closest('button');
+      if (clickedBtn?.dataset?.action) rowMenuClosingForAction = true;
+      if (event.target === rowMenuEl || clickedBtn) rowMenuEl.close();
+    });
+    rowMenuEl.addEventListener('close', () => {
+      syncOverlayScrollLock();
+      const closingForAction = rowMenuClosingForAction;
+      rowMenuClosingForAction = false;
+      if (closingForAction) {
+        overlayOpenerMap.delete('row-menu');
+        return;
+      }
+      restoreOverlayFocus('row-menu');
     });
     document.body.appendChild(rowMenuEl);
   }
+  rowMenuOpenerRowEl = rowEl;
+  rowMenuClosingForAction = false;
+  const triggerEl =
+    document.activeElement &&
+    document.activeElement !== document.body &&
+    document.activeElement !== document.documentElement &&
+    rowEl.contains(document.activeElement)
+      ? document.activeElement
+      : rowEl.querySelector('button, a[href], summary, [tabindex]:not([tabindex="-1"])') || rowEl;
+  captureOverlayOpener('row-menu', triggerEl);
   rowMenuEl.setAttribute('aria-label', `${rowEl.dataset.rowName} 수정·삭제`);
   rowMenuEl.innerHTML = `<div class="row-menu-body"><strong>${escapeHtml(rowEl.dataset.rowName)}</strong>${buildRowMenuItems(rowEl).join('')}<button type="button" class="btn btn-ghost">취소</button></div>`;
   if (!rowMenuEl.open) rowMenuEl.showModal();
+  syncOverlayScrollLock();
 }
 
 function cancelRowPress() {
@@ -16045,6 +17180,7 @@ if (typeof document !== 'undefined') {
   document.addEventListener('pointerdown', (event) => {
     const handle = event.target.closest('.spot-drag-handle[data-drag-handle="true"]');
     if (!handle) return;
+    if (event.isPrimary === false || activeDrag) return;
     if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
     const spotId = handle.dataset.spotId;
     const dayId = handle.dataset.dayId;
@@ -16053,10 +17189,12 @@ if (typeof document !== 'undefined') {
     if (!spotId || !dayId || !itemEl || !timelineEl) return;
 
     event.preventDefault();
+    cancelRowPress();
     clearDragVisuals();
     setDragScrollLock(true);
     activeDrag = {
       pointerId: event.pointerId,
+      handleEl: handle,
       spotId,
       dayId,
       targetSpotId: spotId,
@@ -16110,6 +17248,7 @@ if (typeof document !== 'undefined') {
     if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     const dragState = activeDrag;
     activeDrag = null;
+    releaseActiveDragCapture(dragState);
     stopDragAutoScroll();
     setDragScrollLock(false);
     clearDragVisuals();
@@ -16132,8 +17271,13 @@ if (typeof document !== 'undefined') {
     if (nextOrder.every((id, idx) => id === currentOrder[idx])) return;
 
     const savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
-    const nextState = reorderDaySpots(state, dragState.dayId, nextOrder, getDayAllSpots(day, state));
+    const nextState = reorderDaySpots(state, dragState.dayId, nextOrder, getDayAllSpots(day, state), {
+      movedSpotId: dragState.spotId,
+      day,
+      tripData: activeData,
+    });
     trackPromotedNowSpot(activeData, state, nextState);
+    skipNextScrollRestore = true;
     commitScheduleChangeWithDiff(
       dragState.spotId,
       nextState,
@@ -16147,6 +17291,7 @@ if (typeof document !== 'undefined') {
 
   document.addEventListener('pointerup', (event) => finishPointerDrag(event, false));
   document.addEventListener('pointercancel', (event) => finishPointerDrag(event, true));
+  document.addEventListener('lostpointercapture', (event) => finishPointerDrag(event, true));
 }
 
 const RESUME_VIEW_STATE_KEY = 'osaka-resume-view-state-v1';
@@ -16203,6 +17348,20 @@ function hasResumeBlockingOverlayOrForm() {
 }
 
 if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (event) => {
+    event.preventDefault();
+    deferredPwaInstallPrompt = event;
+    pwaInstalledNow = false;
+    renderInBackground();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredPwaInstallPrompt = null;
+    pwaInstalledNow = true;
+    showToast('📲 홈 화면에 앱이 설치되었습니다!');
+    renderInBackground();
+  });
+
   window.addEventListener('hashchange', () => {
     const nextTab = getTabFromHash();
     if (nextTab && nextTab !== state.activeTab) {
@@ -16215,9 +17374,9 @@ if (typeof window !== 'undefined') {
     renderInBackground();
     showToast('네트워크가 다시 연결되었습니다.');
     if (activeSyncRoomCode && offlineSyncQueue.getPendingCount(activeSyncRoomCode) > 0) {
-      flushOfflineQueueToSyncRoom({ showFeedback: true });
+      flushOfflineQueueToSyncRoom({ showFeedback: true, manual: true });
     } else if (tripSyncClient) {
-      tripSyncClient.flushPending(TRIP_DATA);
+      tripSyncClient.flushPending(TRIP_DATA, { manual: true });
     }
   });
 
@@ -16376,12 +17535,14 @@ if (typeof window !== 'undefined') {
         }
         refreshNowAndCountdownOnResume({ nowMs, force: true });
         tryAutoStartGpsWatch({ fromVisibility: true });
-        if (tripSyncClient && !isOffline) {
+        if (tripSyncClient && !isOffline && !syncUiState?.autoRetryPaused && !manualSyncInFlight) {
           const now = Date.now();
           if (now - lastVisibilitySyncAt >= 3000) {
             lastVisibilitySyncAt = now;
             if (activeSyncRoomCode && offlineSyncQueue.getPendingCount(activeSyncRoomCode) > 0) {
-              flushOfflineQueueToSyncRoom({ showFeedback: true });
+              if (offlineQueueFlushingSessionSeq !== syncSessionSeq) {
+                flushOfflineQueueToSyncRoom({ showFeedback: true });
+              }
             } else {
               tripSyncClient.flushPending(TRIP_DATA, { silent: true });
             }
@@ -16394,12 +17555,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) {
       cancelRowPress();
-      if (activeDrag) {
-        stopDragAutoScroll();
-        activeDrag = null;
-        setDragScrollLock(false);
-        clearDragVisuals();
-      }
+      cancelActiveDrag();
       refreshNowAndCountdownOnResume({ nowMs: Date.now(), force: true });
     }
   });
@@ -16415,12 +17571,7 @@ if (typeof window !== 'undefined') {
 
   window.addEventListener('blur', () => {
     cancelRowPress();
-    if (activeDrag) {
-      stopDragAutoScroll();
-      activeDrag = null;
-      setDragScrollLock(false);
-      clearDragVisuals();
-    }
+    cancelActiveDrag();
   });
 
   if (
@@ -16565,7 +17716,54 @@ if (planBSheetBodyEl) {
   );
 }
 
+const BROWSER_THEME_COLORS = Object.freeze({
+  light: '#f6f7fb',
+  dark: '#0f121d',
+});
+
+function syncBrowserThemeColor(isDarkOverride = null) {
+  if (typeof document === 'undefined' || !document.head) return null;
+  const isDark =
+    typeof isDarkOverride === 'boolean'
+      ? isDarkOverride
+      : typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? Boolean(window.matchMedia('(prefers-color-scheme: dark)')?.matches)
+        : false;
+  const nextColor = isDark ? BROWSER_THEME_COLORS.dark : BROWSER_THEME_COLORS.light;
+  if (document.documentElement) {
+    document.documentElement.dataset.colorScheme = isDark ? 'dark' : 'light';
+  }
+  let primaryMeta = document.getElementById('app-theme-color');
+  if (!primaryMeta || primaryMeta.tagName !== 'META') {
+    primaryMeta = document.createElement('meta');
+    primaryMeta.id = 'app-theme-color';
+    primaryMeta.setAttribute('name', 'theme-color');
+    const firstThemeMeta = document.head.querySelector('meta[name="theme-color"]');
+    if (firstThemeMeta) {
+      document.head.insertBefore(primaryMeta, firstThemeMeta);
+    } else {
+      document.head.appendChild(primaryMeta);
+    }
+  }
+  primaryMeta.setAttribute('content', nextColor);
+  return nextColor;
+}
+
+function initBrowserThemeColorSync() {
+  syncBrowserThemeColor();
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  if (!mediaQuery) return;
+  const onSchemeChange = (ev) => syncBrowserThemeColor(Boolean(ev?.matches));
+  if (typeof mediaQuery.addEventListener === 'function') {
+    mediaQuery.addEventListener('change', onSchemeChange);
+  } else if (typeof mediaQuery.addListener === 'function') {
+    mediaQuery.addListener(onSchemeChange);
+  }
+}
+
 try {
+  initBrowserThemeColorSync();
   if (bootLoadError) {
     renderFatalErrorFallback(bootLoadError);
   } else {
