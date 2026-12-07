@@ -10412,6 +10412,17 @@ body.is-field-focus-mode {
   gap: 8px;
 }
 
+details.card-accordion.time-density-card {
+  padding: 0;
+  gap: 0;
+}
+
+.time-density-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .time-density-header {
   display: flex;
   align-items: center;

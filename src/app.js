@@ -656,18 +656,17 @@ function renderCompanionStatusPingBarHtml(nowInfo = null, nowMs = Date.now()) {
 }
 
 const FIELD_FOCUS_STORAGE_KEY = 'osaka-trip-mate:field-focus-v1';
-let fieldFocusMode = (() => {
-  try {
-    return safeLocalStorage ? safeLocalStorage.getItem(FIELD_FOCUS_STORAGE_KEY) === '1' : false;
-  } catch {
-    return false;
-  }
-})();
+let fieldFocusMode = false;
+try {
+  safeLocalStorage?.removeItem?.(FIELD_FOCUS_STORAGE_KEY);
+} catch {
+  // ignore storage errors
+}
 
-function saveFieldFocusMode(enabled) {
-  fieldFocusMode = Boolean(enabled);
+function saveFieldFocusMode() {
+  fieldFocusMode = false;
   try {
-    safeLocalStorage?.setItem(FIELD_FOCUS_STORAGE_KEY, fieldFocusMode ? '1' : '0');
+    safeLocalStorage?.removeItem?.(FIELD_FOCUS_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
@@ -701,6 +700,9 @@ function renderTimeDensityBarHtml(activeData, currentDay) {
   const density = buildTripTimeDensityBars(activeData, state);
   const days = Array.isArray(density?.days) ? density.days : [];
   if (!days.length) return '';
+
+  const activeDayDensity = (currentDay && days.find((d) => d.dayId === currentDay.id)) || days[0];
+  const summarySubText = `${activeDayDensity.shortLabel} ${activeDayDensity.densityLabel} · 이동 ${activeDayDensity.transitMin}분 · 체류 ${activeDayDensity.stayMin}분 · 여유 ${activeDayDensity.slackMin}분`;
 
   const rowsHtml = days
     .map((d) => {
@@ -744,17 +746,28 @@ function renderTimeDensityBarHtml(activeData, currentDay) {
     .join('');
 
   return `
-    <section class="card time-density-card" aria-label="1~3일차 이동·체류·여유 시간 밀도 바">
-      <div class="time-density-header">
-        <strong class="small">⏱️ 1~3일차 시간 밀도</strong>
-        <div class="time-density-legend" aria-hidden="true">
-          <span class="time-density-legend-item"><i class="time-density-dot is-transit"></i>이동</span>
-          <span class="time-density-legend-item"><i class="time-density-dot is-stay"></i>체류</span>
-          <span class="time-density-legend-item"><i class="time-density-dot is-slack"></i>여유</span>
+    <details class="card card-accordion info-card-accordion time-density-card" data-details-key="sched-time-density" aria-label="1~3일차 이동·체류·여유 시간 밀도 바">
+      <summary class="card-accordion-summary info-card-summary time-density-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">⏱️ 1~3일차 시간 밀도</div>
+          <div class="info-card-summary-sub">${escapeHtml(summarySubText)}</div>
         </div>
+        <div class="info-card-summary-right">
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body time-density-body">
+        <div class="time-density-header">
+          <span class="small muted">구간 막대를 누르면 해당 일정으로 바로 이동합니다.</span>
+          <div class="time-density-legend" aria-hidden="true">
+            <span class="time-density-legend-item"><i class="time-density-dot is-transit"></i>이동</span>
+            <span class="time-density-legend-item"><i class="time-density-dot is-stay"></i>체류</span>
+            <span class="time-density-legend-item"><i class="time-density-dot is-slack"></i>여유</span>
+          </div>
+        </div>
+        <div class="time-density-rows">${rowsHtml}</div>
       </div>
-      <div class="time-density-rows">${rowsHtml}</div>
-    </section>
+    </details>
   `;
 }
 
@@ -8356,9 +8369,6 @@ function renderQuickOnboardingCard(summaryData) {
       : '';
     return `
       ${renderScheduleTopSummaryHtml(summary)}
-      ${renderFieldFocusBarHtml()}
-      ${renderCompanionStatusPingBarHtml(nowInfo, nowMs)}
-      ${renderTimeDensityBarHtml(activeData, currentDay)}
       ${renderNearbyZoneAlertBannerHtml()}
       ${needsFlightStartWizard ? firstRunCtaBarHtml : ''}
       ${(() => {
@@ -8368,6 +8378,7 @@ function renderQuickOnboardingCard(summaryData) {
           ? `${nowHtml}${flightReopenHtml}${renderFieldQuickBarHtml()}`
           : `${flightReopenHtml}${renderFieldQuickBarHtml()}`;
       })()}
+      ${renderTimeDensityBarHtml(activeData, currentDay)}
       ${renderPwaInstallBarHtml()}
       ${renderSimpleTimelineHeadHtml(activeData, currentDay, dayEval)}
       <details class="card simple-day" data-details-key="sched-full-timeline" open>
@@ -8385,9 +8396,6 @@ function renderQuickOnboardingCard(summaryData) {
 
   return `
     ${renderScheduleTopSummaryHtml(summary)}
-    ${renderFieldFocusBarHtml()}
-    ${renderCompanionStatusPingBarHtml(nowInfo, nowMs)}
-    ${renderTimeDensityBarHtml(activeData, currentDay)}
     ${quickIntroHtml}
     ${renderPwaGpsBannerHtml()}
     ${renderNearbyZoneAlertBannerHtml()}
@@ -8395,6 +8403,7 @@ function renderQuickOnboardingCard(summaryData) {
     ${needsFlightStartWizard ? firstRunCtaBarHtml : reopenFlightWizardBannerHtml}
     ${renderNowBanner(nowInfo, summary, activeData, nowMs)}
     ${renderFieldQuickBarHtml()}
+    ${renderTimeDensityBarHtml(activeData, currentDay)}
     ${renderPwaInstallBarHtml()}
     ${needsFlightStartWizard ? '' : firstRunCtaBarHtml}
     <details class="card card-accordion info-card-accordion" data-details-key="sched-full-timeline" aria-label="전체 일정 및 시간대별 동선">
