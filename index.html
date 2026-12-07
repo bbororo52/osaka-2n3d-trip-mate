@@ -150,6 +150,20 @@
         </a>
       </nav>
 
+      <div class="quick-cmd-topbar" role="search" aria-label="빠른 통합 검색 및 현장 명령">
+        <button
+          type="button"
+          id="quick-cmd-trigger-btn"
+          class="quick-cmd-trigger"
+          data-action="open-command-palette"
+          aria-haspopup="dialog"
+          aria-controls="command-palette-modal"
+        >
+          <span class="quick-cmd-trigger-text">🔍 스팟·맛집·회화 검색 · 30분 미루기·우천·지출</span>
+          <span class="quick-cmd-trigger-kbd">1탭 실행</span>
+        </button>
+      </div>
+
       <main id="app-main" class="app-main">
         <div class="boot-skeleton" role="status" aria-live="polite" aria-label="일본 여행 일정표 불러오는 중">
           <section class="boot-skel-card boot-skel-hero">
@@ -334,6 +348,195 @@
           <button type="button" class="btn btn-ghost btn-sm" data-action="close-basic-info-sheet">닫기</button>
         </div>
         <div id="basic-info-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="menu-scan-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="menu-scan-sheet-title"
+      aria-label="메뉴·영수증 OCR 스캔 및 원화·1/N 환산"
+    >
+      <div class="sheet-backdrop" data-action="close-menu-scan-sheet"></div>
+      <div class="sheet-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">오사카 식당 메뉴판 · 영수증 OCR</p>
+            <h2 id="menu-scan-sheet-title" class="sheet-title">📷 메뉴·영수증 스캔</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-menu-scan-sheet">닫기</button>
+        </div>
+        <div id="menu-scan-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="summary-card-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="summary-card-sheet-title"
+      aria-label="여행 요약 공유 PNG 카드"
+    >
+      <div class="sheet-backdrop" data-action="close-summary-card-sheet"></div>
+      <div class="sheet-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">귀국 완료 · 여행 기록 한 장 저장</p>
+            <h2 id="summary-card-sheet-title" class="sheet-title">🖼️ 여행 요약 공유 카드</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-summary-card-sheet">닫기</button>
+        </div>
+        <div id="summary-card-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="yen-helper-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="yen-helper-sheet-title"
+      aria-label="엔화 잔돈 결제 도우미"
+    >
+      <div class="sheet-backdrop" data-action="close-yen-helper-sheet"></div>
+      <div class="sheet-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">동전·지폐 조합 &amp; 거스름돈 계산기</p>
+            <h2 id="yen-helper-sheet-title" class="sheet-title">🪙 엔화 잔돈 결제 도우미</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-yen-helper-sheet">닫기</button>
+        </div>
+        <div id="yen-helper-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="food-compare-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="food-compare-sheet-title"
+      aria-label="관심 맛집 나란히 비교"
+    >
+      <div class="sheet-backdrop" data-action="close-food-compare-sheet"></div>
+      <div class="sheet-panel food-compare-sheet-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">2~3곳 나란히 비교 · 1탭 일정 확정</p>
+            <h2 id="food-compare-sheet-title" class="sheet-title">⚖️ 관심 맛집 비교</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-food-compare-sheet">닫기</button>
+        </div>
+        <div id="food-compare-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="taxfree-calc-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="taxfree-calc-sheet-title"
+      aria-label="면세 쇼핑 계산기"
+    >
+      <div class="sheet-backdrop" data-action="close-taxfree-calc-sheet"></div>
+      <div class="sheet-panel taxfree-calc-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">¥5,000 면세 게이지 · 예상 환급액 · 소모품 밀봉 안내</p>
+            <h2 id="taxfree-calc-sheet-title" class="sheet-title">🧾 면세 쇼핑 계산기</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-taxfree-calc-sheet" aria-label="면세 쇼핑 계산기 닫기">닫기</button>
+        </div>
+        <div id="taxfree-calc-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="amenity-finder-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="amenity-finder-sheet-title"
+      aria-label="1탭 주변 편의시설 탐색"
+    >
+      <div class="sheet-backdrop" data-action="close-amenity-finder-sheet"></div>
+      <div class="sheet-panel amenity-finder-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">현재 위치·선택 스팟 기준 구글맵 1탭 검색</p>
+            <h2 id="amenity-finder-sheet-title" class="sheet-title">🧭 주변 편의시설 탐색</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-amenity-finder-sheet" aria-label="주변 편의시설 탐색 닫기">닫기</button>
+        </div>
+        <div id="amenity-finder-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="photo-diary-sheet"
+      class="sheet hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="photo-diary-sheet-title"
+      aria-label="미니 여행 포토 다이어리"
+    >
+      <div class="sheet-backdrop" data-action="close-photo-diary-sheet"></div>
+      <div class="sheet-panel photo-diary-panel" tabindex="-1">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="sheet-eyebrow">1~3일차 시간순 추억 앨범 · 별점·소감·현장 사진</p>
+            <h2 id="photo-diary-sheet-title" class="sheet-title">📸 미니 여행 포토 다이어리</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-photo-diary-sheet" aria-label="미니 여행 포토 다이어리 닫기">닫기</button>
+        </div>
+        <div id="photo-diary-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="command-palette-modal"
+      class="modal command-palette-modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="command-palette-title"
+      aria-label="빠른 통합 검색 및 현장 명령 팔레트"
+    >
+      <div class="modal-backdrop" data-action="close-command-palette"></div>
+      <div class="modal-panel command-palette-panel" tabindex="-1">
+        <h2 id="command-palette-title" class="sr-only">빠른 통합 검색 및 현장 명령</h2>
+        <div class="command-palette-input-row">
+          <span class="command-palette-search-icon" aria-hidden="true">🔍</span>
+          <input
+            type="search"
+            id="command-palette-input"
+            class="input command-palette-input"
+            placeholder="스팟·맛집·일본어 회화 또는 30분·우천·지출..."
+            autocomplete="off"
+            aria-label="스팟, 맛집, 회화 및 빠른 명령 검색"
+          />
+          <button type="button" class="btn btn-ghost btn-sm" data-action="close-command-palette">닫기</button>
+        </div>
+        <div id="command-palette-body" class="command-palette-body"></div>
       </div>
     </div>
 

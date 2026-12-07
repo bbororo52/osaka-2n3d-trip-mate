@@ -8,7 +8,7 @@ const CATEGORY_META = [
   { key: 'flight', label: '항공권' },
   { key: 'food', label: '식비 · 먹방' },
   { key: 'lodging', label: '숙소 (2박)' },
-  { key: 'clinic', label: '병원 · 마운자로' },
+  { key: 'clinic', label: '병원 · 약국' },
   { key: 'transit', label: '교통 · 공항' },
   { key: 'activity', label: '관광 · 액티비티' },
   { key: 'other', label: '쇼핑 · 기타' },
@@ -19,7 +19,7 @@ export function mapExpenseCategoryToKey(category) {
   if (value === 'flight' || value.includes('항공') || value.includes('비행')) return 'flight';
   if (value === 'food' || value.includes('식비') || value.includes('편의점') || value.includes('먹방')) return 'food';
   if (value === 'lodging' || value.includes('숙소')) return 'lodging';
-  if (value === 'clinic' || value.includes('병원') || value.includes('마운자로')) return 'clinic';
+  if (value === 'clinic' || value.includes('병원') || value.includes('마운자로') || value.includes('약국')) return 'clinic';
   if (value === 'transit' || value.includes('교통') || value.includes('공항')) return 'transit';
   if (value === 'activity' || value.includes('관광')) return 'activity';
   return 'other';
@@ -588,7 +588,7 @@ function sanitizeShoppingItems(raw) {
     seen.add(id);
     const unitRaw = Number(item.unitJpy);
     const qtyRaw = Number(item.qty);
-    out.push({
+    const cleanEntry = {
       id,
       store: typeof item.store === 'string' && item.store.trim() ? item.store.trim().slice(0, 40) : '돈키호테',
       name,
@@ -598,7 +598,11 @@ function sanitizeShoppingItems(raw) {
       owner: typeof item.owner === 'string' ? item.owner.trim().slice(0, 30) : '',
       memo: typeof item.memo === 'string' ? item.memo.trim().slice(0, 120) : '',
       purchased: Boolean(item.purchased),
-    });
+    };
+    if (typeof item.linkedExpenseId === 'string' && item.linkedExpenseId.trim()) {
+      cleanEntry.linkedExpenseId = item.linkedExpenseId.trim().slice(0, 80);
+    }
+    out.push(cleanEntry);
   }
   return out;
 }
@@ -736,6 +740,95 @@ function sanitizeFoodStamps(raw) {
   return out;
 }
 
+function sanitizeFoodStampPhotos(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const cleanKey = typeof key === 'string' ? key.trim() : '';
+    if (!cleanKey || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const fileName = typeof val.fileName === 'string' && val.fileName.trim() ? val.fileName.trim().slice(0, 120) : 'food-stamp.jpg';
+    const updatedAt = Number.isFinite(Number(val.updatedAt)) ? Math.round(Number(val.updatedAt)) : 0;
+    const width = Number.isFinite(Number(val.width)) && Number(val.width) > 0 ? Math.round(Number(val.width)) : 0;
+    const height = Number.isFinite(Number(val.height)) && Number(val.height) > 0 ? Math.round(Number(val.height)) : 0;
+    const sizeBytes = Number.isFinite(Number(val.sizeBytes)) && Number(val.sizeBytes) >= 0 ? Math.round(Number(val.sizeBytes)) : 0;
+    out[cleanKey] = { fileName, updatedAt, width, height, sizeBytes };
+  }
+  return out;
+}
+
+const VALID_SPOT_VOTE_CHOICES = new Set(['go', 'hold', 'none']);
+
+export function sanitizeSpotVotes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  let targetCount = 0;
+  for (const [targetKey, votersRaw] of Object.entries(raw)) {
+    if (targetCount >= 200) break;
+    const cleanTarget = typeof targetKey === 'string' ? targetKey.trim().slice(0, 120) : '';
+    if (!cleanTarget || !votersRaw || typeof votersRaw !== 'object' || Array.isArray(votersRaw)) continue;
+    const cleanVoters = {};
+    let voterCount = 0;
+    for (const [voterKey, voteRaw] of Object.entries(votersRaw)) {
+      if (voterCount >= 24) break;
+      const cleanVoter = typeof voterKey === 'string' ? voterKey.trim().slice(0, 64) : '';
+      if (!cleanVoter) continue;
+      let choice = '';
+      let voterName = '';
+      let updatedAt = 0;
+      if (typeof voteRaw === 'string') {
+        const trimmed = voteRaw.trim();
+        if (VALID_SPOT_VOTE_CHOICES.has(trimmed)) {
+          choice = trimmed;
+        }
+      } else if (voteRaw && typeof voteRaw === 'object' && !Array.isArray(voteRaw)) {
+        const rawChoice = typeof voteRaw.choice === 'string' ? voteRaw.choice.trim() : '';
+        if (VALID_SPOT_VOTE_CHOICES.has(rawChoice)) {
+          choice = rawChoice;
+          voterName = typeof voteRaw.voterName === 'string' ? voteRaw.voterName.trim().slice(0, 24) : '';
+          const parsedAt = Number(voteRaw.updatedAt);
+          updatedAt = Number.isFinite(parsedAt) && parsedAt >= 0 ? Math.round(parsedAt) : 0;
+        }
+      }
+      if (!choice) continue;
+      cleanVoters[cleanVoter] = { choice, voterName, updatedAt };
+      voterCount += 1;
+    }
+    if (voterCount > 0) {
+      out[cleanTarget] = cleanVoters;
+      targetCount += 1;
+    }
+  }
+  return out;
+}
+
+export function mergeSpotVotes(localVotes, remoteVotes) {
+  const cleanLocal = sanitizeSpotVotes(localVotes);
+  const cleanRemote = sanitizeSpotVotes(remoteVotes);
+  const merged = {};
+  const allTargets = new Set([...Object.keys(cleanLocal), ...Object.keys(cleanRemote)]);
+  for (const targetKey of allTargets) {
+    const localVoters = cleanLocal[targetKey] || {};
+    const remoteVoters = cleanRemote[targetKey] || {};
+    const allVoters = new Set([...Object.keys(localVoters), ...Object.keys(remoteVoters)]);
+    const nextVoters = {};
+    for (const voterKey of allVoters) {
+      const l = localVoters[voterKey];
+      const r = remoteVoters[voterKey];
+      if (l && r) {
+        nextVoters[voterKey] = l.updatedAt > r.updatedAt ? { ...l } : { ...r };
+      } else if (r) {
+        nextVoters[voterKey] = { ...r };
+      } else if (l) {
+        nextVoters[voterKey] = { ...l };
+      }
+    }
+    if (Object.keys(nextVoters).length > 0) {
+      merged[targetKey] = nextVoters;
+    }
+  }
+  return sanitizeSpotVotes(merged);
+}
+
 function sanitizeSpotReviewEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const parsedRating = Number(raw.rating);
@@ -790,6 +883,7 @@ export function createInitialState(tripData) {
     completedSpotIds: [],
     spotCompletedAt: {},
     foodStamps: {},
+    foodStampPhotos: {},
     skippedSpotIds: [],
     planBSelections: {},
     customSpotOverrides: {},
@@ -798,6 +892,10 @@ export function createInitialState(tripData) {
     extraExpenses: [],
     spotNotes: {},
     spotReviews: {},
+    spotVotes: {},
+    companionStatusPings: {},
+    companionMeetup: createEmptyCompanionMeetup(),
+    settledTransferKeys: [],
     checkedItems: [],
     tripPeriod: cloneEmptyTripPeriod(),
     settings: {
@@ -1131,6 +1229,9 @@ export function calculateDistanceMeters(coordA, coordB) {
   return Number.isFinite(meters) && meters >= 0 ? meters : null;
 }
 
+export const LOCAL_DISTANCE_MAX_METERS = 50000;
+export const PRE_TRIP_DISTANCE_NOTICE = '현지에 도착하면 거리가 나와요';
+
 export function formatDistanceLabel(meters) {
   if (meters === null || meters === undefined || typeof meters === 'boolean' || typeof meters === 'object') {
     return '';
@@ -1139,6 +1240,9 @@ export function formatDistanceLabel(meters) {
   const num = Number(meters);
   if (!Number.isFinite(num) || num < 0) return '';
   const rounded = Math.round(num);
+  if (rounded > LOCAL_DISTANCE_MAX_METERS) {
+    return PRE_TRIP_DISTANCE_NOTICE;
+  }
   const walkMin = Math.max(1, Math.round(rounded / 80));
   if (rounded < 1000) {
     return `${rounded}m · 도보 약 ${walkMin}분`;
@@ -1278,6 +1382,7 @@ function resolveFallbackBusinessHours(target) {
   }
   return null;
 }
+
 
 export function getBusinessHoursStatus(target, now = Date.now(), { closingSoonMin = 60 } = {}) {
   const bh = sanitizeBusinessHours(target?.businessHours) || resolveFallbackBusinessHours(target);
@@ -1549,6 +1654,7 @@ export function getSpotCoords(spot, tripData = null) {
   }
   return null;
 }
+
 
 export function maskSensitiveValue(rawValue, fallbackHint = '') {
   const value = typeof rawValue === 'string' ? rawValue.trim() : '';
@@ -2387,6 +2493,197 @@ export function getLateNightReturnGuide({
   };
 }
 
+export const LATE_NIGHT_RETURN_START_HOUR = 21;
+
+const LATE_NIGHT_ZONE_META = {
+  'shinsaibashi-horie': {
+    lastTrainMin: 1435,
+    lastTrainClock: '23:55',
+    lineLabel: '도보 귀가 가능 · 신사이바시',
+    lat: 34.6723,
+    lng: 135.4986,
+  },
+  'dotonbori-namba': {
+    lastTrainMin: 1435,
+    lastTrainClock: '23:55',
+    lineLabel: '미도스지선 난바→신사이바시',
+    lat: 34.6687,
+    lng: 135.5013,
+  },
+  'kuromon-namba': {
+    lastTrainMin: 1435,
+    lastTrainClock: '23:55',
+    lineLabel: '미도스지선 난바→신사이바시',
+    lat: 34.6655,
+    lng: 135.5065,
+  },
+  shinsekai: {
+    lastTrainMin: 1425,
+    lastTrainClock: '23:45',
+    lineLabel: '미도스지선 도부쓰엔마에→신사이바시',
+    lat: 34.6525,
+    lng: 135.5063,
+  },
+  umeda: {
+    lastTrainMin: 1430,
+    lastTrainClock: '23:50',
+    lineLabel: '미도스지선 우메다→신사이바시',
+    lat: 34.7024,
+    lng: 135.4959,
+  },
+  castle: {
+    lastTrainMin: 1425,
+    lastTrainClock: '23:45',
+    lineLabel: '나가호리선 모리노미야→신사이바시',
+    lat: 34.6873,
+    lng: 135.5262,
+  },
+};
+
+function resolveLateNightHotelCoords(state) {
+  const haystack = `${state?.accommodation?.name || ''} ${state?.accommodation?.area || ''} ${state?.accommodation?.address || ''}`.toLowerCase();
+  if (/우메다|umeda|오사카역|그랑프론트/.test(haystack)) {
+    return { lat: 34.7024, lng: 135.4959 };
+  }
+  if (/난바|namba|도톤보리|니혼바시/.test(haystack)) {
+    return { lat: 34.6672, lng: 135.5014 };
+  }
+  if (/텐노지|덴노지|tennoji|아베노/.test(haystack)) {
+    return { lat: 34.6463, lng: 135.5133 };
+  }
+  return { lat: 34.6716, lng: 135.4998 };
+}
+
+function resolveZoneIdFromSpot(resolvedSpot) {
+  if (resolvedSpot?.zone && LATE_NIGHT_ZONE_META[resolvedSpot.zone]) {
+    return resolvedSpot.zone;
+  }
+  const haystack = `${resolvedSpot?.name || ''} ${resolvedSpot?.area || ''} ${resolvedSpot?.mapQuery || ''}`.toLowerCase();
+  if (/우메다|umeda|스카이빌딩|헵파이브/.test(haystack)) return 'umeda';
+  if (/오사카성|모리노미야|다니마치|역사박물관/.test(haystack)) return 'castle';
+  if (/신세카이|쓰텐카쿠|도부쓰엔마에|에비스초|텐노지|덴노지/.test(haystack)) return 'shinsekai';
+  if (/구로몬|닛폰바시|니혼바시/.test(haystack)) return 'kuromon-namba';
+  if (/신사이바시|헨나|아메리카무라|아메무라/.test(haystack)) return 'shinsaibashi-horie';
+  return 'dotonbori-namba';
+}
+
+/** 밤 9시(21:00 JST) 이후 Now 카드에 표시할 심야 숙소 복귀 모드 데이터(막차 남은 시간, 택시 예상 요금, 기사 제시 카드)를 계산한다. */
+export function buildLateNightNowReturnCard({
+  state,
+  tripData,
+  resolvedSpot = null,
+  gpsCoords = null,
+  nowMs = Date.now(),
+  forcePreview = false,
+} = {}) {
+  const jst = getJstTimeParts(nowMs);
+  const hour = Number(jst.hours);
+  const minute = Number(jst.minutes);
+  const isLateWindow = hour >= LATE_NIGHT_RETURN_START_HOUR || hour < 2;
+  if (!isLateWindow && !forcePreview) {
+    return null;
+  }
+
+  const exchangeRate = sanitizeExchangeRate(state?.settings?.exchangeRate, 9.2);
+  const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
+  const hotelCoords = resolveLateNightHotelCoords(state);
+  const hasValidGps =
+    gpsCoords && Number.isFinite(Number(gpsCoords.lat)) && Number.isFinite(Number(gpsCoords.lng));
+  const distToHotelMeters = hasValidGps
+    ? calculateDistanceMeters({ lat: Number(gpsCoords.lat), lng: Number(gpsCoords.lng) }, hotelCoords)
+    : null;
+  const isLocalOsakaGps = Number.isFinite(distToHotelMeters) && distToHotelMeters <= 30000;
+  const isFarOutsideOsaka = Number.isFinite(distToHotelMeters) && distToHotelMeters > 30000;
+
+  let zoneId = resolveZoneIdFromSpot(resolvedSpot);
+  if (isLocalOsakaGps) {
+    let bestZone = zoneId;
+    let bestDist = Infinity;
+    for (const [candidateZone, meta] of Object.entries(LATE_NIGHT_ZONE_META)) {
+      const d = calculateDistanceMeters({ lat: Number(gpsCoords.lat), lng: Number(gpsCoords.lng) }, meta);
+      if (Number.isFinite(d) && d < bestDist) {
+        bestDist = d;
+        bestZone = candidateZone;
+      }
+    }
+    zoneId = bestZone;
+  }
+
+  const zoneMeta = LATE_NIGHT_ZONE_META[zoneId] || LATE_NIGHT_ZONE_META['dotonbori-namba'];
+  const zoneReturnInfo = HOTEL_RETURN_BY_ZONE[zoneId] || HOTEL_RETURN_BY_ZONE['dotonbori-namba'];
+  const isLateNightSurcharge = hour >= 22 || hour < 5;
+
+  let walkMinutes = zoneReturnInfo.walkMin;
+  let taxiFareJpy = isLateNightSurcharge
+    ? Math.round((zoneReturnInfo.baseTaxiJpy * 1.2) / 100) * 100
+    : zoneReturnInfo.baseTaxiJpy;
+  let distanceLabel = '';
+  let locationSourceLabel = '📍 현재 일정 위치 기준';
+
+  if (isLocalOsakaGps) {
+    const roadMeters = Math.round(distToHotelMeters * 1.25);
+    walkMinutes = Math.max(2, Math.round(roadMeters / 75));
+    const dayFare = 600 + Math.max(0, Math.ceil((roadMeters - 1200) / 260)) * 100;
+    const rawTaxiFare = isLateNightSurcharge ? dayFare * 1.2 : dayFare;
+    taxiFareJpy = Math.max(600, Math.round(rawTaxiFare / 100) * 100);
+    distanceLabel =
+      distToHotelMeters < 1000
+        ? `약 ${Math.round(distToHotelMeters / 10) * 10}m`
+        : `약 ${(distToHotelMeters / 1000).toFixed(1)}km`;
+    locationSourceLabel = '📍 현재 GPS 위치 기준';
+  } else if (isFarOutsideOsaka) {
+    locationSourceLabel = '🗺️ 일정 위치 기준 (오사카 도착 전)';
+  }
+
+  const effectiveMinOfDay = hour < 2 ? (24 + hour) * 60 + minute : hour * 60 + minute;
+  const lastTrainRemainingMin = zoneMeta.lastTrainMin - effectiveMinOfDay;
+
+  let lastTrainStatus = 'ok';
+  let lastTrainRemainingLabel = '';
+  if (walkMinutes <= 6) {
+    lastTrainStatus = 'walkable';
+    lastTrainRemainingLabel = '도보 바로 귀가 (막차 무관)';
+  } else if (lastTrainRemainingMin <= 0) {
+    lastTrainStatus = 'ended';
+    lastTrainRemainingLabel = '막차 종료 · 택시 권장';
+  } else if (lastTrainRemainingMin <= 30) {
+    lastTrainStatus = 'urgent';
+    lastTrainRemainingLabel = `막차까지 ${lastTrainRemainingMin}분 (${zoneMeta.lastTrainClock})`;
+  } else {
+    lastTrainStatus = 'ok';
+    const remHours = Math.floor(lastTrainRemainingMin / 60);
+    const remMins = lastTrainRemainingMin % 60;
+    const spanText = remHours > 0 ? (remMins > 0 ? `${remHours}시간 ${remMins}분` : `${remHours}시간`) : `${remMins}분`;
+    lastTrainRemainingLabel = `막차까지 ${spanText} (${zoneMeta.lastTrainClock})`;
+  }
+
+  const taxiFareKrw = Math.round(taxiFareJpy * exchangeRate);
+  const perPersonTaxiJpy = Math.round(taxiFareJpy / travelerCount);
+  const taxiCard = buildTaxiHotelCardData(tripData, state);
+
+  return {
+    isActive: true,
+    jstClock: jst.hhmm,
+    zoneId,
+    areaLabel: zoneReturnInfo.areaLabel,
+    locationSourceLabel,
+    distanceLabel,
+    isLocalOsakaGps,
+    walkMinutes,
+    lastTrainClock: zoneMeta.lastTrainClock,
+    lastTrainLineLabel: zoneMeta.lineLabel,
+    lastTrainRemainingMin,
+    lastTrainStatus,
+    lastTrainRemainingLabel,
+    isLateNightSurcharge,
+    taxiFareJpy,
+    taxiFareKrw,
+    perPersonTaxiJpy,
+    travelerCount,
+    taxiCard,
+  };
+}
+
 export function resolveSpotView(spot, state, dayId = null, tripData = null, scheduleOverride = null) {
   const c = extractSpotContent(spot, state, tripData);
   const travelerCount = clampTravelerCount(state?.settings?.travelerCount, 3);
@@ -2767,7 +3064,7 @@ export function isSpotReminderDismissed(state, resolvedSpot, reminder = null) {
   return state.dismissedReminderKeys.includes(key);
 }
 
-/** 숙소 출발 시점에 표시할 실물 여권·마지막 날 마운자로 챙기기 안내 문구를 반환한다. */
+/** 숙소 출발 시점에 표시할 실물 여권·마지막 날 체크아웃 챙기기 안내 문구를 반환한다. */
 export function getHotelDeparturePassportReminder(resolvedSpot, state = null) {
   if (!resolvedSpot || !resolvedSpot.isHotelDeparture || resolvedSpot.completed || resolvedSpot.skipped) {
     return null;
@@ -2777,12 +3074,21 @@ export function getHotelDeparturePassportReminder(resolvedSpot, state = null) {
   if (state && isSpotReminderDismissed(state, resolvedSpot, { kind: isFinal ? 'final-day-checkout' : 'hotel-departure' })) {
     return null;
   }
+  const clinicActive = state ? hasConfiguredClinic(state) : true;
   if (isFinal) {
+    if (clinicActive) {
+      return {
+        icon: '🛂❄️',
+        isFinalDay: true,
+        badge: isCheckout ? '체크아웃 전 여권 · 마운자로 챙기기' : '마지막 날 출발 전 여권 · 마운자로 챙기기',
+        text: '객실 냉장고에 둔 마운자로(보냉백·아이스팩, 기내 가방 분리)·처방전과 실물 여권을 꼭 챙겨 나오세요.',
+      };
+    }
     return {
-      icon: '🛂❄️',
+      icon: '🛂🧳',
       isFinalDay: true,
-      badge: isCheckout ? '체크아웃 전 여권 · 마운자로 챙기기' : '마지막 날 출발 전 여권 · 마운자로 챙기기',
-      text: '객실 냉장고에 둔 마운자로(보냉백·아이스팩, 기내 가방 분리)·처방전과 실물 여권을 꼭 챙겨 나오세요.',
+      badge: isCheckout ? '체크아웃 전 여권 · 수하물 챙기기' : '마지막 날 출발 전 여권 · 수하물 챙기기',
+      text: '객실 금고·충전기·실물 여권과 면세 쇼핑품을 빠짐없이 챙겨 체크아웃하세요.',
     };
   }
   return {
@@ -2793,15 +3099,16 @@ export function getHotelDeparturePassportReminder(resolvedSpot, state = null) {
   };
 }
 
-/** 여행 구간별(공항 도착·체크인 냉장고·병원·냉장 보관·숙소 출발·출국) 핵심 현장 알림을 반환한다. */
+/** 여행 구간별(공항 도착·체크인·병원·냉장 보관·숙소 출발·출국) 핵심 현장 알림을 반환한다. */
 export function getSpotContextualReminder(resolvedSpot, state = null) {
   if (!resolvedSpot || resolvedSpot.completed || resolvedSpot.skipped) {
     return null;
   }
   const isCheckout = resolvedSpot.id === 'd3-checkout' || resolvedSpot.flexTime === 'checkout';
+  const clinicActive = state ? hasConfiguredClinic(state) : true;
   let reminder = null;
   if (isCheckout || resolvedSpot.isFinalDayHotelDeparture) {
-    const base = getHotelDeparturePassportReminder(resolvedSpot);
+    const base = getHotelDeparturePassportReminder(resolvedSpot, state);
     if (base) {
       reminder = {
         ...base,
@@ -2819,7 +3126,7 @@ export function getSpotContextualReminder(resolvedSpot, state = null) {
       text: '접수용 실물 여권 원본·보냉백을 지참하고, 귀국 세관용 영문/일문 처방전·진료영수증 발급을 확인하세요.',
     };
   } else if (resolvedSpot.isHotelDeparture) {
-    const base = getHotelDeparturePassportReminder(resolvedSpot);
+    const base = getHotelDeparturePassportReminder(resolvedSpot, state);
     if (base) {
       reminder = {
         ...base,
@@ -2837,14 +3144,23 @@ export function getSpotContextualReminder(resolvedSpot, state = null) {
       text: '입국 심사 전 VJW QR을 미리 열고, 착륙 직후 eSIM·로밍 데이터 연결을 확인하세요.',
     };
   } else if (resolvedSpot.id === 'd1-checkin' || resolvedSpot.flexTime === 'checkin') {
-    reminder = {
-      kind: 'checkin-fridge',
-      icon: '❄️',
-      tone: 'fridge',
-      isFinalDay: false,
-      badge: '체크인 직후 · 냉장고 전원 확인',
-      text: '일본 호텔 객실 냉장고는 꺼져 있는 경우가 많으니, 입실 직후 전원 스위치(2~8°C)를 미리 켜두세요.',
-    };
+    reminder = clinicActive
+      ? {
+          kind: 'checkin-fridge',
+          icon: '❄️',
+          tone: 'fridge',
+          isFinalDay: false,
+          badge: '체크인 직후 · 냉장고 전원 확인',
+          text: '일본 호텔 객실 냉장고는 꺼져 있는 경우가 많으니, 입실 직후 전원 스위치(2~8°C)를 미리 켜두세요.',
+        }
+      : {
+          kind: 'checkin-fridge',
+          icon: '🏨',
+          tone: 'fridge',
+          isFinalDay: false,
+          badge: '체크인 직후 · 객실·짐 확인',
+          text: '입실 후 객실 상태·와이파이와 여권 보관 위치를 확인하고, 짐을 정리한 뒤 가볍게 외출하세요.',
+        };
   } else if (resolvedSpot.id === 'd2-fridge-drop') {
     reminder = {
       kind: 'fridge-storage',
@@ -2859,14 +3175,23 @@ export function getSpotContextualReminder(resolvedSpot, state = null) {
     resolvedSpot.id === 'd3-departure' ||
     resolvedSpot.travelLeg === 'departure'
   ) {
-    reminder = {
-      kind: 'airport-departure',
-      icon: '✈️',
-      tone: 'final-day',
-      isFinalDay: true,
-      badge: '출국 전 · 마운자로 기내 분리·라커 확인',
-      text: '마운자로는 위탁 금지(기내 가방 분리)·처방전 지참, 코인라커 짐 회수와 면세 봉인품 미개봉을 확인하세요.',
-    };
+    reminder = clinicActive
+      ? {
+          kind: 'airport-departure',
+          icon: '✈️',
+          tone: 'final-day',
+          isFinalDay: true,
+          badge: '출국 전 · 마운자로 기내 분리·라커 확인',
+          text: '마운자로는 위탁 금지(기내 가방 분리)·처방전 지참, 코인라커 짐 회수와 면세 봉인품 미개봉을 확인하세요.',
+        }
+      : {
+          kind: 'airport-departure',
+          icon: '✈️',
+          tone: 'final-day',
+          isFinalDay: true,
+          badge: '출국 전 · 여권·면세품·라커 확인',
+          text: '실물 여권·탑승권·코인라커 짐 회수와 면세 봉인품(기내/위탁 규정)을 확인하고 공항으로 이동하세요.',
+        };
   }
   if (!reminder) return null;
   if (state && isSpotReminderDismissed(state, resolvedSpot, reminder)) {
@@ -3108,9 +3433,19 @@ function isBookingSpotEnabled(spot, state) {
 }
 
 // 숙소 지도 검색어. 주소칸에 "난바"처럼 지역만 적는 경우가 많아 숙소 이름을 먼저 쓴다.
+const GENERIC_ZONE_ACCOMMODATION_NAMES = new Set([
+  '난바·도톤보리 숙소',
+  '우메다 숙소',
+  '신사이바시 숙소',
+  '텐노지 숙소',
+]);
+
 export function getAccommodationMapQuery(acc) {
   const name = typeof acc?.name === 'string' ? acc.name.trim() : '';
   const address = typeof acc?.address === 'string' ? acc.address.trim() : '';
+  if (name && GENERIC_ZONE_ACCOMMODATION_NAMES.has(name) && address) {
+    return address;
+  }
   return name || address;
 }
 
@@ -4790,6 +5125,7 @@ export function getNowSpot(tripData, state, options = null) {
   return null;
 }
 
+
 /** 현재 NOW 스팟 바로 다음에 예정된 미완료·미건너뜀 스팟 정보를 반환한다. */
 export function getNextSpotAfterNow(tripData, state, nowInfo) {
   if (!nowInfo || !nowInfo.resolved) return null;
@@ -4824,6 +5160,7 @@ export function getNextSpotAfterNow(tripData, state, nowInfo) {
   }
   return null;
 }
+
 
 export function getDayExecutionSummary(day, state, tripData = null) {
   if (!day || typeof day !== 'object') {
@@ -5031,6 +5368,7 @@ export function findNearestSpots(
       const coords = resolved.coords || getSpotCoords(resolved, tripData);
       const distanceMeters = calculateDistanceMeters(userCoords, coords);
       if (distanceMeters === null || !Number.isFinite(distanceMeters) || distanceMeters < 0) continue;
+      const isFarFromLocalArea = distanceMeters > LOCAL_DISTANCE_MAX_METERS;
       candidates.push({
         dayId: day.id,
         dayShortLabel: day.shortLabel || day.id,
@@ -5038,10 +5376,11 @@ export function findNearestSpots(
         name: resolved.name,
         effectiveTime: resolved.effectiveTime || '',
         distanceMeters,
-        walkMinutes: Math.max(1, Math.round(distanceMeters / 80)),
+        isFarFromLocalArea,
+        walkMinutes: isFarFromLocalArea ? null : Math.max(1, Math.round(distanceMeters / 80)),
         distanceLabel: formatDistanceLabel(distanceMeters),
         mapQuery: resolved.mapQuery,
-        mapUrl: buildGoogleMapsUrl(resolved.mapQuery, userCoords),
+        mapUrl: buildGoogleMapsUrl(resolved.mapQuery, isFarFromLocalArea ? null : userCoords),
       });
     }
   }
@@ -5419,6 +5758,173 @@ export function calculateTaxFreeShopping({ amountJpy = 0, taxRate = 10, exchange
     savedTaxKrw: Math.round(savedTaxJpy * fx),
     payableJpy,
     payableKrw: Math.round(payableJpy * fx),
+  };
+}
+
+export const TAX_FREE_THRESHOLD_EXCLUDED_JPY = 5000;
+export const TAX_FREE_DEFAULT_RATE_PERCENT = 10;
+export const TAX_FREE_QUICK_PRESETS = Object.freeze([
+  Object.freeze({ id: 'coin-pas', name: '동전파스', amountJpy: 798, isConsumable: true }),
+  Object.freeze({ id: 'senka-whip', name: '센카 퍼펙트휩', amountJpy: 498, isConsumable: true }),
+  Object.freeze({ id: 'cabagin', name: '카베진 알파', amountJpy: 1980, isConsumable: true }),
+  Object.freeze({ id: 'kyusoku', name: '휴족시간', amountJpy: 698, isConsumable: true }),
+  Object.freeze({ id: 'ichiran-kit', name: '이치란 밀키트', amountJpy: 2160, isConsumable: true }),
+  Object.freeze({ id: 'donki-goods', name: '잡화·의류', amountJpy: 2500, isConsumable: false }),
+]);
+
+export function normalizeTaxFreeBasketItem(raw, index = 0) {
+  const safeIndex = Math.max(0, Math.round(Number(index || 0)));
+  const rawId = typeof raw?.id === 'string' ? raw.id.trim() : '';
+  const id = rawId || `tf-item-${safeIndex + 1}`;
+  const rawName = typeof raw?.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim() : '';
+  const name = rawName ? rawName.slice(0, 48) : '쇼핑 품목';
+  const parsedAmount = Number(raw?.amountJpy);
+  const amountJpy =
+    Number.isFinite(parsedAmount) && parsedAmount > 0
+      ? Math.min(5000000, Math.max(1, Math.round(parsedAmount)))
+      : 0;
+  const parsedQty = Number(raw?.qty);
+  const qty = Number.isFinite(parsedQty) && parsedQty >= 1 ? Math.min(99, Math.round(parsedQty)) : 1;
+  const isConsumable = raw?.isConsumable !== false;
+  return {
+    id,
+    name,
+    amountJpy,
+    qty,
+    lineTotalJpy: amountJpy * qty,
+    isConsumable,
+  };
+}
+
+export function computeTaxFreeBasketSummary(
+  items = [],
+  { exchangeRate = 9.2, taxRate = TAX_FREE_DEFAULT_RATE_PERCENT, priceMode = 'tax-included' } = {},
+) {
+  const safeRate = sanitizeExchangeRate(exchangeRate, 9.2);
+  const safeTaxRate = Number(taxRate) === 8 ? 8 : TAX_FREE_DEFAULT_RATE_PERCENT;
+  const safePriceMode = priceMode === 'tax-excluded' ? 'tax-excluded' : 'tax-included';
+  const normalizedItems = (Array.isArray(items) ? items : [])
+    .map((item, idx) => normalizeTaxFreeBasketItem(item, idx))
+    .filter((item) => item.amountJpy > 0);
+
+  let rawTotalJpy = 0;
+  let totalQty = 0;
+  let consumableQty = 0;
+  let generalQty = 0;
+  let consumableTotalJpy = 0;
+  let generalTotalJpy = 0;
+
+  for (const item of normalizedItems) {
+    rawTotalJpy += item.lineTotalJpy;
+    totalQty += item.qty;
+    if (item.isConsumable) {
+      consumableQty += item.qty;
+      consumableTotalJpy += item.lineTotalJpy;
+    } else {
+      generalQty += item.qty;
+      generalTotalJpy += item.lineTotalJpy;
+    }
+  }
+
+  const thresholdExcludedJpy = TAX_FREE_THRESHOLD_EXCLUDED_JPY;
+  const thresholdIncludedJpy = Math.round((thresholdExcludedJpy * (100 + safeTaxRate)) / 100);
+
+  let totalExcludedJpy = 0;
+  let totalIncludedJpy = 0;
+  if (rawTotalJpy > 0) {
+    if (safePriceMode === 'tax-excluded') {
+      totalExcludedJpy = rawTotalJpy;
+      totalIncludedJpy = Math.round((totalExcludedJpy * (100 + safeTaxRate)) / 100);
+    } else {
+      totalIncludedJpy = rawTotalJpy;
+      totalExcludedJpy = Math.floor((totalIncludedJpy * 100) / (100 + safeTaxRate));
+    }
+  }
+
+  const gaugePercent =
+    totalExcludedJpy > 0
+      ? Math.max(0, Math.min(100, Math.round((totalExcludedJpy / thresholdExcludedJpy) * 100)))
+      : 0;
+  const isEligible = totalExcludedJpy >= thresholdExcludedJpy;
+  const shortfallExcludedJpy = Math.max(0, thresholdExcludedJpy - totalExcludedJpy);
+  const shortfallIncludedJpy = isEligible ? 0 : Math.max(0, thresholdIncludedJpy - totalIncludedJpy);
+  const potentialRefundJpy = Math.max(0, totalIncludedJpy - totalExcludedJpy);
+  const potentialRefundKrw = Math.round(potentialRefundJpy * safeRate);
+  const estimatedRefundJpy = isEligible ? potentialRefundJpy : 0;
+  const estimatedRefundKrw = Math.round(estimatedRefundJpy * safeRate);
+  const netPayableJpy = isEligible ? totalExcludedJpy : totalIncludedJpy;
+  const netPayableKrw = Math.round(netPayableJpy * safeRate);
+
+  const hasConsumables = consumableQty > 0;
+  const hasGeneral = generalQty > 0;
+  const hasMixedTypes = hasConsumables && hasGeneral;
+  const sealWarningLevel = hasMixedTypes ? 'mixed' : hasConsumables ? 'consumable' : 'general';
+
+  let sealWarningTitle = '🛂 면세 수령·출국 체크리스트';
+  if (hasMixedTypes) {
+    sealWarningTitle = '⚠️ 일반품 + 소모품 합산 밀봉 주의';
+  } else if (hasConsumables) {
+    sealWarningTitle = '🔒 소모품(화장품·간식·의약품) 밀봉 필수 안내';
+  } else if (hasGeneral) {
+    sealWarningTitle = '🧳 일반 물품(의류·잡화·가전) 면세 안내';
+  }
+
+  const sealWarningLines = [];
+  if (hasMixedTypes) {
+    sealWarningLines.push(
+      '일반품과 소모품을 한 번에 합산 면세하면 일반품까지 함께 밀봉되어 출국 전 사용할 수 없습니다(필요 시 별도 계산 권장).',
+    );
+  }
+  if (hasConsumables || !hasGeneral) {
+    sealWarningLines.push(
+      '소모품(과자·화장품·의약품) 전용 면세 밀봉 봉투는 일본 체류 중 절대 개봉 금지입니다(개봉 시 출국장 소비세 추징 대상).',
+    );
+    sealWarningLines.push(
+      '100ml 초과 액체·젤·크림류(스킨·헤어오일 등)를 면세로 산 경우 밀봉된 채 반드시 위탁 수하물로 부쳐야 합니다.',
+    );
+  } else {
+    sealWarningLines.push(
+      '일반 물품만 단독 면세 결제한 경우 일본 내에서 바로 착용·사용 가능하며, 출국 시 여권과 함께 반출해야 합니다.',
+    );
+    sealWarningLines.push(
+      '단, 소모품(간식·화장품·의약품)을 1개라도 함께 면세 계산하면 전체가 밀봉되니 결제 전 분리 여부를 확인하세요.',
+    );
+  }
+  sealWarningLines.push('면세 카운터 결제 시 실물 여권 원본 제시가 필수입니다(사본·사진 불가).');
+
+  return {
+    items: normalizedItems,
+    itemCount: normalizedItems.length,
+    totalQty,
+    taxRate: safeTaxRate,
+    priceMode: safePriceMode,
+    exchangeRate: safeRate,
+    thresholdExcludedJpy,
+    thresholdIncludedJpy,
+    totalIncludedJpy,
+    totalIncludedKrw: Math.round(totalIncludedJpy * safeRate),
+    totalExcludedJpy,
+    totalExcludedKrw: Math.round(totalExcludedJpy * safeRate),
+    gaugePercent,
+    isEligible,
+    shortfallExcludedJpy,
+    shortfallIncludedJpy,
+    potentialRefundJpy,
+    potentialRefundKrw,
+    estimatedRefundJpy,
+    estimatedRefundKrw,
+    netPayableJpy,
+    netPayableKrw,
+    consumableQty,
+    generalQty,
+    consumableTotalJpy,
+    generalTotalJpy,
+    hasConsumables,
+    hasGeneral,
+    hasMixedTypes,
+    sealWarningLevel,
+    sealWarningTitle,
+    sealWarningLines,
   };
 }
 
@@ -6530,7 +7036,11 @@ export function resolveCustomSpotMapQuery({ prevName = '', prevMapQuery = '', ne
   return cleanRawQuery;
 }
 
-export function setCustomSpot(state, spotId, { name, durationMin, estimatedJpy, area, mapQuery, tip } = {}) {
+export function setCustomSpot(
+  state,
+  spotId,
+  { name, durationMin, estimatedJpy, area, mapQuery, tip, isRainySwap = false, rainyAltId = '' } = {},
+) {
   if (!spotId) return state;
   const cleanName = typeof name === 'string' ? name.trim() : '';
   if (!cleanName) return state;
@@ -6554,6 +7064,8 @@ export function setCustomSpot(state, spotId, { name, durationMin, estimatedJpy, 
     ...(typeof area === 'string' && area.trim() ? { area: area.trim() } : {}),
     ...(typeof mapQuery === 'string' && mapQuery.trim() ? { mapQuery: mapQuery.trim() } : {}),
     ...(typeof tip === 'string' && tip.trim() ? { tip: tip.trim() } : {}),
+    ...(isRainySwap ? { isRainySwap: true } : {}),
+    ...(typeof rainyAltId === 'string' && rainyAltId.trim() ? { rainyAltId: rainyAltId.trim() } : {}),
   };
 
   const nextPlanB = { ...(state.planBSelections || {}) };
@@ -8541,6 +9053,7 @@ export function toggleChecklistItem(state, itemId) {
 
 export function computeChecklistProgress(tripData, state) {
   const checkedSet = new Set(Array.isArray(state?.checkedItems) ? state.checkedItems : []);
+  const personalItems = Array.isArray(tripData?.checklist?.personal) ? tripData.checklist.personal : [];
   const preItems = Array.isArray(tripData?.checklist?.preTrip) ? tripData.checklist.preTrip : [];
   const inItems = Array.isArray(tripData?.checklist?.inTrip) ? tripData.checklist.inTrip : [];
 
@@ -8553,10 +9066,11 @@ export function computeChecklistProgress(tripData, state) {
     return { total, completed, remaining, percent };
   };
 
+  const personal = summarizeGroup(personalItems);
   const preTrip = summarizeGroup(preItems);
   const inTrip = summarizeGroup(inItems);
-  const total = preTrip.total + inTrip.total;
-  const completed = preTrip.completed + inTrip.completed;
+  const total = personal.total + preTrip.total + inTrip.total;
+  const completed = personal.completed + preTrip.completed + inTrip.completed;
   const remaining = Math.max(0, total - completed);
   const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
 
@@ -8566,6 +9080,7 @@ export function computeChecklistProgress(tripData, state) {
     remaining,
     percent,
     groups: {
+      personal,
       preTrip,
       inTrip,
     },
@@ -8606,6 +9121,116 @@ export function formatDiningPhrase(phrase, travelerCount = 3) {
     ko: `${count}명입니다`,
     jp: `${count}名です`,
     pron: pronMap[count] || `${count}메이데스`,
+  };
+}
+
+export const ORDER_BUILDER_PARTY_SIZES = Object.freeze([1, 2, 3, 4]);
+export const ORDER_BUILDER_OPTIONS = Object.freeze([
+  {
+    id: 'no-ice',
+    icon: '🧊',
+    label: '얼음 빼고',
+    jp: '氷抜きでお願いします。',
+    pron: '코오리 누키데 오네가이시마스.',
+    koShort: '얼음 빼고',
+  },
+  {
+    id: 'less-salty',
+    icon: '🧂',
+    label: '덜 짜게',
+    jp: '薄味でお願いします。',
+    pron: '우스아지데 오네가이시마스.',
+    koShort: '덜 짜게',
+  },
+  {
+    id: 'takeout',
+    icon: '🛍️',
+    label: '테이크아웃',
+    jp: 'テイクアウトでお願いします。',
+    pron: '테이쿠아우토데 오네가이시마스.',
+    koShort: '테이크아웃',
+  },
+  {
+    id: 'card-pay',
+    icon: '💳',
+    label: '카드 결제',
+    jp: 'クレジットカードで払えますか？',
+    pron: '쿠레짓토카-도데 하라에마스카?',
+    koShort: '카드 결제',
+  },
+]);
+
+export function toggleOrderBuilderOption(optionIds = [], optionId = '') {
+  const validOrder = ORDER_BUILDER_OPTIONS.map((o) => o.id);
+  const cleanId = typeof optionId === 'string' ? optionId.trim() : '';
+  const nextSet = new Set(
+    (Array.isArray(optionIds) ? optionIds : []).filter((id) => validOrder.includes(id)),
+  );
+  if (validOrder.includes(cleanId)) {
+    if (nextSet.has(cleanId)) {
+      nextSet.delete(cleanId);
+    } else {
+      nextSet.add(cleanId);
+    }
+  }
+  return validOrder.filter((id) => nextSet.has(id));
+}
+
+export function buildJapaneseOrderPhrase({ partySize = 3, optionIds = [] } = {}) {
+  const parsedSize = Number(partySize);
+  const count = Number.isFinite(parsedSize) ? Math.max(1, Math.min(4, Math.round(parsedSize))) : 3;
+  const partyMap = {
+    1: { jp: '1名です。', pron: '히토리데스.' },
+    2: { jp: '2名です。', pron: '후타리데스.' },
+    3: { jp: '3名です。', pron: '산닌데스.' },
+    4: { jp: '4名です。', pron: '요닌데스.' },
+  };
+  const party = partyMap[count] || partyMap[3];
+
+  const cleanIds = toggleOrderBuilderOption(optionIds, '');
+  const selectedOptions = cleanIds
+    .map((id) => ORDER_BUILDER_OPTIONS.find((opt) => opt.id === id))
+    .filter(Boolean);
+  const hasTakeout = cleanIds.includes('takeout');
+  const otherOptions = selectedOptions.filter((opt) => opt.id !== 'takeout');
+
+  const jpLines = [];
+  const pronLines = [];
+
+  if (hasTakeout) {
+    jpLines.push(`すみません、${count}人分、テイクアウトでお願いします。`);
+    pronLines.push(`스미마센, ${count}닌분, 테이쿠아우토데 오네가이시마스.`);
+    for (const opt of otherOptions) {
+      jpLines.push(opt.jp);
+      pronLines.push(opt.pron);
+    }
+  } else if (otherOptions.length === 0) {
+    jpLines.push(`すみません、${party.jp} 注文お願いします。`);
+    pronLines.push(`스미마센, ${party.pron} 츄-몬 오네가이시마스.`);
+  } else {
+    jpLines.push(`すみません、${party.jp}`);
+    pronLines.push(`스미마센, ${party.pron}`);
+    for (const opt of otherOptions) {
+      jpLines.push(opt.jp);
+      pronLines.push(opt.pron);
+    }
+  }
+
+  const koParts = [`${count}인`, ...selectedOptions.map((o) => o.koShort)];
+  const ko =
+    selectedOptions.length > 0
+      ? `${koParts.join(' · ')} 주문`
+      : `${count}명입니다 · 주문 부탁합니다`;
+
+  return {
+    partySize: count,
+    optionIds: cleanIds,
+    selectedOptions,
+    ko,
+    jp: jpLines.join('\n'),
+    speakText: jpLines.join(' '),
+    pron: pronLines.join(' '),
+    note: '직원을 부르거나 메뉴판을 가리키며 화면을 그대로 보여주세요.',
   };
 }
 
@@ -9064,11 +9689,92 @@ export function computeSettlementTransfers(byPayer, exchangeRate = 9.2) {
   return transfers;
 }
 
+export function getSettlementTransferKey(transfer) {
+  const from = typeof transfer?.from === 'string' ? transfer.from.trim().slice(0, 40) : '';
+  const to = typeof transfer?.to === 'string' ? transfer.to.trim().slice(0, 40) : '';
+  if (!from || !to) return '';
+  return `${from}->${to}`;
+}
+
+export function sanitizeSettledTransferKeys(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (out.length >= 48) break;
+    const key = typeof entry === 'string' ? entry.trim().slice(0, 84) : '';
+    if (!key || !key.includes('->') || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
+
+export function toggleSettlementTransferDone(state, transferKey) {
+  const cleanKey = typeof transferKey === 'string' ? transferKey.trim().slice(0, 84) : '';
+  if (!cleanKey || !cleanKey.includes('->')) return state;
+  const current = sanitizeSettledTransferKeys(state?.settledTransferKeys);
+  const nextSet = new Set(current);
+  if (nextSet.has(cleanKey)) {
+    nextSet.delete(cleanKey);
+  } else {
+    nextSet.add(cleanKey);
+  }
+  return {
+    ...state,
+    settledTransferKeys: Array.from(nextSet).slice(0, 48),
+  };
+}
+
+export function clearSettledTransferKeys(state) {
+  const current = sanitizeSettledTransferKeys(state?.settledTransferKeys);
+  if (current.length === 0) return state;
+  return {
+    ...state,
+    settledTransferKeys: [],
+  };
+}
+
+export function buildSettlementTransferChecklist(byPayer, exchangeRate = 9.2, settledKeys = []) {
+  const rawTransfers = computeSettlementTransfers(byPayer, exchangeRate);
+  const settledSet = new Set(sanitizeSettledTransferKeys(settledKeys));
+  let settledCount = 0;
+  let remainingJpy = 0;
+  let remainingKrw = 0;
+  const transfers = rawTransfers.map((t) => {
+    const key = getSettlementTransferKey(t);
+    const isSettled = Boolean(key && settledSet.has(key));
+    if (isSettled) {
+      settledCount += 1;
+    } else {
+      remainingJpy += Number(t.amountJpy || 0);
+      remainingKrw += Number(t.amountKrw || 0);
+    }
+    return {
+      ...t,
+      key,
+      isSettled,
+    };
+  });
+  const totalCount = transfers.length;
+  const pendingCount = Math.max(0, totalCount - settledCount);
+  return {
+    transfers,
+    totalCount,
+    settledCount,
+    pendingCount,
+    isAllSettled: totalCount > 0 && pendingCount === 0,
+    remainingJpy,
+    remainingKrw,
+  };
+}
+
 export function formatKakaoSettlementNotice(tripData, state) {
   const summary = computeSummary(tripData, state);
   const rate = Number(state?.settings?.exchangeRate) > 0 ? Number(state.settings.exchangeRate) : 9.2;
   const ratePer100 = Math.round(rate * 100);
-  const transfers = computeSettlementTransfers(summary.byPayer, rate);
+  const checklist = buildSettlementTransferChecklist(summary.byPayer, rate, state?.settledTransferKeys);
+  const transfers = checklist.transfers;
 
   const lines = [
     `[오사카 2박 3일 더치페이 정산] (${summary.travelerCount}인 기준 · 100엔 ≈ ${ratePer100}원)`,
@@ -9111,9 +9817,18 @@ export function formatKakaoSettlementNotice(tripData, state) {
 
   lines.push('', '💸 최소 송금 안내');
   if (transfers.length > 0) {
-    for (const t of transfers) {
+    if (checklist.settledCount > 0) {
       lines.push(
-        `- ${t.from} → ${t.to}: ¥${t.amountJpy.toLocaleString('ko-KR')} (약 ${t.amountKrw.toLocaleString('ko-KR')}원)`,
+        checklist.isAllSettled
+          ? `✅ 전원 송금 완료 (${checklist.settledCount}/${checklist.totalCount}건)`
+          : `✅ 송금 진행: ${checklist.settledCount}/${checklist.totalCount}건 완료 (남은 금액 ¥${checklist.remainingJpy.toLocaleString('ko-KR')})`,
+      );
+    }
+    for (const t of transfers) {
+      const statusSuffix =
+        checklist.settledCount > 0 ? (t.isSettled ? ' [송금완료]' : ' [대기]') : '';
+      lines.push(
+        `- ${t.from} → ${t.to}: ¥${t.amountJpy.toLocaleString('ko-KR')} (약 ${t.amountKrw.toLocaleString('ko-KR')}원)${statusSuffix}`,
       );
     }
   } else {
@@ -9297,6 +10012,8 @@ function normalizeState(raw, tripData) {
           ...(typeof v.area === 'string' && v.area.trim() ? { area: v.area.trim() } : {}),
           ...(typeof v.mapQuery === 'string' && v.mapQuery.trim() ? { mapQuery: v.mapQuery.trim() } : {}),
           ...(typeof v.tip === 'string' && v.tip.trim() ? { tip: v.tip.trim() } : {}),
+          ...(v.isRainySwap === true ? { isRainySwap: true } : {}),
+          ...(typeof v.rainyAltId === 'string' && v.rainyAltId.trim() ? { rainyAltId: v.rainyAltId.trim() } : {}),
         };
       }
     }
@@ -9436,6 +10153,7 @@ function normalizeState(raw, tripData) {
     completedSpotIds: toStringArray(raw.completedSpotIds),
     spotCompletedAt,
     foodStamps: sanitizeFoodStamps(raw.foodStamps),
+    foodStampPhotos: sanitizeFoodStampPhotos(raw.foodStampPhotos),
     skippedSpotIds: toStringArray(raw.skippedSpotIds),
     planBSelections,
     customSpotOverrides,
@@ -9444,6 +10162,10 @@ function normalizeState(raw, tripData) {
     extraExpenses,
     spotNotes,
     spotReviews: sanitizeSpotReviews(raw.spotReviews),
+    spotVotes: sanitizeSpotVotes(raw.spotVotes),
+    companionStatusPings: sanitizeCompanionStatusPings(raw.companionStatusPings),
+    companionMeetup: sanitizeCompanionMeetup(raw.companionMeetup),
+    settledTransferKeys: sanitizeSettledTransferKeys(raw.settledTransferKeys),
     checkedItems: toStringArray(raw.checkedItems),
     tripPeriod,
     settings: {
@@ -9641,6 +10363,7 @@ export function resetVisitsOnly(state) {
     completedSpotIds: [],
     spotCompletedAt: {},
     foodStamps: {},
+    foodStampPhotos: {},
     spotTimeOffsets: {},
     skippedSpotIds: [],
     manualNowSpotId: null,
@@ -10938,6 +11661,14 @@ export function getOpenOverlayLayerCount({
   pendingArrivalSpot = null,
   activePhraseId = null,
   pendingResetScope = null,
+  commandPaletteOpen = false,
+  summaryCardSheetOpen = false,
+  yenHelperSheetOpen = false,
+  taxFreeCalcSheetOpen = false,
+  amenityFinderSheetOpen = false,
+  photoDiarySheetOpen = false,
+  foodCompareSheetOpen = false,
+  menuScanSheetOpen = false,
   basicInfoSheetOpen = false,
   planBSheetSpotId = null,
   openSpotDetailsCount = 0,
@@ -10954,6 +11685,14 @@ export function getOpenOverlayLayerCount({
     (pendingArrivalSpot ? 1 : 0) +
     (activePhraseId ? 1 : 0) +
     (pendingResetScope ? 1 : 0) +
+    (commandPaletteOpen ? 1 : 0) +
+    (summaryCardSheetOpen ? 1 : 0) +
+    (yenHelperSheetOpen ? 1 : 0) +
+    (taxFreeCalcSheetOpen ? 1 : 0) +
+    (amenityFinderSheetOpen ? 1 : 0) +
+    (photoDiarySheetOpen ? 1 : 0) +
+    (foodCompareSheetOpen ? 1 : 0) +
+    (menuScanSheetOpen ? 1 : 0) +
     (basicInfoSheetOpen ? 1 : 0) +
     (planBSheetSpotId ? 1 : 0) +
     Math.max(0, Number.isFinite(detailsCount) ? detailsCount : 0)
@@ -10966,6 +11705,14 @@ export function resolveNextOverlayToClose({
   pendingArrivalSpot = null,
   activePhraseId = null,
   pendingResetScope = null,
+  commandPaletteOpen = false,
+  summaryCardSheetOpen = false,
+  yenHelperSheetOpen = false,
+  taxFreeCalcSheetOpen = false,
+  amenityFinderSheetOpen = false,
+  photoDiarySheetOpen = false,
+  foodCompareSheetOpen = false,
+  menuScanSheetOpen = false,
   basicInfoSheetOpen = false,
   planBSheetSpotId = null,
   openSpotDetails = [],
@@ -10984,6 +11731,30 @@ export function resolveNextOverlayToClose({
   }
   if (pendingResetScope) {
     return { layer: 'reset-modal', targetId: pendingResetScope };
+  }
+  if (commandPaletteOpen) {
+    return { layer: 'command-palette', targetId: 'command-palette' };
+  }
+  if (summaryCardSheetOpen) {
+    return { layer: 'summary-card-sheet', targetId: 'summary-card' };
+  }
+  if (yenHelperSheetOpen) {
+    return { layer: 'yen-helper-sheet', targetId: 'yen-helper' };
+  }
+  if (taxFreeCalcSheetOpen) {
+    return { layer: 'taxfree-calc-sheet', targetId: 'taxfree-calc' };
+  }
+  if (amenityFinderSheetOpen) {
+    return { layer: 'amenity-finder-sheet', targetId: 'amenity-finder' };
+  }
+  if (photoDiarySheetOpen) {
+    return { layer: 'photo-diary-sheet', targetId: 'photo-diary' };
+  }
+  if (foodCompareSheetOpen) {
+    return { layer: 'food-compare-sheet', targetId: 'food-compare' };
+  }
+  if (menuScanSheetOpen) {
+    return { layer: 'menu-scan-sheet', targetId: 'menu-scan' };
   }
   if (basicInfoSheetOpen) {
     return { layer: 'basic-info-sheet', targetId: 'basic-info' };
@@ -11005,6 +11776,7 @@ export function resolveNextOverlayToClose({
   }
   return null;
 }
+
 
 export function computeOverlayHistoryTransition({
   prevOpenCount = 0,
@@ -11220,7 +11992,7 @@ export function parseSyncRoomQueryParam(search = '') {
 
 // 출국·귀국 준비물 체크는 각자 폰에만 저장하고 동행 동기화에서 뺀다.
 function getPersonalChecklistIdSet(tripData) {
-  const groups = [tripData?.checklist?.preTrip, tripData?.checklist?.inTrip];
+  const groups = [tripData?.checklist?.personal, tripData?.checklist?.preTrip, tripData?.checklist?.inTrip];
   return new Set(groups.flatMap((items) => (Array.isArray(items) ? items : [])).map((item) => item?.id));
 }
 
@@ -11286,6 +12058,13 @@ export function mergeRemoteSyncState(
       ...normalizedRemote.checkedItems.filter((id) => !personalIds.has(id)),
       ...localChecked.filter((id) => personalIds.has(id)),
     ],
+    spotVotes: mergeSpotVotes(localState?.spotVotes, normalizedRemote.spotVotes),
+    companionStatusPings: mergeCompanionStatusPings(
+      localState?.companionStatusPings,
+      normalizedRemote.companionStatusPings,
+    ),
+    companionMeetup: mergeCompanionMeetup(localState?.companionMeetup, normalizedRemote.companionMeetup),
+    settledTransferKeys: sanitizeSettledTransferKeys(normalizedRemote.settledTransferKeys),
     yenWallet: sanitizeYenWallet(localState?.yenWallet),
     vjwQrMeta: sanitizeVjwQrMeta(localState?.vjwQrMeta),
     dismissedReminderKeys: sanitizeDismissedReminderKeys(localState?.dismissedReminderKeys),
@@ -12214,6 +12993,105 @@ export function getTrainTimetablesForSpot(spotId, tripData, baseMinutes = 9 * 60
   return result;
 }
 
+function resolveTimetableForTransitOption(transitOption, spot, tripData) {
+  const allTables = Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : [];
+  if (allTables.length === 0 || !transitOption) return null;
+
+  const optId = String(transitOption.id || '').trim();
+  const mappedId = AIRPORT_TRANSIT_TIMETABLES[optId] || '';
+  if (mappedId) {
+    return allTables.find((t) => t && t.id === mappedId) || null;
+  }
+
+  const mode = String(transitOption.mode || '').toLowerCase();
+  if (mode !== 'subway' && mode !== 'train') return null;
+
+  const hintText = `${optId} ${transitOption.label || ''} ${spot?.id || ''}`;
+  const metroId = /(나가호리|다니마치|오사카성|d2-sf-castle|d2-lunch)/i.test(hintText)
+    ? 'metro-castle'
+    : 'metro-midosuji';
+  return allTables.find((t) => t && t.id === metroId) || allTables.find((t) => t && t.id === 'metro-midosuji') || null;
+}
+
+export function getNextDeparturesForTransitOption(
+  transitOption,
+  spot = null,
+  tripData = null,
+  state = null,
+  options = {},
+) {
+  if (!transitOption || tripData?.destination?.isOsaka === false) return null;
+  const mode = String(transitOption.mode || '').toLowerCase();
+  if (mode === 'walk' || mode === 'taxi') return null;
+
+  const rawTable = resolveTimetableForTransitOption(transitOption, spot, tripData);
+  if (!rawTable) return null;
+
+  const dayIsoDate =
+    (typeof options.isoDate === 'string' && options.isoDate.trim()) ||
+    (Array.isArray(tripData?.days)
+      ? tripData.days.find((d) => Array.isArray(d?.spots) && d.spots.some((sp) => sp?.id === spot?.id))?.isoDate
+      : '') ||
+    '';
+  const datedTable = pickTimetableForDate(rawTable, dayIsoDate);
+
+  let baseMin = null;
+  let baseReason = '';
+  if (Number.isFinite(Number(options.baseMinutes))) {
+    baseMin = Math.round(Number(options.baseMinutes));
+  } else if (spot?.travelLeg === 'arrival' && Number.isFinite(spot?.effectiveMin)) {
+    const immigrationMin = getSpotDuration(state, spot.id) ?? TRAVEL_BUFFERS.immigration;
+    baseMin = spot.effectiveMin + immigrationMin + TRAVEL_BUFFERS.toPlatform;
+    baseReason = '승강장 도착 기준';
+  } else if (spot?.travelLeg === 'departure' && Number.isFinite(spot?.effectiveMin)) {
+    const luggageMin = getSpotDuration(state, spot.id) ?? TRAVEL_BUFFERS.luggage;
+    const roadWait = mode === 'bus' ? TRAVEL_BUFFERS.roadWait : 0;
+    baseMin = spot.effectiveMin + luggageMin + roadWait;
+    baseReason = mode === 'bus' ? '정류장 도착 기준' : '승강장 도착 기준';
+  } else if (Number.isFinite(spot?.effectiveMin)) {
+    const legMin = Number.isFinite(spot.legMin) && spot.legMin > 0 ? Math.round(spot.legMin) : 0;
+    baseMin = Math.max(0, spot.effectiveMin - legMin);
+    baseReason = legMin > 0 ? '출발 시각 기준' : '일정 시각 기준';
+  } else if (Number.isFinite(Number(options.fallbackMinutes))) {
+    baseMin = Math.round(Number(options.fallbackMinutes));
+  } else {
+    baseMin = 9 * 60;
+  }
+
+  baseMin = Math.max(0, Math.min(24 * 60 - 1, baseMin));
+  const safeCount = Math.max(1, Math.min(4, Math.round(Number(options.count) || 2)));
+  const computed = getNextTrainDepartures(datedTable, baseMin, safeCount);
+  if (!computed) return null;
+
+  const fallbackRide = Number(computed.durationMin || transitOption.durationMin || 0);
+  const departures = (computed.nextDepartures || []).slice(0, safeCount).map((d) => {
+    const rideMin = Math.max(1, Math.round(Number(d.rideMin || fallbackRide || 10)));
+    return {
+      time: d.time,
+      minutes: d.minutes,
+      waitMin: d.waitMin,
+      rideMin,
+      arriveTime: formatMinutesToTime(d.minutes + rideMin),
+    };
+  });
+
+  return {
+    timetableId: computed.id,
+    lineName: computed.lineName,
+    direction: computed.direction,
+    durationMin: computed.durationMin,
+    baseMin,
+    baseTime: formatMinutesToTime(baseMin),
+    baseReason,
+    isHoliday: Boolean(rawTable.holiday && isJapanHolidayTimetable(dayIsoDate)),
+    departures,
+    isAfterLastTrain: computed.isAfterLastTrain,
+    firstTrain: computed.firstTrain,
+    lastTrain: computed.lastTrain,
+    liveUrl: computed.liveUrl,
+  };
+}
+
 const VALID_TRANSLATE_LANGS = new Set(['ko', 'ja']);
 
 export function buildExternalTranslateLinks(text = '', direction = 'ko-ja') {
@@ -12643,6 +13521,141 @@ export function removeShoppingItem(state, itemId) {
   };
 }
 
+export const CHECKLIST_SHOPPING_STORES = Object.freeze(['돈키호테', '편의점', '공항 면세점']);
+
+export const CHECKLIST_SHOPPING_PRESETS = Object.freeze([
+  Object.freeze({ id: 'cl-sp-donki-coin', store: '돈키호테', name: '동전파스 (로이히 156매)', unitJpy: 798, qty: 1, taxRate: 10, memo: '면세 인기 1위' }),
+  Object.freeze({ id: 'cl-sp-donki-whip', store: '돈키호테', name: '센카 퍼펙트휩', unitJpy: 498, qty: 2, taxRate: 10, memo: '가성비 선물' }),
+  Object.freeze({ id: 'cl-sp-donki-ichiran', store: '돈키호테', name: '이치란 라멘 밀키트 (5인분)', unitJpy: 2160, qty: 1, taxRate: 8, memo: '식품 8%' }),
+  Object.freeze({ id: 'cl-sp-donki-cabagin', store: '돈키호테', name: '카베진 알파 300정', unitJpy: 1980, qty: 1, taxRate: 10, memo: '국민 위장약' }),
+  Object.freeze({ id: 'cl-sp-conv-pudding', store: '편의점', name: '저지 우유 푸딩 (세븐·로손)', unitJpy: 185, qty: 2, taxRate: 8, memo: '오하요 인기 간식' }),
+  Object.freeze({ id: 'cl-sp-conv-roll', store: '편의점', name: '로손 모찌롤 케이크', unitJpy: 397, qty: 1, taxRate: 8, memo: '로손 시그니처' }),
+  Object.freeze({ id: 'cl-sp-conv-sando', store: '편의점', name: '타마고 산도 (계란 샌드위치)', unitJpy: 290, qty: 2, taxRate: 8, memo: '아침·야식 필수' }),
+  Object.freeze({ id: 'cl-sp-conv-cup', store: '편의점', name: '닛신 컵누들·유부우동', unitJpy: 254, qty: 2, taxRate: 8, memo: '캐리어 틈새 간식' }),
+  Object.freeze({ id: 'cl-sp-kix-royce', store: '공항 면세점', name: '로이스 생초콜릿 (오레)', unitJpy: 864, qty: 2, taxRate: 8, memo: '보냉백 ¥100 별도' }),
+  Object.freeze({ id: 'cl-sp-kix-banana', store: '공항 면세점', name: '도쿄 바나나 (8입)', unitJpy: 1180, qty: 1, taxRate: 8, memo: '출국장 대표 선물' }),
+  Object.freeze({ id: 'cl-sp-kix-shiroi', store: '공항 면세점', name: '시로이 코이비토 (18입)', unitJpy: 1440, qty: 1, taxRate: 8, memo: '회사·가족 선물' }),
+  Object.freeze({ id: 'cl-sp-kix-whisky', store: '공항 면세점', name: '산토리 위스키·사케 (면세)', unitJpy: 4800, qty: 1, taxRate: 10, memo: '면세 한도 확인' }),
+]);
+
+/** 체크·설정 탭 쇼핑 품목 구매 체크 시 예산 지출에 자동 추가/취소한다. */
+export function toggleShoppingItemPurchaseAndBudgetSync(
+  state,
+  itemId,
+  { autoSyncExpense = true, dayId = '' } = {},
+) {
+  if (!itemId) {
+    return {
+      state,
+      purchased: false,
+      expenseSynced: false,
+      expenseRemoved: false,
+      expenseAmountJpy: 0,
+      item: null,
+    };
+  }
+  const prevItems = Array.isArray(state?.shoppingItems) ? state.shoppingItems : [];
+  const target = prevItems.find((item) => item && item.id === itemId) || null;
+  if (!target) {
+    return {
+      state,
+      purchased: false,
+      expenseSynced: false,
+      expenseRemoved: false,
+      expenseAmountJpy: 0,
+      item: null,
+    };
+  }
+
+  const nextPurchased = !target.purchased;
+  const lineTotalJpy = Math.max(
+    0,
+    Math.round(Number(target.unitJpy || 0) * Math.max(1, Math.round(Number(target.qty || 1)))),
+  );
+  let nextState = state;
+  let expenseSynced = false;
+  let expenseRemoved = false;
+  let syncedAmountJpy = 0;
+
+  if (nextPurchased) {
+    let linkedId = typeof target.linkedExpenseId === 'string' ? target.linkedExpenseId : '';
+    if (autoSyncExpense && lineTotalJpy > 0 && !linkedId) {
+      const prevExpenses = Array.isArray(state?.extraExpenses) ? state.extraExpenses : [];
+      const prevExpenseIds = new Set(prevExpenses.map((e) => e?.id).filter(Boolean));
+      const qtySuffix = target.qty > 1 ? ` ×${target.qty}` : '';
+      const withExpense = addExtraExpense(state, {
+        dayId: dayId || state?.activeDayId || 'day1',
+        category: '쇼핑·기념품',
+        label: `${target.store} · ${target.name}${qtySuffix}`,
+        amountJpy: lineTotalJpy,
+      });
+      const nextExpenses = Array.isArray(withExpense?.extraExpenses) ? withExpense.extraExpenses : [];
+      const addedExpense =
+        nextExpenses.find((e) => e && e.id && !prevExpenseIds.has(e.id)) ||
+        nextExpenses[nextExpenses.length - 1] ||
+        null;
+      if (addedExpense?.id) {
+        linkedId = addedExpense.id;
+        expenseSynced = true;
+        syncedAmountJpy = lineTotalJpy;
+        nextState = withExpense;
+      }
+    }
+    const nextShoppingItems = (Array.isArray(nextState?.shoppingItems) ? nextState.shoppingItems : prevItems).map(
+      (item) => {
+        if (!item || item.id !== itemId) return item;
+        const updated = { ...item, purchased: true };
+        if (linkedId) {
+          updated.linkedExpenseId = linkedId;
+        }
+        return updated;
+      },
+    );
+    nextState = { ...nextState, shoppingItems: nextShoppingItems };
+    const updatedTarget = nextShoppingItems.find((i) => i && i.id === itemId) || null;
+    return {
+      state: nextState,
+      purchased: true,
+      expenseSynced,
+      expenseRemoved: false,
+      expenseAmountJpy: syncedAmountJpy,
+      item: updatedTarget,
+    };
+  }
+
+  const prevLinkedId = typeof target.linkedExpenseId === 'string' ? target.linkedExpenseId.trim() : '';
+  if (prevLinkedId) {
+    const prevExpenses = Array.isArray(state?.extraExpenses) ? state.extraExpenses : [];
+    const removedEntry = prevExpenses.find((e) => e && e.id === prevLinkedId) || null;
+    if (removedEntry) {
+      expenseRemoved = true;
+      syncedAmountJpy = Math.max(0, Math.round(Number(removedEntry.amountJpy || 0)));
+      nextState = {
+        ...nextState,
+        extraExpenses: prevExpenses.filter((e) => e && e.id !== prevLinkedId),
+      };
+    }
+  }
+
+  const nextShoppingItems = (Array.isArray(nextState?.shoppingItems) ? nextState.shoppingItems : prevItems).map(
+    (item) => {
+      if (!item || item.id !== itemId) return item;
+      const { linkedExpenseId: _ignored, ...rest } = item;
+      return { ...rest, purchased: false };
+    },
+  );
+  nextState = { ...nextState, shoppingItems: nextShoppingItems };
+  const updatedTarget = nextShoppingItems.find((i) => i && i.id === itemId) || null;
+  return {
+    state: nextState,
+    purchased: false,
+    expenseSynced: false,
+    expenseRemoved,
+    expenseAmountJpy: syncedAmountJpy,
+    item: updatedTarget,
+  };
+}
+
 export function computeShoppingTaxFreeSummary(shoppingItems, exchangeRate = 9.2) {
   const fx = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
   const list = sanitizeShoppingItems(shoppingItems);
@@ -13053,6 +14066,180 @@ export function getIndoorAlternativeForSpot(spotId, tripData) {
   return alts.find((item) => item && item.spotId === spotId) || null;
 }
 
+const RAINY_ZONE_INDOOR_FALLBACKS = {
+  food: {
+    umeda: {
+      id: 'ind-zone-umeda-food',
+      name: '루쿠아(LUCUA) 지하 발치카 식당가',
+      area: '우메다역 직결',
+      tip: '비 맞지 않고 역 직결로 이동하는 우메다 실내 맛집·카페 스트리트',
+      mapQuery: 'LUCUA Osaka Baltica',
+    },
+    shinsaibashi: {
+      id: 'ind-zone-shinsaibashi-food',
+      name: '다이마루 신사이바시 본관 B2 푸드홀',
+      area: '신사이바시역 직결',
+      tip: '지하철 직결 실내 푸드홀에서 비 피하며 식사·디저트 해결',
+      mapQuery: 'Daimaru Shinsaibashi Osaka',
+    },
+    tennoji: {
+      id: 'ind-zone-tennoji-food',
+      name: '아베노 하루카스 킨테츠 식당가',
+      area: '텐노지역 직결',
+      tip: '역 직결 백화점 실내 식당가·카페로 비 걱정 없이 이동',
+      mapQuery: 'Abeno Harukas Dining Osaka',
+    },
+    default: {
+      id: 'ind-zone-namba-food',
+      name: '난바 워크 지하상가 식당가 & 다카시마야 지하 식품관',
+      area: '난바역 직결',
+      tip: '지하상가 직결로 비 안 맞고 이동 가능한 실내 먹방·카페 코스',
+      mapQuery: 'Namba Walk Osaka',
+    },
+  },
+  sight: {
+    umeda: {
+      id: 'ind-zone-umeda-indoor',
+      name: '우메다 지하상가(화이티) & 루쿠아(LUCUA) 쇼핑',
+      area: '우메다역 직결',
+      tip: '비 올 때 지하상가·백화점 직결 실내 동선으로 대체',
+      mapQuery: 'Whity Umeda Osaka',
+    },
+    shinsaibashi: {
+      id: 'ind-zone-shinsaibashi-indoor',
+      name: '신사이바시스지 아케이드 & 파르코·다이마루 백화점',
+      area: '신사이바시',
+      tip: '지붕 아케이드와 백화점 직결 실내 코스로 전환',
+      mapQuery: 'Shinsaibashi-suji Shopping Street Osaka',
+    },
+    osakacastle: {
+      id: 'ind-zone-shinsaibashi-indoor',
+      name: '신사이바시스지 아케이드 & 파르코·다이마루 백화점',
+      area: '신사이바시',
+      tip: '지붕 아케이드와 백화점 직결 실내 코스로 전환',
+      mapQuery: 'Shinsaibashi-suji Shopping Street Osaka',
+    },
+    tennoji: {
+      id: 'ind-zone-tennoji-indoor',
+      name: '아베노 하루카스 킨테츠 백화점 & 큐즈몰',
+      area: '텐노지역 직결',
+      tip: '역 직결 대형 실내 쇼핑·전망 코스로 대체',
+      mapQuery: 'Abeno Harukas Kintetsu Osaka',
+    },
+    default: {
+      id: 'ind-zone-namba-indoor',
+      name: '구로몬시장 아케이드 & 난바 워크 지하상가',
+      area: '난바·니혼바시',
+      tip: '비 맞지 않는 지붕 아케이드 + 지하상가 실내 코스로 대체',
+      mapQuery: 'Kuromon Ichiba Market Osaka',
+    },
+  },
+};
+
+export function isRainySwapEligibleSpot(spot) {
+  if (!spot || typeof spot !== 'object' || !spot.id) return false;
+  const spotId = String(spot.id).trim();
+  const labelText = `${spot.name || ''} ${spot.category || ''}`;
+  const isFoodEntry = Boolean(
+    spot.isFoodSpot || spot.spotType === 'restaurant' || spot.spotType === 'cafe',
+  );
+  if (
+    spot.travelLeg ||
+    spot.requiresBooking === 'flight' ||
+    spotId === 'd1-airport' ||
+    spotId === 'd3-airport-move' ||
+    spotId === 'd3-departure' ||
+    /(공항|출국|입국|항공|수속|비행)/i.test(labelText)
+  ) {
+    return false;
+  }
+  if (
+    spot.requiresBooking === 'accommodation' ||
+    spot.flexTime === 'checkin' ||
+    spot.flexTime === 'checkout' ||
+    spotId === 'd1-checkin' ||
+    spotId === 'd3-checkout' ||
+    spotId === 'd2-fridge-drop' ||
+    (!isFoodEntry && /(체크인|체크아웃|짐\s*보관|호텔\s*(체크|복귀|도착)|^숙소(\s|$))/i.test(labelText))
+  ) {
+    return false;
+  }
+  if (
+    spot.requiresBooking === 'clinic' ||
+    spotId === 'd2-clinic' ||
+    (!isFoodEntry && /(병원|클리닉|진료)/i.test(labelText))
+  ) {
+    return false;
+  }
+  if (String(spot.sourceRecoId || '').startsWith('ind-')) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveIndoorAlternativeForSpot(spot, tripData) {
+  if (!spot || tripData?.destination?.isOsaka === false || !isRainySwapEligibleSpot(spot)) {
+    return null;
+  }
+  const presetAlt = getIndoorAlternativeForSpot(spot.id, tripData);
+  if (presetAlt) {
+    return { ...presetAlt, spotId: spot.id };
+  }
+
+  const isFood = Boolean(
+    spot.isFoodSpot ||
+      spot.spotType === 'restaurant' ||
+      spot.spotType === 'cafe' ||
+      /(food|식비|식사|맛집|카페|라멘|스시|먹방|간식|디저트)/i.test(
+        `${spot.costCategory || ''} ${spot.category || ''} ${spot.name || ''}`,
+      ),
+  );
+  const pool = isFood ? RAINY_ZONE_INDOOR_FALLBACKS.food : RAINY_ZONE_INDOOR_FALLBACKS.sight;
+  const zone = String(spot.zone || '').trim().toLowerCase();
+  let picked = pool[zone] || pool.default;
+  const cleanSpotName = String(spot.name || '').trim();
+  if (cleanSpotName && picked.name === cleanSpotName) {
+    const otherPool = isFood ? RAINY_ZONE_INDOOR_FALLBACKS.sight : RAINY_ZONE_INDOOR_FALLBACKS.food;
+    const altCandidate =
+      Object.values(pool).find((entry) => entry && entry.name !== cleanSpotName) ||
+      otherPool[zone] ||
+      otherPool.default;
+    if (altCandidate) picked = altCandidate;
+  }
+  return { ...picked, spotId: spot.id };
+}
+
+export function isSpotRainySwapped(state, spotId, tripData = null) {
+  if (!spotId) return false;
+  const ov = state?.customSpotOverrides?.[spotId];
+  if (!ov || typeof ov !== 'object') return false;
+  if (ov.isRainySwap === true) return true;
+  const presetAlt = getIndoorAlternativeForSpot(spotId, tripData);
+  return Boolean(presetAlt && ov.name === presetAlt.name);
+}
+
+export function countRainySwappedSpots(state, tripData = null) {
+  return Object.keys(state?.customSpotOverrides || {}).filter((id) =>
+    isSpotRainySwapped(state, id, tripData),
+  ).length;
+}
+
+export function applyIndoorAlternativeToSpot(state, spot, tripData) {
+  const alt = resolveIndoorAlternativeForSpot(spot, tripData);
+  if (!alt) {
+    return { state, alt: null, applied: false };
+  }
+  const nextState = setCustomSpot(state, spot.id, {
+    name: alt.name,
+    area: alt.area || '',
+    mapQuery: alt.mapQuery || alt.name,
+    tip: alt.tip || '',
+    isRainySwap: true,
+    rainyAltId: alt.id || '',
+  });
+  return { state: nextState, alt, applied: true };
+}
+
 export function applyAllIndoorAlternatives(state, tripData) {
   const alts = Array.isArray(tripData?.decemberWeatherGuide?.indoorAlternatives)
     ? tripData.decemberWeatherGuide.indoorAlternatives
@@ -13072,6 +14259,8 @@ export function applyAllIndoorAlternatives(state, tripData) {
       area: alt.area || '',
       mapQuery: alt.mapQuery || alt.name,
       tip: alt.tip || '',
+      isRainySwap: true,
+      rainyAltId: alt.id || '',
     });
     appliedCount += 1;
   }
@@ -13085,12 +14274,23 @@ export function restoreOutdoorSpotsFromIndoor(state, tripData) {
     : [];
   let nextState = state;
   let restoredCount = 0;
+  const restoredIds = new Set();
 
   for (const alt of alts) {
     if (!alt || !alt.spotId) continue;
     const currentCustom = nextState?.customSpotOverrides?.[alt.spotId];
     if (currentCustom && currentCustom.name === alt.name) {
       nextState = clearCustomSpot(nextState, alt.spotId);
+      restoredIds.add(alt.spotId);
+      restoredCount += 1;
+    }
+  }
+
+  for (const spotId of Object.keys(nextState?.customSpotOverrides || {})) {
+    if (restoredIds.has(spotId)) continue;
+    if (isSpotRainySwapped(nextState, spotId, tripData)) {
+      nextState = clearCustomSpot(nextState, spotId);
+      restoredIds.add(spotId);
       restoredCount += 1;
     }
   }
@@ -13465,6 +14665,20 @@ export function resolveNearbyContext(
         const zoneLabel = zoneLabels[bestZone] || bestZone;
         const distanceMeters = Math.round(bestDist);
         const distanceLabel = formatDistanceLabel(distanceMeters);
+        if (distanceMeters > LOCAL_DISTANCE_MAX_METERS) {
+          const accContext = resolveNearbyContext(tripData, state, { anchor: 'accommodation', userCoords: null });
+          return {
+            ...accContext,
+            anchor: 'gps',
+            hasGps: true,
+            isPreTripFarGps: true,
+            anchorFallbackFrom: 'gps-far',
+            distanceMeters,
+            distanceLabel,
+            title: `📡 내 위치 (여행 전 · ${accContext.zoneLabel} 기준)`,
+            subtitle: `${PRE_TRIP_DISTANCE_NOTICE} · 지금은 숙소(${accContext.zoneLabel}) 기준으로 추천 중`,
+          };
+        }
         return {
           anchor: 'gps',
           zone: bestZone,
@@ -13554,6 +14768,7 @@ function estimateDistanceMetersFromWalkHint(walkHint = '') {
   }
   return null;
 }
+
 
 const placeNameKeyCache = new WeakMap();
 
@@ -13680,6 +14895,25 @@ export function getNearbyRecommendations(
       anchorFallbackFrom: 'destination',
       subtitle: `현재 일정(${context.zoneLabel})에는 주변 맛집이 없어 숙소 기준으로 표시 중 · ${accContext.subtitle}`,
     };
+  } else if (effectiveAnchor === 'gps' && context.hasGps && !context.isPreTripFarGps && isValidCoord(context.originCoords)) {
+    const accContext = resolveNearbyContext(tripData, state, { anchor: 'accommodation', userCoords: null });
+    const refCoords = isValidCoord(accContext.originCoords)
+      ? accContext.originCoords
+      : { lat: 34.6697, lng: 135.5013 };
+    const distFromTripArea = calculateDistanceMeters(context.originCoords, refCoords);
+    if (distFromTripArea !== null && distFromTripArea > LOCAL_DISTANCE_MAX_METERS) {
+      context = {
+        ...accContext,
+        anchor: 'gps',
+        hasGps: true,
+        isPreTripFarGps: true,
+        anchorFallbackFrom: 'gps-far',
+        distanceMeters: distFromTripArea,
+        distanceLabel: PRE_TRIP_DISTANCE_NOTICE,
+        title: `📡 내 위치 (여행 전 · ${accContext.zoneLabel} 기준)`,
+        subtitle: `${PRE_TRIP_DISTANCE_NOTICE} · 지금은 숙소(${accContext.zoneLabel}) 기준으로 추천 중`,
+      };
+    }
   } else if (effectiveAnchor === 'gps' && !context.hasGps && (isPoolEmptyZone || !hasNowSpot)) {
     const accContext = resolveNearbyContext(tripData, state, { anchor: 'accommodation', userCoords: null });
     context = {
@@ -13978,6 +15212,48 @@ export function toggleFoodStamp(state, spotId) {
   };
 }
 
+/** 먹거리 도장깨기 스팟에 현장 사진 메타데이터를 저장하고 미체크 시 도장도 함께 찍는다. */
+export function setFoodStampPhotoMeta(state, spotId, meta = {}) {
+  const cleanId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!cleanId) return state;
+  const prevPhotos = sanitizeFoodStampPhotos(state?.foodStampPhotos);
+  const nextEntry = sanitizeFoodStampPhotos({ [cleanId]: meta })[cleanId];
+  if (!nextEntry) return state;
+
+  const isSpotDone = Array.isArray(state?.completedSpotIds) && state.completedSpotIds.includes(cleanId);
+  const prevStamps = sanitizeFoodStamps(state?.foodStamps);
+  const currentlyStamped =
+    prevStamps[cleanId] === true ? true : prevStamps[cleanId] === false ? false : isSpotDone;
+  const nextStamps = { ...prevStamps };
+  if (!currentlyStamped) {
+    if (isSpotDone) delete nextStamps[cleanId];
+    else nextStamps[cleanId] = true;
+  }
+
+  return {
+    ...state,
+    foodStamps: nextStamps,
+    foodStampPhotos: {
+      ...prevPhotos,
+      [cleanId]: nextEntry,
+    },
+  };
+}
+
+/** 먹거리 도장깨기 스팟의 현장 사진 메타데이터를 삭제한다. */
+export function clearFoodStampPhotoMeta(state, spotId) {
+  const cleanId = typeof spotId === 'string' ? spotId.trim() : '';
+  if (!cleanId) return state;
+  const prevPhotos = sanitizeFoodStampPhotos(state?.foodStampPhotos);
+  if (!prevPhotos[cleanId]) return state;
+  const nextPhotos = { ...prevPhotos };
+  delete nextPhotos[cleanId];
+  return {
+    ...state,
+    foodStampPhotos: nextPhotos,
+  };
+}
+
 export function buildFoodStampRally(tripData, state) {
   const safeData = tripData || {};
   const days = Array.isArray(safeData.days) ? safeData.days : [];
@@ -13985,6 +15261,7 @@ export function buildFoodStampRally(tripData, state) {
     state?.foodStamps && typeof state.foodStamps === 'object' && !Array.isArray(state.foodStamps)
       ? state.foodStamps
       : {};
+  const photoMap = sanitizeFoodStampPhotos(state?.foodStampPhotos);
   const stamps = [];
 
   for (const day of days) {
@@ -14001,6 +15278,7 @@ export function buildFoodStampRally(tripData, state) {
           ? formatMinutesToTime(r.completedAtMin)
           : r.effectiveTime || '';
       const meta = inferFoodStampMeta(r);
+      const photoMeta = photoMap[r.id] || null;
       stamps.push({
         id: r.id,
         spotId: r.id,
@@ -14018,12 +15296,15 @@ export function buildFoodStampRally(tripData, state) {
         stamped,
         autoLinked,
         stampSource,
+        photoMeta,
+        hasPhoto: Boolean(photoMeta),
       });
     }
   }
 
   const totalCount = stamps.length;
   const completedCount = stamps.filter((s) => s.stamped).length;
+  const photoCount = stamps.filter((s) => s.hasPhoto).length;
   const autoLinkedCount = stamps.filter((s) => s.autoLinked).length;
   const manualCount = stamps.filter((s) => s.stampSource === 'manual').length;
   const remainingCount = Math.max(0, totalCount - completedCount);
@@ -14034,11 +15315,99 @@ export function buildFoodStampRally(tripData, state) {
     stamps,
     totalCount,
     completedCount,
+    photoCount,
     autoLinkedCount,
     manualCount,
     remainingCount,
     percent,
     isAllComplete,
+  };
+}
+
+/** 완료 스팟의 별점·1줄 소감·현장 사진을 1~3일차 시간순 앨범으로 묶어 반환한다. */
+export function buildMiniPhotoDiary(tripData, state) {
+  const safeData = tripData || {};
+  const rawDays = Array.isArray(safeData.days) ? safeData.days : [];
+  const photoMap = sanitizeFoodStampPhotos(state?.foodStampPhotos);
+
+  const days = [];
+  let totalEntries = 0;
+  let totalCompleted = 0;
+  let totalPhotos = 0;
+  let ratedCount = 0;
+  let ratingSum = 0;
+  let commentCount = 0;
+
+  for (const day of rawDays) {
+    const evalDay = evaluateDaySchedule(day, state, safeData);
+    const spots = Array.isArray(evalDay?.spots) ? evalDay.spots : [];
+    const entries = [];
+
+    for (const r of spots) {
+      if (!r || r.skipped) continue;
+      const photoMeta = photoMap[r.id] || null;
+      const hasPhoto = Boolean(photoMeta);
+      const rating = Number(r.reviewRating || 0);
+      const comment = typeof r.reviewComment === 'string' ? r.reviewComment.trim() : '';
+      const completed = Boolean(r.completed);
+      if (!completed && !hasPhoto && rating <= 0 && !comment) continue;
+
+      const sortMinutes = Number.isFinite(r.completedAtMin)
+        ? Number(r.completedAtMin)
+        : Number.isFinite(r.effectiveMin)
+          ? Number(r.effectiveMin)
+          : 9999;
+      const timeLabel =
+        r.hasActualCompletedAt && Number.isFinite(r.completedAtMin)
+          ? formatMinutesToTime(r.completedAtMin)
+          : r.effectiveTime || r.time || '';
+
+      entries.push({
+        spotId: r.id,
+        dayId: day.id,
+        dayShortLabel: day.shortLabel || day.id,
+        dayDateLabel: day.dateLabel || '',
+        name: r.name,
+        area: r.area || '',
+        timeLabel,
+        completed,
+        rating,
+        comment,
+        hasPhoto,
+        photoMeta,
+        sortMinutes,
+      });
+
+      totalEntries += 1;
+      if (completed) totalCompleted += 1;
+      if (hasPhoto) totalPhotos += 1;
+      if (rating > 0) {
+        ratedCount += 1;
+        ratingSum += rating;
+      }
+      if (comment) commentCount += 1;
+    }
+
+    entries.sort((a, b) => a.sortMinutes - b.sortMinutes);
+    days.push({
+      dayId: day.id,
+      shortLabel: day.shortLabel || day.id,
+      dateLabel: day.dateLabel || '',
+      title: day.title || '',
+      entries,
+      entryCount: entries.length,
+      photoCount: entries.filter((e) => e.hasPhoto).length,
+    });
+  }
+
+  return {
+    days,
+    totalEntries,
+    totalCompleted,
+    totalPhotos,
+    ratedCount,
+    avgRating: ratedCount > 0 ? Number((ratingSum / ratedCount).toFixed(1)) : 0,
+    commentCount,
   };
 }
 
@@ -14535,7 +15904,7 @@ export const OFFLINE_SYNC_QUEUE_STORAGE_KEY = 'osaka-trip-mate-offline-sync-queu
 function isPersonalChecklistItemId(id = '', tripData = null) {
   const clean = String(id || '').trim();
   if (!clean) return false;
-  if (/^(pre|in)-/.test(clean)) return true;
+  if (/^(pre|in|personal)-/.test(clean)) return true;
   if (tripData) {
     return getPersonalChecklistIdSet(tripData).has(clean);
   }
@@ -14560,6 +15929,9 @@ export function classifyOfflineSyncChanges(prevState, nextState, tripData = null
     diffJson(prev.skippedSpotIds, next.skippedSpotIds) ||
     diffJson(prev.spotCompletedAt, next.spotCompletedAt) ||
     diffJson(prev.foodStamps, next.foodStamps) ||
+    diffJson(prev.spotVotes, next.spotVotes) ||
+    diffJson(prev.companionStatusPings, next.companionStatusPings) ||
+    diffJson(prev.companionMeetup, next.companionMeetup) ||
     diffJson(sharedPrevChecked, sharedNextChecked)
   ) {
     categories.push('check');
@@ -14568,6 +15940,7 @@ export function classifyOfflineSyncChanges(prevState, nextState, tripData = null
   if (
     diffJson(prev.spotExpenses, next.spotExpenses) ||
     diffJson(prev.extraExpenses, next.extraExpenses) ||
+    diffJson(prev.settledTransferKeys, next.settledTransferKeys) ||
     diffJson(prev.settings, next.settings)
   ) {
     categories.push('expense');
@@ -14631,12 +16004,15 @@ export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalStat
       }
     }
     merged.foodStamps = mergedFoodStamps;
+    merged.companionStatusPings = mergeCompanionStatusPings(local.companionStatusPings, remote.companionStatusPings);
+    merged.companionMeetup = mergeCompanionMeetup(local.companionMeetup, remote.companionMeetup);
     merged.checkedItems = Array.from(sharedChecked);
   }
 
   if (cats.has('expense')) {
     merged.spotExpenses = { ...(remote.spotExpenses || {}), ...(local.spotExpenses || {}) };
     merged.extraExpenses = mergeById(remote.extraExpenses, local.extraExpenses);
+    merged.settledTransferKeys = sanitizeSettledTransferKeys(local.settledTransferKeys);
     merged.settings = { ...(remote.settings || {}), ...(local.settings || {}) };
   }
 
@@ -15019,6 +16395,7 @@ function isFoodOpenAtMinute(foodItem, targetMin) {
 
 function formatRouteDistanceLabel(meters) {
   if (!Number.isFinite(meters)) return '인근';
+  if (meters > LOCAL_DISTANCE_MAX_METERS) return PRE_TRIP_DISTANCE_NOTICE;
   if (meters < 1000) return `${Math.max(10, Math.round(meters / 10) * 10)}m`;
   return `${(meters / 1000).toFixed(1)}km`;
 }
@@ -15452,6 +16829,261 @@ export function extractSpotTransitConnector(resolvedSpot, prevSpot = null) {
   return null;
 }
 
+export const OSAKA_SUBWAY_LINES = Object.freeze({
+  midosuji: Object.freeze({ id: 'midosuji', code: 'M', name: '미도스지선', colorHex: '#C8102E', textHex: '#FFFFFF' }),
+  nagahori: Object.freeze({ id: 'nagahori', code: 'N', name: '나가호리선', colorHex: '#4D7C0F', textHex: '#FFFFFF' }),
+  chuo: Object.freeze({ id: 'chuo', code: 'C', name: '추오선', colorHex: '#047857', textHex: '#FFFFFF' }),
+  tanimachi: Object.freeze({ id: 'tanimachi', code: 'T', name: '다니마치선', colorHex: '#5B21B6', textHex: '#FFFFFF' }),
+  sakaisuji: Object.freeze({ id: 'sakaisuji', code: 'K', name: '사카이스지선', colorHex: '#78350F', textHex: '#FFFFFF' }),
+  sennichimae: Object.freeze({ id: 'sennichimae', code: 'S', name: '센니치마에선', colorHex: '#BE185D', textHex: '#FFFFFF' }),
+  yotsubashi: Object.freeze({ id: 'yotsubashi', code: 'Y', name: '요쓰바시선', colorHex: '#0369A1', textHex: '#FFFFFF' }),
+  nankai: Object.freeze({ id: 'nankai', code: 'NK', name: '난카이선', colorHex: '#C2410C', textHex: '#FFFFFF' }),
+  jr: Object.freeze({ id: 'jr', code: 'JR', name: 'JR선', colorHex: '#005BAC', textHex: '#FFFFFF' }),
+  walk: Object.freeze({ id: 'walk', code: '도보', name: '도보 이동', colorHex: '#475569', textHex: '#FFFFFF' }),
+});
+
+export const OSAKA_SUBWAY_STATIONS = Object.freeze({
+  kix: Object.freeze({ code: 'NK32', name: '간사이공항역', lineId: 'nankai' }),
+  'nankai-namba': Object.freeze({ code: 'NK01', name: '난카이 난바역', lineId: 'nankai' }),
+  'namba-m': Object.freeze({ code: 'M20', name: '난바역', lineId: 'midosuji' }),
+  'shinsaibashi-m': Object.freeze({ code: 'M19', name: '신사이바시역', lineId: 'midosuji' }),
+  'shinsaibashi-n': Object.freeze({ code: 'N15', name: '신사이바시역', lineId: 'nagahori' }),
+  'umeda-m': Object.freeze({ code: 'M16', name: '우메다역', lineId: 'midosuji' }),
+  'morinomiya-n': Object.freeze({ code: 'N20', name: '모리노미야역', lineId: 'nagahori' }),
+  'tanimachi4-t': Object.freeze({ code: 'T23', name: '다니마치4초메역', lineId: 'tanimachi' }),
+  'nipponbashi-s': Object.freeze({ code: 'S17', name: '닛폰바시역', lineId: 'sennichimae' }),
+  'ebisucho-k': Object.freeze({ code: 'K18', name: '에비스초역', lineId: 'sakaisuji' }),
+  'dobutsuenmae-m': Object.freeze({ code: 'M22', name: '도부쓰엔마에역', lineId: 'midosuji' }),
+  'tennoji-m': Object.freeze({ code: 'M23', name: '덴노지역', lineId: 'midosuji' }),
+});
+
+function detectSpotSubwayZone(spot) {
+  if (!spot || typeof spot !== 'object') return 'namba';
+  const haystack = `${spot.id || ''} ${spot.name || ''} ${spot.area || ''} ${spot.zone || ''}`.toLowerCase();
+  if (/d1-airport|d3-airport-move|d3-departure|간사이공항|kix|공항/.test(haystack)) return 'kix';
+  if (/우메다|umeda|스카이빌딩|헵파이브|hepfive|오사카역|그랑프론트/.test(haystack)) return 'umeda';
+  if (/오사카성|모리노미야|morinomiya|다니마치|역사박물관|osakacastle|castle/.test(haystack)) return 'castle';
+  if (/신세카이|쓰텐카쿠|도부쓰엔마에|에비스초|텐노지|덴노지|하루카스|shinsekai|tennoji/.test(haystack)) return 'shinsekai';
+  if (/구로몬|닛폰바시|니혼바시|쿠로몬|kuromon|nipponbashi/.test(haystack)) return 'kuromon';
+  if (/신사이바시|헨나|아메리카무라|아메무라|슬림클리닉|shinsaibashi|henn/.test(haystack)) return 'shinsaibashi';
+  return 'namba';
+}
+
+function getDefaultStationForZone(zoneId) {
+  if (zoneId === 'kix') return OSAKA_SUBWAY_STATIONS.kix;
+  if (zoneId === 'umeda') return OSAKA_SUBWAY_STATIONS['umeda-m'];
+  if (zoneId === 'castle') return OSAKA_SUBWAY_STATIONS['morinomiya-n'];
+  if (zoneId === 'shinsekai') return OSAKA_SUBWAY_STATIONS['dobutsuenmae-m'];
+  if (zoneId === 'kuromon') return OSAKA_SUBWAY_STATIONS['nipponbashi-s'];
+  if (zoneId === 'shinsaibashi') return OSAKA_SUBWAY_STATIONS['shinsaibashi-m'];
+  return OSAKA_SUBWAY_STATIONS['namba-m'];
+}
+
+/** 이동 구간(이전 스팟 → 현재 스팟)에 맞는 노선 색상, 역 번호, 추천 출구, 환승 팁을 생성한다. */
+export function resolveMiniSubwayGuide(resolvedSpot, prevSpot = null, connector = null) {
+  const fromZone = detectSpotSubwayZone(prevSpot);
+  const toZone = detectSpotSubwayZone(resolvedSpot);
+  const transitText = String(resolvedSpot?.transitFromPrev || connector?.detailText || '').trim();
+  const activeTransitId = String(resolvedSpot?.activeTransit?.id || '');
+  const activeTransitMode = String(resolvedSpot?.activeTransit?.mode || '');
+  const isWalkOnly =
+    connector?.icon === '🚶' &&
+    fromZone === toZone &&
+    !/미도스지|나가호리|난카이|라피트|공항급행|지하철|전철|노선/.test(transitText);
+
+  const durationText = connector?.shortLabel || (connector?.durationMin ? `${connector.durationMin}분` : '');
+
+  if (
+    toZone === 'kix' ||
+    fromZone === 'kix' ||
+    resolvedSpot?.id === 'd3-airport-move' ||
+    resolvedSpot?.id === 'd1-checkin' && /난카이/.test(transitText)
+  ) {
+    if (activeTransitMode === 'bus' || activeTransitId.includes('bus')) {
+      return {
+        isRail: false,
+        primaryLine: OSAKA_SUBWAY_LINES.walk,
+        secondaryLine: OSAKA_SUBWAY_LINES.nankai,
+        fromStation: OSAKA_SUBWAY_STATIONS['namba-m'],
+        toStation: OSAKA_SUBWAY_STATIONS.kix,
+        stopsNote: '난바 OCAT ↔ 간사이공항 T1 직행 리무진',
+        recommendedExit: 'JR 난바역 직결 OCAT 2층 공항버스 승강장 · T1 1층 도착(4층 출발층 엘리베이터)',
+        transferTip: '캐리어를 트렁크에 실어 환승 없이 이동합니다(난카이 난바역과 위치가 다르니 OCAT 표지판 확인).',
+        durationText,
+      };
+    }
+    if (activeTransitId.includes('jr') || /하루카/.test(transitText)) {
+      return {
+        isRail: true,
+        primaryLine: OSAKA_SUBWAY_LINES.jr,
+        secondaryLine: OSAKA_SUBWAY_LINES.midosuji,
+        fromStation: toZone === 'kix' ? OSAKA_SUBWAY_STATIONS['tennoji-m'] : OSAKA_SUBWAY_STATIONS.kix,
+        toStation: toZone === 'kix' ? OSAKA_SUBWAY_STATIONS.kix : OSAKA_SUBWAY_STATIONS['tennoji-m'],
+        stopsNote: 'JR 특급 하루카 · 덴노지/신오사카 직통',
+        recommendedExit: '파란색 JR 개찰구 이용 · 간사이공항역 T1 2층 연결 브리지 직결',
+        transferTip: '난바·신사이바시 숙소라면 덴노지/신오사카보다 난카이선 난바 직통이 걷는 거리가 훨씬 짧습니다.',
+        durationText,
+      };
+    }
+    const headingAirport = toZone === 'kix' || resolvedSpot?.id === 'd3-airport-move';
+    const isDepartureTerminal = resolvedSpot?.id === 'd3-departure';
+    return {
+      isRail: true,
+      primaryLine: OSAKA_SUBWAY_LINES.nankai,
+      secondaryLine: OSAKA_SUBWAY_LINES.midosuji,
+      fromStation: headingAirport ? OSAKA_SUBWAY_STATIONS['nankai-namba'] : OSAKA_SUBWAY_STATIONS.kix,
+      toStation: headingAirport ? OSAKA_SUBWAY_STATIONS.kix : OSAKA_SUBWAY_STATIONS['nankai-namba'],
+      stopsNote: isDepartureTerminal
+        ? '공항역 하차 → T1 4층 국제선 출발층 이동'
+        : '난카이 라피트(38분) · 공항급행(45분)',
+      recommendedExit: headingAirport
+        ? '난카이 난바역 3층 북개찰구 진입 → 간사이공항역 개찰 후 T1 2층 연결통로'
+        : '간사이공항 T1 2층 주황색 난카이 개찰구 · 하차 시 난카이 난바 3층 북출구',
+      transferTip:
+        '공항급행은 ICOCA 탭만으로 바로 승차 가능(라피트는 전석 지정 특급권 ¥520 필요). 미도스지선(M20) 환승은 3층→B1 남쪽 중앙 엘리베이터가 편합니다.',
+      durationText,
+    };
+  }
+
+  if (toZone === 'castle' || fromZone === 'castle') {
+    const goingToCastle = toZone === 'castle';
+    const spotHint = `${resolvedSpot?.name || ''} ${prevSpot?.name || ''}`;
+    const isHistoryMuseum = /역사박물관/.test(spotHint);
+    return {
+      isRail: true,
+      primaryLine: OSAKA_SUBWAY_LINES.nagahori,
+      secondaryLine: OSAKA_SUBWAY_LINES.tanimachi,
+      fromStation: goingToCastle
+        ? OSAKA_SUBWAY_STATIONS['shinsaibashi-n']
+        : isHistoryMuseum
+          ? OSAKA_SUBWAY_STATIONS['tanimachi4-t']
+          : OSAKA_SUBWAY_STATIONS['morinomiya-n'],
+      toStation: goingToCastle
+        ? isHistoryMuseum
+          ? OSAKA_SUBWAY_STATIONS['tanimachi4-t']
+          : OSAKA_SUBWAY_STATIONS['morinomiya-n']
+        : OSAKA_SUBWAY_STATIONS['shinsaibashi-n'],
+      stopsNote: goingToCastle ? '신사이바시 → 모리노미야 직통 5정거장' : '모리노미야 → 신사이바시 직통 5정거장',
+      recommendedExit: goingToCastle
+        ? isHistoryMuseum
+          ? '다니마치4초메역(T23) 9번·2번 출구 (NHK·오사카역사박물관 방면)'
+          : '모리노미야역(N20) 1번 또는 3-B 출구 (오사카성 공원 분수대 바로 연결)'
+        : '신사이바시역(N15/M19) 7번·8번 출구 (아메무라·도톤보리 도보 5분)',
+      transferTip:
+        '나가호리선(N, 연두색)을 타면 신사이바시(N15)↔모리노미야(N20) 환승 없이 11분 만에 이동합니다. 오사카역사박물관 우선이면 사카이스지혼마치(K15)에서 추오선(C) 환승도 빠릅니다.',
+      durationText,
+    };
+  }
+
+  if (toZone === 'umeda' || (fromZone === 'umeda' && (toZone === 'namba' || toZone === 'shinsaibashi'))) {
+    const toUmeda = toZone === 'umeda';
+    const isSky = /스카이빌딩/.test(`${resolvedSpot?.name || ''}`);
+    const isHep = /헵파이브|hep/.test(`${resolvedSpot?.name || ''}`);
+    return {
+      isRail: true,
+      primaryLine: OSAKA_SUBWAY_LINES.midosuji,
+      secondaryLine: null,
+      fromStation: toUmeda
+        ? fromZone === 'namba'
+          ? OSAKA_SUBWAY_STATIONS['namba-m']
+          : OSAKA_SUBWAY_STATIONS['shinsaibashi-m']
+        : OSAKA_SUBWAY_STATIONS['umeda-m'],
+      toStation: toUmeda
+        ? OSAKA_SUBWAY_STATIONS['umeda-m']
+        : toZone === 'shinsaibashi'
+          ? OSAKA_SUBWAY_STATIONS['shinsaibashi-m']
+          : OSAKA_SUBWAY_STATIONS['namba-m'],
+      stopsNote: toUmeda ? '미도스지선(빨간선) 북행 3~4정거장 직통' : '미도스지선(빨간선) 남행 3~4정거장 직통',
+      recommendedExit: toUmeda
+        ? isSky
+          ? '우메다역(M16) 북개찰구 → 5번 출구(요도바시·그랑프론트 거쳐 스카이빌딩 지하보도)'
+          : isHep
+            ? '우메다역(M16) 6번·1번 출구 (한큐백화점 옆 헵파이브 대관람차 방면)'
+            : '우메다역(M16) 중앙북·남개찰구 (목적지에 따라 5번/6번 출구 선택)'
+        : toZone === 'shinsaibashi'
+          ? '신사이바시역(M19) 7번 출구 (오파·아메무라·헨나 호텔 방면)'
+          : '난바역(M20) 14번 출구 (도톤보리·글리코상 도보 3분)',
+      transferTip:
+        '환승 없이 미도스지선 한 번으로 약 7~9분이면 도착합니다. 우메다 지하도는 매우 넓으니 개찰 전 "M16 우메다 北(북)/南(남)" 표지판을 먼저 확인하세요.',
+      durationText,
+    };
+  }
+
+  if (toZone === 'shinsekai' || fromZone === 'shinsekai') {
+    const toShinsekai = toZone === 'shinsekai';
+    return {
+      isRail: true,
+      primaryLine: OSAKA_SUBWAY_LINES.midosuji,
+      secondaryLine: OSAKA_SUBWAY_LINES.sakaisuji,
+      fromStation: toShinsekai ? getDefaultStationForZone(fromZone) : OSAKA_SUBWAY_STATIONS['dobutsuenmae-m'],
+      toStation: toShinsekai ? OSAKA_SUBWAY_STATIONS['dobutsuenmae-m'] : getDefaultStationForZone(toZone),
+      stopsNote: '미도스지선 도부쓰엔마에(M22) 또는 사카이스지선 에비스초(K18)',
+      recommendedExit: toShinsekai
+        ? '도부쓰엔마에역(M22) 1번 출구 (잔잔요코초 직결) 또는 에비스초역(K18) 3번 출구(쓰텐카쿠 정면)'
+        : '신사이바시 7번·난바 14번 출구 (도톤보리 중심)',
+      transferTip:
+        '난바(M20)에서 미도스지선으로 2정거장(4분)이면 도부쓰엔마에역에 닿습니다. 쓰텐카쿠 정면 사진은 사카이스지선 에비스초역(K18) 3번 출구가 가장 예쁩니다.',
+      durationText,
+    };
+  }
+
+  if (toZone === 'kuromon' && fromZone === 'namba' && !/지하철|센니치마에/.test(transitText)) {
+    return {
+      isRail: false,
+      primaryLine: OSAKA_SUBWAY_LINES.walk,
+      secondaryLine: OSAKA_SUBWAY_LINES.sennichimae,
+      fromStation: OSAKA_SUBWAY_STATIONS['namba-m'],
+      toStation: OSAKA_SUBWAY_STATIONS['nipponbashi-s'],
+      stopsNote: '지상·난바워크 도보 약 8분 (또는 지하철 1정거장)',
+      recommendedExit: '난바워크 B26·B28 출구 또는 닛폰바시역(S17) 10번 출구(구로몬시장 북쪽 입구)',
+      transferTip:
+        '비 오거나 더운 날에는 지하상가 "난바워크(なんばウォーク)"를 끝까지 걸어 B26/10번 출구로 나오면 쾌적하게 구로몬시장으로 이어집니다.',
+      durationText,
+    };
+  }
+
+  if (isWalkOnly) {
+    const baseStation = getDefaultStationForZone(toZone);
+    return {
+      isRail: false,
+      primaryLine: OSAKA_SUBWAY_LINES.walk,
+      secondaryLine: null,
+      fromStation: baseStation,
+      toStation: null,
+      stopsNote: '전철 환승 없이 도보 이동 구간',
+      recommendedExit:
+        toZone === 'shinsaibashi'
+          ? '가까운 지하철 출구: 신사이바시역(M19) 7번 출구 · 나가호리역 방면'
+          : '가까운 지하철 출구: 난바역(M20) 14번(도톤보리) / 25번(아메무라)',
+      transferTip:
+        /택시/.test(transitText)
+          ? '캐리어 등 짐이 많다면 무리해 걷기보다 큰길에서 택시(5분 내외·기본요금권)를 타는 편이 훨씬 수월합니다.'
+          : '신사이바시스지 아케이드 지붕 구간을 이용하면 비를 피하면서 도보로 편하게 이동할 수 있습니다.',
+      durationText,
+    };
+  }
+
+  const fromSt = getDefaultStationForZone(fromZone);
+  const toSt = getDefaultStationForZone(toZone);
+  return {
+    isRail: true,
+    primaryLine: OSAKA_SUBWAY_LINES.midosuji,
+    secondaryLine: null,
+    fromStation: fromSt,
+    toStation: toSt,
+    stopsNote: `${fromSt.name} → ${toSt.name} 노선 이동`,
+    recommendedExit:
+      toZone === 'shinsaibashi'
+        ? '신사이바시역(M19) 7번·8번 출구 (서쪽 아메무라·숙소 방면)'
+        : toZone === 'kuromon'
+          ? '닛폰바시역(S17/K17) 10번 출구 (구로몬시장 바로 앞)'
+          : '난바역(M20) 14번 출구 (도톤보리·글리코 방면)',
+    transferTip:
+      '미도스지선(빨간색 M 노선)이 난바·신사이바시·우메다·덴노지를 남북으로 직통 연결해 초행에도 가장 헷갈리지 않습니다.',
+    durationText,
+  };
+}
+
 /** 일차의 활성 스팟 수·체류시간·예상 이동시간 합계를 요약한다. */
 export function summarizeDayRouteStats(dayEval) {
   const spots = Array.isArray(dayEval?.spots) ? dayEval.spots.filter((sp) => sp && !sp.skipped) : [];
@@ -15475,4 +17107,2151 @@ export function summarizeDayRouteStats(dayEval) {
     totalTransitMin,
     summaryLabel,
   };
+}
+
+export const OSAKA_MENU_KO_GLOSSARY = Object.freeze([
+  ['豚玉お好み焼き', '돼지고기 오코노미야키'],
+  ['お好み焼き', '오코노미야키'],
+  ['おこのみやき', '오코노미야키'],
+  ['ソフトドリンク', '음료'],
+  ['ソフトクリーム', '아이스크림'],
+  ['チーズケーキ', '치즈케이크'],
+  ['レモンサワー', '레몬사와'],
+  ['ウーロン茶', '우롱차'],
+  ['烏龍茶', '우롱차'],
+  ['たこ焼き', '타코야키'],
+  ['たこやき', '타코야키'],
+  ['串カツ', '쿠시카츠'],
+  ['串かつ', '쿠시카츠'],
+  ['ラーメン', '라멘'],
+  ['らーめん', '라멘'],
+  ['生ビール', '생맥주'],
+  ['ビール', '맥주'],
+  ['ハイボール', '하이볼'],
+  ['サワー', '사와'],
+  ['コーラ', '콜라'],
+  ['ギョーザ', '교자'],
+  ['餃子', '교자'],
+  ['唐揚げ', '가라아게'],
+  ['から揚げ', '가라아게'],
+  ['モダン焼', '모단야키'],
+  ['ねぎ焼', '네기야키'],
+  ['焼きそば', '야키소바'],
+  ['やきそば', '야키소바'],
+  ['どて焼き', '도테야키'],
+  ['いか焼き', '이카야키'],
+  ['豚玉', '돼지고기 오코노미야키'],
+  ['肉吸い', '니쿠스이'],
+  ['うどん', '우동'],
+  ['そば', '소바'],
+  ['とんかつ', '돈카츠'],
+  ['焼肉', '야키니쿠'],
+  ['ホルモン', '호르몬'],
+  ['和牛', '와규'],
+  ['牛タン', '우설'],
+  ['寿司', '스시'],
+  ['すし', '스시'],
+  ['刺身', '사시미'],
+  ['天ぷら', '덴푸라'],
+  ['定食', '정식'],
+  ['セット', '세트'],
+  ['大盛', '곱빼기'],
+  ['替え玉', '면 추가'],
+  ['お通し', '기본안주'],
+  ['オムライス', '오므라이스'],
+  ['カレー', '카레'],
+  ['海鮮丼', '카이센동'],
+  ['親子丼', '오야코동'],
+  ['牛丼', '규동'],
+  ['うなぎ', '장어'],
+  ['すき焼き', '스키야키'],
+  ['しゃぶしゃぶ', '샤브しゃぶ'.replace('しゃぶ', '샤브')],
+  ['枝豆', '에다마메'],
+  ['ポテト', '감자튀김'],
+  ['サラダ', '샐러드'],
+  ['抹茶', '말차'],
+  ['コーヒー', '커피'],
+  ['プリン', '푸딩'],
+  ['たこせん', '타코센'],
+  ['お土産', '기념품'],
+]);
+
+function normalizeMenuScanText(rawText) {
+  return String(rawText || '')
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/[￥]/g, '¥')
+    .replace(/[，]/g, ',')
+    .replace(/[．]/g, '.')
+    .replace(/[（]/g, '(')
+    .replace(/[）]/g, ')')
+    .replace(/[\u3000]/g, ' ');
+}
+
+function resolveMenuKoreanHint(rawLabel) {
+  const clean = String(rawLabel || '').trim();
+  if (!clean) return '';
+  for (const [jp, ko] of OSAKA_MENU_KO_GLOSSARY) {
+    if (jp && clean.includes(jp)) {
+      return ko;
+    }
+  }
+  return '';
+}
+
+/** 선택된 스캔 항목 또는 직접 입력 총액 기준 원화·N인 1/N 금액을 계산한다. */
+export function computeMenuScanTotals(
+  items = [],
+  { exchangeRate = 9.2, travelerCount = 3, overrideTotalJpy = null } = {},
+) {
+  const safeRate = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const safeCount = Math.max(1, Math.min(12, Math.round(Number(travelerCount) || 3)));
+  const list = Array.isArray(items) ? items : [];
+  const selectedItems = list.filter((it) => it && it.selected !== false && Number(it.amountJpy) > 0);
+  const selectedSum = selectedItems.reduce((sum, it) => sum + Math.round(Number(it.amountJpy) || 0), 0);
+  const overrideParsed = Number(overrideTotalJpy);
+  const totalJpy =
+    Number.isFinite(overrideParsed) && overrideParsed > 0 ? Math.round(overrideParsed) : selectedSum;
+  const totalKrw = Math.round(totalJpy * safeRate);
+  const perPersonJpy = totalJpy > 0 ? Math.round(totalJpy / safeCount) : 0;
+  const perPersonKrw = totalKrw > 0 ? Math.round(totalKrw / safeCount) : 0;
+
+  return {
+    selectedCount: selectedItems.length,
+    totalJpy,
+    totalKrw,
+    perPersonJpy,
+    perPersonKrw,
+    exchangeRate: safeRate,
+    travelerCount: safeCount,
+  };
+}
+
+/** 오사카 식당 메뉴판·영수증 OCR 텍스트에서 일본어 항목·엔화 가격을 추출하고 원화·1/N 환산한다. */
+export function parseOsakaMenuReceiptText(rawText, { exchangeRate = 9.2, travelerCount = 3 } = {}) {
+  const safeRate = Number.isFinite(Number(exchangeRate)) && Number(exchangeRate) > 0 ? Number(exchangeRate) : 9.2;
+  const safeCount = Math.max(1, Math.min(12, Math.round(Number(travelerCount) || 3)));
+  const normalized = normalizeMenuScanText(rawText);
+  const lines = normalized
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const ignoreLineRegex =
+    /(お預り|お預かり|お釣り|おつり|釣銭|クレジット|現金|ポイント|残高|うち消費税|消費税|内税|外税|対象|人数|テーブル|席番号|TEL|FAX|登録番号|T\d{13}|^\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2})/i;
+  const totalLineRegex = /(合計|お会計|税込合計|お買上|領収|TOTAL|SUBTOTAL|합계|총액)/i;
+  const taxExcludedRegex = /(税抜|税別|\+税)/i;
+  const shoppingKeywordRegex = /(ドラッグ|薬局|ドンキ|免税|お土産)/;
+
+  const items = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (ignoreLineRegex.test(line)) continue;
+
+    let amountJpy = 0;
+    let matchedToken = '';
+
+    const explicitPrefixMatch = line.match(/(?:¥|JPY)\s*([0-9][0-9,]{1,6})/i);
+    const explicitSuffixMatch = !explicitPrefixMatch
+      ? line.match(/([0-9][0-9,]{1,6})\s*(?:円|엔|JPY)/i)
+      : null;
+
+    if (explicitPrefixMatch) {
+      amountJpy = Number(String(explicitPrefixMatch[1]).replace(/,/g, ''));
+      matchedToken = explicitPrefixMatch[0];
+    } else if (explicitSuffixMatch) {
+      amountJpy = Number(String(explicitSuffixMatch[1]).replace(/,/g, ''));
+      matchedToken = explicitSuffixMatch[0];
+    } else {
+      const bareMatch = line.match(/(?:^|\s)([1-9][0-9,]{1,5})(?:\s*(?:\((?:税込|税抜)\)|税込|税抜|税別))?$/);
+      if (bareMatch && !/[:\/\-]\d+$/.test(line) && !/%\s*$/.test(line)) {
+        const prefixCheck = line.slice(0, bareMatch.index || 0);
+        if (!/(?:個|名|点|本|枚|杯)$/.test(`${prefixCheck}${bareMatch[1]}`)) {
+          amountJpy = Number(String(bareMatch[1]).replace(/,/g, ''));
+          matchedToken = bareMatch[0];
+        }
+      }
+    }
+
+    if (!Number.isFinite(amountJpy) || amountJpy < 50 || amountJpy > 500000) continue;
+
+    const isTotal = totalLineRegex.test(line);
+    const isTaxExcluded = taxExcludedRegex.test(line);
+    const withoutPrice = (matchedToken ? line.replace(matchedToken, ' ') : line)
+      .replace(/\((?:税込|税抜|税別)\)|税込|税抜|税別/g, ' ')
+      .replace(/[¥|*·•・:=]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const rawLabel = withoutPrice || (isTotal ? '영수증 합계' : '식당 항목');
+    const koreanHint = isTotal ? '영수증 합계' : resolveMenuKoreanHint(rawLabel);
+    const displayLabel =
+      koreanHint && !rawLabel.includes(koreanHint) ? `${rawLabel} (${koreanHint})` : rawLabel;
+    const roundedAmount = Math.round(amountJpy);
+    const amountKrw = Math.round(roundedAmount * safeRate);
+
+    items.push({
+      id: `scan-${items.length + 1}`,
+      rawLabel,
+      koreanHint,
+      displayLabel,
+      amountJpy: roundedAmount,
+      amountKrw,
+      perPersonJpy: Math.round(roundedAmount / safeCount),
+      perPersonKrw: Math.round(amountKrw / safeCount),
+      isTotal,
+      isTaxExcluded,
+      selected: false,
+    });
+  }
+
+  const totalItems = items.filter((it) => it.isTotal);
+  const mode = totalItems.length > 0 ? 'receipt' : 'menu';
+  let detectedTotalJpy = 0;
+
+  if (mode === 'receipt') {
+    const finalTotalItem = totalItems.reduce((best, cur) =>
+      !best || cur.amountJpy >= best.amountJpy ? cur : best,
+    null);
+    if (finalTotalItem) {
+      finalTotalItem.selected = true;
+      detectedTotalJpy = finalTotalItem.amountJpy;
+    }
+  } else {
+    for (const item of items) {
+      item.selected = true;
+    }
+    detectedTotalJpy = items.reduce((sum, it) => sum + it.amountJpy, 0);
+  }
+
+  const suggestedCategory = shoppingKeywordRegex.test(normalized) ? '쇼핑·기념품' : '식비·편의점·간식';
+  const nonTotalItems = items.filter((it) => !it.isTotal);
+  let suggestedLabel = '';
+  if (nonTotalItems.length > 0) {
+    const previewNames = nonTotalItems
+      .slice(0, 2)
+      .map((it) => it.koreanHint || it.rawLabel)
+      .filter(Boolean);
+    suggestedLabel =
+      nonTotalItems.length > 2
+        ? `${previewNames.join(' · ')} 외 ${nonTotalItems.length - 2}건`
+        : previewNames.join(' · ');
+  } else if (items.length > 0) {
+    suggestedLabel = items[0].koreanHint || items[0].rawLabel || '오사카 식당 식사';
+  }
+
+  const summary = computeMenuScanTotals(items, {
+    exchangeRate: safeRate,
+    travelerCount: safeCount,
+  });
+
+  return {
+    mode,
+    items,
+    detectedTotalJpy,
+    suggestedCategory,
+    suggestedLabel: suggestedLabel || (suggestedCategory === '쇼핑·기념품' ? '오사카 쇼핑' : '오사카 식당 식사'),
+    summary,
+  };
+}
+
+/** 현재 접속 호스팅(Cloudflare·Netlify·GitHub Pages 등)을 판별한다. */
+export function detectHostingEnvironment(locationLike = null) {
+  const hostname = String(locationLike?.hostname || '').trim().toLowerCase();
+  const origin = String(locationLike?.origin || '').trim();
+
+  if (hostname.endsWith('.workers.dev') || hostname.endsWith('.pages.dev')) {
+    return { id: 'cloudflare', label: 'Cloudflare', origin, supportsApiSync: true };
+  }
+  if (hostname.endsWith('.netlify.app')) {
+    return { id: 'netlify', label: 'Netlify', origin, supportsApiSync: true };
+  }
+  if (hostname.endsWith('.github.io')) {
+    return { id: 'github-pages', label: 'GitHub Pages', origin, supportsApiSync: false };
+  }
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || !hostname) {
+    return { id: 'local', label: '로컬 미리보기', origin, supportsApiSync: true };
+  }
+  return { id: 'custom', label: hostname, origin, supportsApiSync: true };
+}
+
+/** Cloudflare·Netlify·GitHub Pages 간 주소 이동 시 QR/백업 JSON 이전 안내 정보를 구성한다. */
+export function buildHostMigrationPlan({ locationLike = null, roomCode = '', shareUrl = '' } = {}) {
+  const host = detectHostingEnvironment(locationLike);
+  const cleanRoom = sanitizeSyncRoomCode(roomCode);
+  const hasSyncRoom = Boolean(cleanRoom);
+  const cleanShareUrl = String(shareUrl || '').trim();
+  const canShowQr = Boolean(hasSyncRoom && cleanShareUrl);
+
+  let qrTip = '동기화 방을 만들면 QR 코드로 공유 일정·지출·체크를 빠르게 옮길 수 있습니다.';
+  if (host.id === 'github-pages') {
+    qrTip =
+      'GitHub Pages는 정적 호스팅이라 동기화 서버가 없으면 아래 백업 JSON으로 100% 안전하게 이전하세요.';
+  } else if (hasSyncRoom) {
+    qrTip =
+      '새 주소(Cloudflare·Netlify·GitHub Pages)로 이동한 기기에서 QR을 스캔하거나 링크를 열면 같은 방 데이터로 바로 이어집니다.';
+  }
+
+  return {
+    host,
+    hasSyncRoom,
+    roomShort: cleanRoom ? cleanRoom.slice(-6).toUpperCase() : '',
+    shareUrl: cleanShareUrl,
+    canShowQr,
+    qrTip,
+    jsonSteps: [
+      '기존 주소에서 아래 [JSON 파일 저장] 또는 [JSON 복사] 실행',
+      '이동할 새 주소(Cloudflare · Netlify · GitHub Pages)로 앱 열기',
+      '체크·설정 → 백업·동기화에서 JSON 붙여넣기/불러오기 후 [복원 미리보기 → 복원 확정]',
+    ],
+    localOnlyNotice:
+      '내 폰 전용 입국 QR 이미지와 예약 첨부 사진 원본은 보안상 자동 이전되지 않으므로 새 주소에서 다시 첨부해 주세요.',
+  };
+}
+
+/** 타임라인 스팟 카드 좌/우 한 손 스와이프 제스처 방향·잠금·실행 여부를 판정한다. */
+export function resolveSpotSwipeGesture({
+  dx = 0,
+  dy = 0,
+  thresholdPx = 68,
+  maxTranslatePx = 112,
+} = {}) {
+  const safeDx = Number.isFinite(Number(dx)) ? Number(dx) : 0;
+  const safeDy = Number.isFinite(Number(dy)) ? Number(dy) : 0;
+  const absX = Math.abs(safeDx);
+  const absY = Math.abs(safeDy);
+  const safeThreshold = Math.max(24, Number(thresholdPx) || 68);
+  const safeMax = Math.max(safeThreshold, Number(maxTranslatePx) || 112);
+
+  const locked = absX >= 12 && absX > absY * 1.35;
+  const direction = !locked ? 'none' : safeDx > 0 ? 'right' : safeDx < 0 ? 'left' : 'none';
+  const isArmed = locked && absX >= safeThreshold;
+  const action = !isArmed
+    ? null
+    : direction === 'right'
+      ? 'complete'
+      : direction === 'left'
+        ? 'planb'
+        : null;
+  const progress = locked ? Math.min(1, absX / safeThreshold) : 0;
+  const dampedAbs = absX <= safeThreshold ? absX : safeThreshold + (absX - safeThreshold) * 0.35;
+  const clampedX = !locked ? 0 : Math.round((safeDx < 0 ? -1 : 1) * Math.min(safeMax, dampedAbs));
+
+  return {
+    locked,
+    direction,
+    action,
+    isArmed,
+    progress,
+    clampedX,
+  };
+}
+
+export const FIELD_TIMER_PRESET_MINUTES = Object.freeze([5, 10, 15, 30, 60]);
+
+/** 첫 화면 Now 카드 미니 현장 타이머(5~60분) 상태를 생성한다. */
+export function createFieldTimerState({ minutes = 15, label = '', nowMs = Date.now() } = {}) {
+  const safeNow = Number.isFinite(Number(nowMs)) ? Math.round(Number(nowMs)) : Date.now();
+  const presetMin = Math.max(5, Math.min(60, Math.round(Number(minutes) || 15)));
+  const totalMs = presetMin * 60 * 1000;
+  return {
+    active: true,
+    presetMin,
+    totalMs,
+    endsAtMs: safeNow + totalMs,
+    label: String(label || '').trim(),
+    alerted: false,
+  };
+}
+
+/** 실행 중인 현장 타이머를 지정 분만큼 연장한다(최대 60분 상한). */
+export function extendFieldTimerState(timer, addMinutes = 5, nowMs = Date.now()) {
+  const safeNow = Number.isFinite(Number(nowMs)) ? Math.round(Number(nowMs)) : Date.now();
+  if (!timer || !timer.active) {
+    return createFieldTimerState({ minutes: addMinutes, nowMs: safeNow });
+  }
+  const addMs = Math.max(1, Math.min(60, Math.round(Number(addMinutes) || 5))) * 60 * 1000;
+  const baseEnd = Math.max(safeNow, Number(timer.endsAtMs) || safeNow);
+  const nextEndsAtMs = Math.min(safeNow + 60 * 60 * 1000, baseEnd + addMs);
+  const nextTotalMs = Math.max(Number(timer.totalMs) || addMs, nextEndsAtMs - safeNow);
+  return {
+    ...timer,
+    active: true,
+    totalMs: nextTotalMs,
+    endsAtMs: nextEndsAtMs,
+    alerted: false,
+  };
+}
+
+/** 현장 타이머의 남은 시간·진행률·상태(idle/running/urgent/finished)를 계산한다. */
+export function evaluateFieldTimer(timer, nowMs = Date.now()) {
+  if (!timer || !timer.active || !Number.isFinite(Number(timer.endsAtMs))) {
+    return {
+      status: 'idle',
+      remainingMs: 0,
+      remainingSec: 0,
+      formatted: '00:00',
+      progressPercent: 0,
+      presetMin: 0,
+      label: '',
+    };
+  }
+  const safeNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const remainingMs = Math.max(0, Math.round(Number(timer.endsAtMs) - safeNow));
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  const formatted = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  const totalMs = Math.max(1000, Number(timer.totalMs) || 60000);
+  const progressPercent =
+    remainingMs <= 0 ? 100 : Math.min(100, Math.max(0, Math.round(((totalMs - remainingMs) / totalMs) * 100)));
+  const status = remainingMs <= 0 ? 'finished' : remainingSec <= 60 ? 'urgent' : 'running';
+
+  return {
+    status,
+    remainingMs,
+    remainingSec,
+    formatted,
+    progressPercent,
+    presetMin: Number(timer.presetMin || 0),
+    label: String(timer.label || ''),
+  };
+}
+
+/** 동행 방 연결 상태에서 플랜 B·주변 추천 후보의 가자/보류 투표를 토글한다. */
+export function toggleSpotVote(
+  state,
+  { targetKey = '', voterKey = '', voterName = '', choice = 'go', nowMs = Date.now() } = {},
+) {
+  const cleanTarget = typeof targetKey === 'string' ? targetKey.trim().slice(0, 120) : '';
+  const cleanVoter = typeof voterKey === 'string' ? voterKey.trim().slice(0, 64) : '';
+  const cleanChoice = choice === 'hold' ? 'hold' : choice === 'go' ? 'go' : '';
+  if (!cleanTarget || !cleanVoter || !cleanChoice) return state;
+
+  const currentVotes = sanitizeSpotVotes(state?.spotVotes);
+  const currentTargetVotes = { ...(currentVotes[cleanTarget] || {}) };
+  const prevEntry = currentTargetVotes[cleanVoter];
+  const nextChoice = prevEntry?.choice === cleanChoice ? 'none' : cleanChoice;
+  const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.round(Number(nowMs)) : Date.now();
+  const nextUpdatedAt = Math.max(safeNow, Number(prevEntry?.updatedAt || 0) + 1);
+  const cleanName = typeof voterName === 'string' ? voterName.trim().slice(0, 24) : '';
+
+  currentTargetVotes[cleanVoter] = {
+    choice: nextChoice,
+    voterName: cleanName || prevEntry?.voterName || '',
+    updatedAt: nextUpdatedAt,
+  };
+
+  return {
+    ...state,
+    spotVotes: {
+      ...currentVotes,
+      [cleanTarget]: currentTargetVotes,
+    },
+  };
+}
+
+/** 대상 카드(플랜 B·주변 추천)의 가자/보류 표 수와 내 선택을 집계한다. */
+export function summarizeSpotVotes(spotVotes, targetKey = '', myVoterKey = '') {
+  const cleanTarget = typeof targetKey === 'string' ? targetKey.trim().slice(0, 120) : '';
+  const cleanMyVoter = typeof myVoterKey === 'string' ? myVoterKey.trim().slice(0, 64) : '';
+  const empty = {
+    goCount: 0,
+    holdCount: 0,
+    totalCount: 0,
+    myChoice: '',
+    goVoters: [],
+    holdVoters: [],
+  };
+  if (!cleanTarget || !spotVotes || typeof spotVotes !== 'object' || Array.isArray(spotVotes)) {
+    return empty;
+  }
+  const voters = spotVotes[cleanTarget];
+  if (!voters || typeof voters !== 'object' || Array.isArray(voters)) {
+    return empty;
+  }
+
+  let goCount = 0;
+  let holdCount = 0;
+  let myChoice = '';
+  const goVoters = [];
+  const holdVoters = [];
+
+  for (const [voterKey, entry] of Object.entries(voters)) {
+    const choice = typeof entry === 'string' ? entry.trim() : typeof entry?.choice === 'string' ? entry.choice.trim() : '';
+    if (choice !== 'go' && choice !== 'hold') continue;
+    const label = typeof entry?.voterName === 'string' && entry.voterName.trim() ? entry.voterName.trim() : '동행';
+    if (choice === 'go') {
+      goCount += 1;
+      goVoters.push(label);
+    } else {
+      holdCount += 1;
+      holdVoters.push(label);
+    }
+    if (cleanMyVoter && voterKey.trim() === cleanMyVoter) {
+      myChoice = choice;
+    }
+  }
+
+  return {
+    goCount,
+    holdCount,
+    totalCount: goCount + holdCount,
+    myChoice,
+    goVoters,
+    holdVoters,
+  };
+}
+
+/** 귀국 완료 · 여행 요약 모바일 공유 PNG 카드 렌더링용 집계 데이터를 생성한다. */
+export function buildTripSummaryCardData(state, tripData, { now = Date.now() } = {}) {
+  const safeData = tripData || {};
+  const report = buildTripSummaryReport(state, safeData, { now });
+  const summary = computeSummary(safeData, state);
+  const foodRally = buildFoodStampRally(safeData, state);
+  const dest = resolveTripDestination(state);
+  const periodLabel = hasConfiguredTripPeriod(state)
+    ? formatHeaderPeriodLabel(state.tripPeriod)
+    : '2박 3일 여행 기록';
+
+  const stampedItems = Array.isArray(foodRally?.stamps) ? foodRally.stamps.filter((s) => s && s.stamped) : [];
+  const foodTotalCount = Number(foodRally?.totalCount || 0);
+  const foodStampedCount = Number.isFinite(Number(foodRally?.stampedCount))
+    ? Number(foodRally.stampedCount)
+    : stampedItems.length;
+  const foodPercent = Number.isFinite(Number(foodRally?.percent))
+    ? Number(foodRally.percent)
+    : foodTotalCount > 0
+      ? Math.round((foodStampedCount / foodTotalCount) * 100)
+      : 0;
+
+  const visitedCount = Number(summary.completedCount || 0);
+  const totalSpots = Number(summary.totalSpots || 0);
+  const visitedPercent = Number(summary.progressPercent || 0);
+  const totalSpentJpy = Math.round(Number(summary.totalSpentJpy || 0));
+  const totalSpentKrw = Math.round(Number(summary.totalSpentKrw || 0));
+  const perPersonJpy = Math.round(Number(summary.perPerson?.spentJpy || 0));
+  const perPersonKrw = Math.round(Number(summary.perPerson?.spentKrw || 0));
+  const localSpentJpy = Math.round(Number(summary.spotSpentJpy || 0) + Number(summary.extraSpentJpy || 0));
+  const flightCostKrw = Math.round(Number(summary.flightCostKrw || 0));
+  const accommodationCostKrw = Math.round(Number(summary.accommodationCostKrw || 0));
+  const dateStamp = getJstTimeParts(now).isoDate.replace(/-/g, '') || 'trip';
+  const cityLabel = dest?.cityLabel || '오사카';
+  const foodRank = resolveFoodStampRank(foodStampedCount, foodTotalCount);
+  const flightConfigured = hasConfiguredFlightBooking(state);
+  const depCode = String(state?.flightBooking?.inDepCode || state?.flightBooking?.outArrCode || safeData?.flights?.inbound?.depCode || 'KIX').trim().toUpperCase() || 'KIX';
+  const arrCode = String(state?.flightBooking?.inArrCode || state?.flightBooking?.outDepCode || safeData?.flights?.inbound?.arrCode || '').trim().toUpperCase();
+  const routeCode = flightConfigured && arrCode ? `${depCode} ✈ ${arrCode}` : `${depCode} ✈ HOME`;
+  const airlineLabel = String(state?.flightBooking?.airline || safeData?.flights?.outbound?.airline || '').trim() || 'OSAKA AIR';
+
+  const receiptItems = [];
+  const seenReceiptNames = new Set();
+  const visitedList = Array.isArray(report.visitedEntries) ? report.visitedEntries : [];
+  for (const entry of visitedList) {
+    if (receiptItems.length >= 6) break;
+    const amt = Math.round(Number(state?.spotExpenses?.[entry.spotId] || 0));
+    if (!entry?.name || seenReceiptNames.has(entry.name)) continue;
+    seenReceiptNames.add(entry.name);
+    receiptItems.push({
+      name: entry.name,
+      amountJpy: Number.isFinite(amt) && amt > 0 ? amt : 0,
+    });
+  }
+  if (receiptItems.length < 6 && Array.isArray(state?.extraExpenses)) {
+    for (const ex of state.extraExpenses) {
+      if (receiptItems.length >= 6) break;
+      const exName = String(ex?.label || '').trim();
+      const exAmt = Math.round(Number(ex?.amountJpy || 0));
+      if (!exName || seenReceiptNames.has(exName)) continue;
+      seenReceiptNames.add(exName);
+      receiptItems.push({
+        name: exName,
+        amountJpy: Number.isFinite(exAmt) && exAmt > 0 ? exAmt : 0,
+      });
+    }
+  }
+
+  return {
+    title: `${cityLabel} 2박 3일 여행 기록`,
+    subtitle: `${periodLabel} · 동행 ${summary.travelerCount}명`,
+    cityLabel,
+    periodLabel,
+    travelerCount: Number(summary.travelerCount || 1),
+    visitedCount,
+    totalSpots,
+    visitedPercent,
+    foodStampedCount,
+    foodTotalCount,
+    foodPercent,
+    foodRank,
+    routeCode,
+    airlineLabel,
+    receiptItems,
+    totalSpentJpy,
+    totalSpentKrw,
+    perPersonJpy,
+    perPersonKrw,
+    localSpentJpy,
+    flightCostKrw,
+    accommodationCostKrw,
+    averageRating: report.averageRating ?? null,
+    ratedCount: Number(report.ratedCount || 0),
+    topVisitedNames: visitedList.slice(0, 5).map((e) => e.name).filter(Boolean),
+    stampedFoodNames: stampedItems.slice(0, 6).map((s) => s.name).filter(Boolean),
+    fileName: `osaka-trip-summary-${dateStamp}.png`,
+    shareTitle: `${cityLabel} 2박 3일 여행 요약 카드`,
+    shareText: `${cityLabel} 여행 완료! 방문 ${visitedCount}/${totalSpots}곳(${visitedPercent}%) · 먹거리 도장깨기 ${foodPercent}% · 총 지출 ¥${totalSpentJpy.toLocaleString('ko-KR')}`,
+  };
+}
+
+// =========================================================================
+// 1) 주변 맛집 룰렛·빠른 투표 결정 도우미
+// =========================================================================
+export const MIN_DECISION_CANDIDATES = 2;
+export const MAX_DECISION_CANDIDATES = 4;
+
+/** 주변 추천 맛집 결정 후보(2~4곳)에 항목을 담거나 이미 담겨 있으면 뺀다. */
+export function toggleDecisionCandidate(candidates, item) {
+  const list = Array.isArray(candidates) ? candidates.map((c) => ({ ...c })) : [];
+  const cleanId = typeof item?.id === 'string' ? item.id.trim() : '';
+  if (!cleanId) return list;
+
+  const existingIdx = list.findIndex((c) => c.id === cleanId);
+  if (existingIdx >= 0) {
+    return list.filter((_, idx) => idx !== existingIdx);
+  }
+  if (list.length >= MAX_DECISION_CANDIDATES) {
+    return list;
+  }
+  list.push({
+    id: cleanId,
+    name: String(item?.name || '추천 맛집').trim(),
+    area: String(item?.area || '').trim(),
+    zone: String(item?.zone || '').trim(),
+    mapQuery: String(item?.mapQuery || item?.name || '').trim(),
+    estimatedJpy: Math.max(0, Math.round(Number(item?.estimatedJpy || 0))),
+    durationMin: Math.max(20, Math.round(Number(item?.durationMin || 60))),
+    itemType: item?.itemType === 'sight' ? 'sight' : 'food',
+  });
+  return list;
+}
+
+/** 후보별 빠른 투표 표 수를 1표씩 올리고 상한(기본 3표)을 넘으면 0으로 순환한다. */
+export function tallyDecisionQuickVote(votesMap, candidateId, maxVotes = 3) {
+  const next = votesMap && typeof votesMap === 'object' && !Array.isArray(votesMap) ? { ...votesMap } : {};
+  const cleanId = typeof candidateId === 'string' ? candidateId.trim() : '';
+  if (!cleanId) return next;
+  const cap = Math.max(1, Math.round(Number(maxVotes) || 3));
+  const current = Math.max(0, Math.round(Number(next[cleanId] || 0)));
+  next[cleanId] = current >= cap ? 0 : current + 1;
+  return next;
+}
+
+/** 빠른 투표 결과를 집계해 1위 또는 동률 후보를 반환한다. */
+export function pickDecisionWinnerByVote(candidates, votesMap) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) {
+    return { winner: null, isTie: false, tiedCandidates: [], maxVotes: 0 };
+  }
+  let maxVotes = 0;
+  for (const cand of list) {
+    const count = Math.max(0, Math.round(Number(votesMap?.[cand.id] || 0)));
+    if (count > maxVotes) maxVotes = count;
+  }
+  if (maxVotes <= 0) {
+    return { winner: null, isTie: false, tiedCandidates: [], maxVotes: 0 };
+  }
+  const leaders = list.filter((cand) => Math.max(0, Math.round(Number(votesMap?.[cand.id] || 0))) === maxVotes);
+  if (leaders.length > 1) {
+    return { winner: null, isTie: true, tiedCandidates: leaders, maxVotes };
+  }
+  return { winner: leaders[0], isTie: false, tiedCandidates: leaders, maxVotes };
+}
+
+/** 후보 목록에서 난수(0<=r<1) 기반으로 룰렛 당첨 맛집 1곳을 결정한다. */
+export function pickDecisionWinnerByRoulette(candidates, randomValue = Math.random()) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) {
+    return { winner: null, winnerIndex: -1 };
+  }
+  const clamped = Number.isFinite(Number(randomValue))
+    ? Math.max(0, Math.min(0.999999, Number(randomValue)))
+    : 0;
+  const winnerIndex = Math.floor(clamped * list.length);
+  return {
+    winner: list[winnerIndex] || list[0],
+    winnerIndex,
+  };
+}
+
+// =========================================================================
+// 2) 귀국 요약 PNG 카드 스타일 템플릿(보딩패스·일본 영수증·기본)
+// =========================================================================
+export const SUMMARY_CARD_TEMPLATES = ['boarding', 'receipt', 'classic'];
+
+export function sanitizeSummaryCardTemplate(val) {
+  const clean = typeof val === 'string' ? val.trim() : '';
+  return SUMMARY_CARD_TEMPLATES.includes(clean) ? clean : 'boarding';
+}
+
+// =========================================================================
+// 3) 오사카 주요 역별 환승 생존 카드 (오프라인 1초 확인 데이터)
+// =========================================================================
+export const OSAKA_STATION_SURVIVAL_GUIDES = [
+  {
+    id: 'namba',
+    shortLabel: '난바',
+    name: '난바역 (난카이 · 미도스지 · 센니치마에선)',
+    lines: '난카이 라피트/공항급행 · 지하철 미도스지·요쓰바시·센니치마에선',
+    recommendedExits: '도톤보리·글리코 14번 출구 / 난카이 공항열차 3층 북개찰구 / 난바워크 B16~B22',
+    elevatorTip: '난카이 3층 개찰구↔지하1층 미도스지선 통로는 남쪽 중앙 엘리베이터가 가장 가깝습니다. B14번 옆 백화점 엘리베이터도 지상 연결이 편합니다.',
+    lockerTip: '난카이 난바역 2층 중앙개찰구 오른편 대형 코인라커존 + 지하1층 난바워크 동쪽·서쪽 라커(수하물 28인치 보관 다수).',
+    icocaTip: 'ICOCA로 난카이 공항급행(¥970)은 바로 탑승 가능! 라피트 특급은 개찰 후 승강장 앞 창구·QR에서 특급권(¥520) 별도 확인.',
+    keywords: ['난바', 'namba', '도톤보리', '구로몬', '호젠지', '닛폰바시', '난카이'],
+  },
+  {
+    id: 'umeda',
+    shortLabel: '우메다',
+    name: '우메다·JR 오사카역 (미도스지 · JR · 한큐)',
+    lines: 'JR 오사카환상선 · 지하철 미도스지/다니마치/요쓰바시선 · 한큐·한신',
+    recommendedExits: '스카이빌딩 중앙북출구(미도스지 북개찰 5번) / 다이마루·그랑프론트 사우스게이트 / 헵파이브 한큐방면',
+    elevatorTip: '미도스지선 북개찰구는 계단이 많아 캐리어 이동 시 남개찰구·JR 연락 브리지 엘리베이터를 타면 지상/백화점 연결이 수월합니다.',
+    lockerTip: 'JR 오사카역 1층 중앙남출구·미도스지 남출구 옆 대형 라커(ICOCA 터치 결제 가능, 빈칸 LED 확인).',
+    icocaTip: '‘우메다’는 지하철(우메다·히가시우메다·니시우메다)과 JR 오사카역 이름이 다릅니다! 스카이빌딩 도보 이동 시 JR 지하보도 안내판 확인.',
+    keywords: ['우메다', 'umeda', '오사카역', '스카이빌딩', '공중정원', '나카자키', '한큐', '그랑프론트'],
+  },
+  {
+    id: 'shinsaibashi',
+    shortLabel: '신사이바시',
+    name: '신사이바시·나가호리바시역 (미도스지 · 나가호리선)',
+    lines: '지하철 미도스지선 · 나가호리쓰루미료쿠치선 · 요쓰바시선(요쓰바시역)',
+    recommendedExits: '파르코·다이마루 4-B / 아메리카무라 7번 출구 / 상점가·오렌지스트리트 8번 출구',
+    elevatorTip: '4-B(파르코 직결)와 북쪽 개찰구 쪽 대합실 엘리베이터를 이용하면 비·더위를 피해 지상으로 바로 올라갑니다.',
+    lockerTip: '북개찰구·남개찰구 사이 대합실 벽면 코인라커와 파르코 지하 1층 물품보관소 이용.',
+    icocaTip: '우메다·난바·덴노지까지 미도스지선(빨간 노선) 한 번으로 직통! 출퇴근 시간(08~09시·18~19시)엔 여성전용칸 위치만 확인.',
+    keywords: ['신사이바시', 'shinsaibashi', '아메리카무라', '오렌지스트리트', '파르코', '다이마루', '클리닉'],
+  },
+  {
+    id: 'kix',
+    shortLabel: '간사이공항',
+    name: '간사이국제공항역 (KIX 제1·제2터미널)',
+    lines: '난카이 공항선(라피트·공항급행) · JR 하루카 특급',
+    recommendedExits: '제1터미널 2층 연결통로 직진 → 공항역(파란 JR=왼편 / 주황 난카이=오른편)',
+    elevatorTip: '2층 국제선 도착 로비에서 에스컬레이터로 2층 보행 브리지를 건너면 바로 공항역 개찰구 층과 단차 없이 연결됩니다.',
+    lockerTip: '제1터미널 1층 남북 로비 및 2층 국내선 쪽 코인라커(여권·택배 카운터 인근 대형 라커 구비).',
+    icocaTip: '아이폰 애플월렛 ICOCA 또는 KIX 티켓 카운터에서 ICOCA 충전(현금 전용 자판기 다수, ¥2,000~¥3,000 충전 추천).',
+    keywords: ['공항', '간사이', 'kix', '입국', '출국', '하루카', '라피트', 'airport'],
+  },
+  {
+    id: 'tennoji',
+    shortLabel: '덴노지·신세카이',
+    name: '덴노지·도부쓰엔마에·에비스초 (신세카이·하루카스)',
+    lines: '지하철 미도스지선 · 사카이스지선 · JR 하루카/환상선',
+    recommendedExits: '아베노 하루카스 9·10번 출구 / 츠텐카쿠(에비스초 3번·도부쓰엔마에 1번)',
+    elevatorTip: '덴노지역 미도스지선 동개찰구→아베노 하루카스 B1 직결 엘리베이터가 전망대·긴테쓰백화점으로 가장 빠릅니다.',
+    lockerTip: 'JR 덴노지역 중앙개찰구 앞 대형 라커존 · 하루카스 2층 코인라커(쇼핑/전망대 전 보관 편리).',
+    icocaTip: '도부쓰엔마에·에비스초는 사카이스지선(갈색)↔미도스지선(빨간선) 환승이 편리하며, 밤 늦은 시간은 큰길(사카이스지)로 이동하세요.',
+    keywords: ['덴노지', '텐노지', '신세카이', '츠텐카쿠', '하루카스', '도부쓰엔마에', '에비스초'],
+  },
+];
+
+/** 스팟 또는 선택 역 ID에 맞는 오사카 주요 역별 환승 생존 가이드를 반환한다. */
+export function resolveStationSurvivalGuide(spot = null, activeData = null, overrideStationId = '') {
+  const cleanOverride = typeof overrideStationId === 'string' ? overrideStationId.trim().toLowerCase() : '';
+  if (cleanOverride) {
+    const direct = OSAKA_STATION_SURVIVAL_GUIDES.find((st) => st.id === cleanOverride);
+    if (direct) {
+      return { station: direct, stations: OSAKA_STATION_SURVIVAL_GUIDES };
+    }
+  }
+  const haystack = [
+    spot?.zone,
+    spot?.area,
+    spot?.name,
+    spot?.transitFromPrev,
+    spot?.id,
+    activeData?.accommodation?.area,
+    activeData?.accommodation?.name,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  for (const st of OSAKA_STATION_SURVIVAL_GUIDES) {
+    if (st.keywords.some((kw) => haystack.includes(kw))) {
+      return { station: st, stations: OSAKA_STATION_SURVIVAL_GUIDES };
+    }
+  }
+  return { station: OSAKA_STATION_SURVIVAL_GUIDES[0], stations: OSAKA_STATION_SURVIVAL_GUIDES };
+}
+
+// =========================================================================
+// 4) 먹거리 도장깨기 역 스탬프 미식 등급 배지
+// =========================================================================
+export function resolveFoodStampRank(completedCount = 0, totalCount = 0) {
+  const done = Math.max(0, Math.round(Number(completedCount || 0)));
+  const total = Math.max(0, Math.round(Number(totalCount || 0)));
+  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+
+  if (total > 0 && done >= total) {
+    return {
+      tier: 'master',
+      badgeIcon: '👑',
+      title: '쿠이다오레 마스터',
+      nextHint: '오사카 먹거리 정복 100% 달성!',
+      percent: 100,
+    };
+  }
+  if (percent >= 75) {
+    return {
+      tier: 'artisan',
+      badgeIcon: '🔥',
+      title: '오사카 식도락 장인',
+      nextHint: `${Math.max(1, total - done)}곳만 더 모으면 마스터!`,
+      percent,
+    };
+  }
+  if (percent >= 40) {
+    return {
+      tier: 'hunter',
+      badgeIcon: '🍜',
+      title: '오사카 미식 헌터',
+      nextHint: '도장 절반 돌파 · 다음 등급까지 직진!',
+      percent,
+    };
+  }
+  if (done > 0) {
+    return {
+      tier: 'explorer',
+      badgeIcon: '🥢',
+      title: '도톤보리 탐험가',
+      nextHint: '첫 먹방 도장을 찍었습니다!',
+      percent,
+    };
+  }
+  return {
+    tier: 'rookie',
+    badgeIcon: '🍙',
+    title: '오사카 입문자',
+    nextHint: '첫 맛집을 완료하거나 도장을 찍어 보세요.',
+    percent: 0,
+  };
+}
+
+// =========================================================================
+// 엔화 잔돈 결제 도우미 (동전·지폐 조합 & 거스름돈 안내)
+// =========================================================================
+export const YEN_DENOM_LIST = [...YEN_DENOMINATIONS];
+
+export function saveYenWalletHoldings(state, patch = {}) {
+  return updateYenWallet(state, patch);
+}
+
+export function commitYenPaymentPlan(state, paymentResult) {
+  return applyYenPaymentToWallet(state, paymentResult);
+}
+
+export const YEN_DENOMINATION_META = {
+  10000: { denom: 10000, kind: 'bill', label: '1만엔 지폐', shortLabel: '¥10,000', colorClass: 'is-bill-10k', hasHole: false },
+  5000: { denom: 5000, kind: 'bill', label: '5천엔 지폐', shortLabel: '¥5,000', colorClass: 'is-bill-5k', hasHole: false },
+  1000: { denom: 1000, kind: 'bill', label: '천엔 지폐', shortLabel: '¥1,000', colorClass: 'is-bill-1k', hasHole: false },
+  500: { denom: 500, kind: 'coin', label: '500엔 동전', shortLabel: '¥500', colorClass: 'is-coin-500', hasHole: false },
+  100: { denom: 100, kind: 'coin', label: '100엔 동전', shortLabel: '¥100', colorClass: 'is-coin-100', hasHole: false },
+  50: { denom: 50, kind: 'coin', label: '50엔 동전', shortLabel: '¥50', colorClass: 'is-coin-50', hasHole: true },
+  10: { denom: 10, kind: 'coin', label: '10엔 동전', shortLabel: '¥10', colorClass: 'is-coin-10', hasHole: false },
+  5: { denom: 5, kind: 'coin', label: '5엔 동전', shortLabel: '¥5', colorClass: 'is-coin-5', hasHole: true },
+  1: { denom: 1, kind: 'coin', label: '1엔 동전', shortLabel: '¥1', colorClass: 'is-coin-1', hasHole: false },
+};
+
+function breakdownYenAmount(amountJpy) {
+  let rem = Math.max(0, Math.round(Number(amountJpy || 0)));
+  const out = createEmptyYenWallet();
+  for (const denom of YEN_DENOMINATIONS) {
+    if (rem <= 0) break;
+    const cnt = Math.floor(rem / denom);
+    if (cnt > 0) {
+      out[denom] = cnt;
+      rem -= cnt * denom;
+    }
+  }
+  return out;
+}
+
+function walletMapToItems(map) {
+  const items = [];
+  for (const denom of YEN_DENOMINATIONS) {
+    const qty = Math.max(0, Math.round(Number(map?.[denom] || 0)));
+    if (qty <= 0) continue;
+    items.push({
+      ...YEN_DENOMINATION_META[denom],
+      qty,
+      subtotalJpy: denom * qty,
+    });
+  }
+  return items;
+}
+
+/** 결제할 엔화 금액에 대해 동전·지폐 조합(보유 지갑 최적화·지정 지불액·딱 맞춘 조합)과 거스름돈을 계산한다. */
+export function buildYenPaymentHelperPlan({ targetJpy, holdings = null, paidOverrideJpy = null } = {}) {
+  const parsedTarget = Math.round(Number(targetJpy));
+  if (!Number.isFinite(parsedTarget) || parsedTarget < 1 || parsedTarget > 10000000) {
+    return {
+      ok: false,
+      reason: 'invalid-target',
+      message: '결제할 엔화 금액을 1엔 이상 정수로 입력해 주세요.',
+      walletTotalJpy: 0,
+      quickTenderOptions: [],
+      payItems: [],
+      changeItems: [],
+    };
+  }
+
+  const wallet = sanitizeYenWallet(holdings);
+  let walletTotalJpy = 0;
+  for (const denom of YEN_DENOMINATIONS) {
+    walletTotalJpy += denom * wallet[denom];
+  }
+
+  const tenderSet = new Set([parsedTarget]);
+  for (const step of [500, 1000, 5000, 10000]) {
+    const roundedUp = Math.ceil(parsedTarget / step) * step;
+    if (roundedUp > parsedTarget && tenderSet.size < 5) {
+      tenderSet.add(roundedUp);
+    }
+  }
+  const quickTenderOptions = Array.from(tenderSet).sort((a, b) => a - b);
+  const exactPay = breakdownYenAmount(parsedTarget);
+
+  const cleanOverride = Math.round(Number(paidOverrideJpy));
+  if (Number.isFinite(cleanOverride) && cleanOverride >= parsedTarget) {
+    const used = breakdownYenAmount(cleanOverride);
+    const changeJpy = cleanOverride - parsedTarget;
+    const changeBreakdown = breakdownYenAmount(changeJpy);
+    return {
+      ok: true,
+      mode: 'custom-tender',
+      targetJpy: parsedTarget,
+      paidJpy: cleanOverride,
+      changeJpy,
+      walletTotalJpy,
+      shortageJpy: 0,
+      used,
+      changeBreakdown,
+      exactPay,
+      payItems: walletMapToItems(used),
+      changeItems: walletMapToItems(changeBreakdown),
+      quickTenderOptions,
+      remainingCoinCount: null,
+      afterWallet: null,
+      message:
+        changeJpy === 0
+          ? `¥${parsedTarget.toLocaleString('ko-KR')} 딱 맞는 조합입니다.`
+          : `¥${cleanOverride.toLocaleString('ko-KR')} 지불 시 거스름돈 ¥${changeJpy.toLocaleString('ko-KR')}`,
+    };
+  }
+
+  if (walletTotalJpy >= parsedTarget) {
+    const optRes = computeOptimalYenPayment(wallet, parsedTarget);
+    if (optRes && optRes.ok) {
+      return {
+        ok: true,
+        mode: 'wallet',
+        targetJpy: parsedTarget,
+        paidJpy: optRes.paidJpy,
+        changeJpy: optRes.changeJpy,
+        walletTotalJpy,
+        shortageJpy: 0,
+        used: optRes.used,
+        changeBreakdown: optRes.changeBreakdown,
+        exactPay,
+        payItems: walletMapToItems(optRes.used),
+        changeItems: walletMapToItems(optRes.changeBreakdown),
+        quickTenderOptions,
+        remainingCoinCount: optRes.remainingCoinCount,
+        afterWallet: optRes.afterWallet,
+        message:
+          optRes.changeJpy === 0
+            ? `내 지갑 동전·지폐로 딱 맞게 결제하고 동전 ${optRes.remainingCoinCount}개가 남습니다.`
+            : `내 지갑 기준 최적 지불 조합 (결제 후 남은 동전 ${optRes.remainingCoinCount}개)`,
+      };
+    }
+  }
+
+  const shortageJpy = walletTotalJpy > 0 ? Math.max(0, parsedTarget - walletTotalJpy) : 0;
+  return {
+    ok: true,
+    mode: walletTotalJpy > 0 ? 'insufficient' : 'exact',
+    targetJpy: parsedTarget,
+    paidJpy: parsedTarget,
+    changeJpy: 0,
+    walletTotalJpy,
+    shortageJpy,
+    used: exactPay,
+    changeBreakdown: createEmptyYenWallet(),
+    exactPay,
+    payItems: walletMapToItems(exactPay),
+    changeItems: [],
+    quickTenderOptions,
+    remainingCoinCount: null,
+    afterWallet: null,
+    message:
+      walletTotalJpy > 0
+        ? `내 지갑 보유액(¥${walletTotalJpy.toLocaleString('ko-KR')})이 ¥${shortageJpy.toLocaleString('ko-KR')} 부족해 표준 조합을 표시합니다.`
+        : `¥${parsedTarget.toLocaleString('ko-KR')} 표준 지불 조합입니다. 위 칩으로 지폐 내고 거스름돈도 계산해 보세요.`,
+  };
+}
+
+// =========================================================================
+// 상단 1탭 경량 빠른 명령 팔레트 (스팟·맛집·회화 통합 검색 & 현장 액션)
+// =========================================================================
+export function searchQuickCommandPalette({
+  query = '',
+  state = null,
+  tripData = null,
+  forceRain = false,
+  fieldFocusMode = false,
+} = {}) {
+  const safeData = tripData || {};
+  const cleanQuery = String(query ?? '')
+    .replace(/[\u3000\u00A0]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const qLower = cleanQuery.toLowerCase();
+  const matchesQuery = (fields = []) => {
+    if (!qLower) return true;
+    return fields.some((f) => String(f || '').toLowerCase().includes(qLower));
+  };
+
+  const allActions = [
+    {
+      cmd: 'shift-30',
+      icon: '⏰',
+      label: '현재 일정 30분 미루기',
+      hint: '현재 일차 남은 일정 시각 +30분',
+      keywords: '30분 미루기 지연 시간 연기 늦음 shift',
+    },
+    {
+      cmd: 'toggle-rain',
+      icon: forceRain ? '☀️' : '☔',
+      label: forceRain ? '우천모드 끄기' : '우천모드 켜기',
+      hint: forceRain ? '맑은 기본 일정 표시로 복귀' : '야외 스팟 실내 대안 추천 표시',
+      keywords: '우천 비 비올때 실내 날씨 rain',
+    },
+    {
+      cmd: 'quick-expense',
+      icon: '💴',
+      label: '빠른 지출 등록',
+      hint: '화면 이동 없이 현재 팔레트에서 바로 입력',
+      keywords: '지출 돈 결제 입력 예산 엔화 추가',
+    },
+    {
+      cmd: 'toggle-focus',
+      icon: '☀️',
+      label: fieldFocusMode ? '현장 집중 보기 끄기' : '현장 집중 보기 켜기',
+      hint: '야외 고대비 · 장소명/시간/길찾기 크게',
+      keywords: '현장 집중 고대비 야외 햇빛 focus',
+    },
+    {
+      cmd: 'open-yen-helper',
+      icon: '🪙',
+      label: '엔화 잔돈 결제 도우미',
+      hint: '동전·지폐 조합 및 거스름돈 계산',
+      keywords: '잔돈 동전 거스름돈 엔화 지폐 yen',
+    },
+    {
+      cmd: 'open-taxi-hotel',
+      icon: '🚕',
+      label: '숙소 주소 제시 카드',
+      hint: '택시 기사에게 큰 일본어 주소 바로 보여주기',
+      keywords: '택시 숙소 호텔 주소 일본어 카드 taxi hotel',
+    },
+  ];
+  const actions = allActions.filter((act) => matchesQuery([act.label, act.hint, act.keywords]));
+
+  // 1) 일정 스팟 통합 검색
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const allSpots = [];
+  for (const day of days) {
+    const evalDay = evaluateDaySchedule(day, state, safeData);
+    for (const sp of evalDay.spots || []) {
+      if (!sp || sp.skipped) continue;
+      allSpots.push({
+        dayId: day.id,
+        dayShortLabel: day.shortLabel || day.id,
+        spotId: sp.id,
+        name: sp.name,
+        area: sp.area || '',
+        effectiveTime: sp.effectiveTime || sp.time || '',
+        signature: sp.signature || '',
+        tip: sp.tip || '',
+        completed: Boolean(sp.completed),
+      });
+    }
+  }
+  const spots = cleanQuery
+    ? allSpots
+        .filter((sp) => matchesQuery([sp.name, sp.area, sp.signature, sp.tip, sp.dayShortLabel]))
+        .slice(0, 6)
+    : allSpots.filter((sp) => !sp.completed).slice(0, 3);
+
+  // 2) 주변 추천 맛집 통합 검색
+  const foods = [];
+  if (cleanQuery) {
+    const seenFoodIds = new Set();
+    const foodSources = [
+      ...Object.entries(safeData.nearbyFoodPool || {}),
+      ...Object.entries(safeData.nearbyExtraFoodPool || {}),
+    ];
+    for (const [zone, list] of foodSources) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || !item.id || seenFoodIds.has(item.id)) continue;
+        if (
+          matchesQuery([
+            item.name,
+            item.area,
+            item.signature,
+            item.highlight,
+            item.tip,
+            item.foodCategory,
+            zone,
+          ])
+        ) {
+          seenFoodIds.add(item.id);
+          foods.push({
+            id: item.id,
+            name: item.name,
+            area: item.area || '',
+            zone: item.zone || zone,
+            signature: item.signature || item.highlight || '',
+            estimatedJpy: Math.round(Number(item.estimatedJpy || 0)),
+            durationMin: Math.round(Number(item.durationMin || 60)),
+            mapQuery: item.mapQuery || item.name,
+          });
+          if (foods.length >= 6) break;
+        }
+      }
+      if (foods.length >= 6) break;
+    }
+  }
+
+  // 3) 일본어 회화 통합 검색
+  const rawPhrases = Array.isArray(safeData.diningPhrases) ? safeData.diningPhrases : [];
+  const phrases = (
+    cleanQuery
+      ? rawPhrases
+          .filter((p) => matchesQuery([p?.ko, p?.jp, p?.pron, p?.category, p?.situation]))
+          .slice(0, 6)
+      : rawPhrases.slice(0, 2)
+  ).map((p) => ({
+    id: p.id,
+    category: p.category || '',
+    ko: p.ko || '',
+    jp: p.jp || '',
+    pron: p.pron || '',
+  }));
+
+  return {
+    query: cleanQuery,
+    actions,
+    spots,
+    foods,
+    phrases,
+    totalMatches: actions.length + spots.length + foods.length + phrases.length,
+  };
+}
+
+// ============================================================
+// 기능 1: 1~3일차 초슬림 시간 밀도 바 (도보·이동 / 체류 / 여유)
+// ============================================================
+
+export function buildTripTimeDensityBars(tripData, state) {
+  const safeData = tripData || {};
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const tightDayIds = [];
+
+  const resultDays = days.map((day) => {
+    const dayEval = evaluateDaySchedule(day, state, safeData);
+    const activeSpots = (dayEval?.spots || []).filter((sp) => !sp?.skipped);
+    let totalTransitMin = 0;
+    let totalStayMin = 0;
+    let totalSlackMin = 0;
+    let prevEndMin = null;
+
+    const rawSegments = activeSpots.map((sp, idx) => {
+      const legMin = Math.max(
+        0,
+        Math.round(Number(sp.legMin ?? sp.activeTransit?.durationMin ?? 0)),
+      );
+      const stayMin = Math.max(15, Math.round(Number(sp.durationMin || 45)));
+      const startMin = Number.isFinite(sp.effectiveMin) ? sp.effectiveMin : null;
+      let gapMin = 0;
+      if (idx > 0 && prevEndMin !== null && startMin !== null) {
+        const rawGap = startMin - prevEndMin - legMin;
+        if (rawGap > 0) {
+          gapMin = Math.min(180, Math.round(rawGap));
+        }
+      }
+      if (startMin !== null) {
+        prevEndMin = startMin + stayMin;
+      } else if (prevEndMin !== null) {
+        prevEndMin += legMin + stayMin;
+      }
+
+      totalTransitMin += legMin;
+      totalStayMin += stayMin;
+      totalSlackMin += gapMin;
+
+      const isTight = !sp.completed && (legMin >= 35 || (idx > 0 && gapMin === 0 && legMin >= 20));
+      return {
+        type: 'stay',
+        dayId: day.id,
+        spotId: sp.id,
+        label: String(sp.name || '').split(' → ')[0] || sp.id,
+        timeLabel: sp.effectiveTime || sp.time || '',
+        stayMin,
+        transitMin: legMin,
+        slackMin: gapMin,
+        weight: stayMin + legMin,
+        isTight,
+        completed: Boolean(sp.completed),
+      };
+    });
+
+    const totalSpanMin = Math.max(1, totalTransitMin + totalStayMin + totalSlackMin);
+    const transitPct = Math.round((totalTransitMin / totalSpanMin) * 100);
+    const stayPct = Math.min(100 - transitPct, Math.round((totalStayMin / totalSpanMin) * 100));
+    const slackPct = Math.max(0, 100 - transitPct - stayPct);
+
+    let densityLevel = 'balanced';
+    let densityLabel = '적정';
+    if (activeSpots.length > 0 && (slackPct <= 10 || transitPct >= 35 || activeSpots.length >= 7)) {
+      densityLevel = 'tight';
+      densityLabel = '빡빡';
+      tightDayIds.push(day.id);
+    } else if (activeSpots.length === 0 || (slackPct >= 22 && transitPct <= 22)) {
+      densityLevel = 'relaxed';
+      densityLabel = '여유';
+    }
+
+    const totalWeight = rawSegments.reduce((acc, s) => acc + Math.max(15, s.weight), 0) || 1;
+    const rawPcts = rawSegments.map((s) => Math.max(6, Math.round((Math.max(15, s.weight) / totalWeight) * 100)));
+    const pctSum = rawPcts.reduce((acc, v) => acc + v, 0) || 1;
+    const segments = rawSegments.map((s, idx) => ({
+      ...s,
+      pct: Math.round((rawPcts[idx] / pctSum) * 1000) / 10,
+    }));
+
+    return {
+      dayId: day.id,
+      shortLabel: day.shortLabel || day.id,
+      dateLabel: day.dateLabel || '',
+      spotCount: activeSpots.length,
+      transitMin: totalTransitMin,
+      stayMin: totalStayMin,
+      slackMin: totalSlackMin,
+      totalSpanMin: activeSpots.length > 0 ? totalSpanMin : 0,
+      transitPct: activeSpots.length > 0 ? transitPct : 0,
+      stayPct: activeSpots.length > 0 ? stayPct : 0,
+      slackPct: activeSpots.length > 0 ? slackPct : 100,
+      densityLevel,
+      densityLabel,
+      segments,
+    };
+  });
+
+  return {
+    days: resultDays,
+    tightDayIds,
+  };
+}
+
+// ============================================================
+// 기능 2: 관심 맛집 2~3곳 나란히 비교 순수 헬퍼
+// ============================================================
+
+export const MIN_COMPARE_FOODS = 2;
+export const MAX_COMPARE_FOODS = 3;
+
+function parseWalkMinutesFromText(text) {
+  const str = String(text || '');
+  const minMatch = str.match(/도보\s*(\d+)\s*분/) || str.match(/(\d+)\s*분/);
+  if (minMatch) return Number(minMatch[1]);
+  const mMatch = str.match(/(\d+)\s*m\b/i);
+  if (mMatch) return Math.max(1, Math.round(Number(mMatch[1]) / 80));
+  return Infinity;
+}
+
+export function toggleFoodCompareItem(list, item) {
+  const current = Array.isArray(list) ? list : [];
+  const itemId = typeof item?.id === 'string' ? item.id.trim() : '';
+  if (!itemId) {
+    return { items: [...current], action: 'invalid', limitReached: false };
+  }
+
+  const exists = current.some((entry) => entry && entry.id === itemId);
+  if (exists) {
+    return {
+      items: current.filter((entry) => entry && entry.id !== itemId),
+      action: 'removed',
+      limitReached: false,
+    };
+  }
+
+  if (current.length >= MAX_COMPARE_FOODS) {
+    return {
+      items: [...current],
+      action: 'limit',
+      limitReached: true,
+    };
+  }
+
+  const normalized = {
+    id: itemId,
+    name: String(item.name || '').trim() || '맛집',
+    area: String(item.area || '').trim(),
+    zone: String(item.zone || '').trim(),
+    signature: String(item.signature || item.highlight || '').trim(),
+    estimatedJpy: Math.max(0, Math.round(Number(item.estimatedJpy || 0))),
+    durationMin: Math.max(15, Math.round(Number(item.durationMin || 60))),
+    closeTime: String(item.closeTime || '').trim(),
+    openHours: String(item.openHours || '').trim(),
+    walkHint: String(item.walkHint || '').trim(),
+    distanceLabel: String(item.distanceLabel || '').trim(),
+    distanceMeters:
+      item.distanceMeters !== null && item.distanceMeters !== undefined && item.distanceMeters !== '' && Number.isFinite(Number(item.distanceMeters))
+        ? Math.round(Number(item.distanceMeters))
+        : null,
+    tip: String(item.tip || '').trim(),
+    peakNote: String(item.peakNote || '').trim(),
+    holidayNote: String(item.holidayNote || '').trim(),
+    mapQuery: String(item.mapQuery || item.name || '').trim(),
+    sourceType: item.sourceType === 'planb' ? 'planb' : 'nearby',
+    sourceSpotId: String(item.sourceSpotId || '').trim(),
+    planBId: String(item.planBId || '').trim(),
+  };
+
+  return {
+    items: [...current, normalized],
+    action: 'added',
+    limitReached: false,
+  };
+}
+
+export function buildFoodCompareMatrix(items, travelerCount = 3, exchangeRate = 9.2) {
+  const safeList = Array.isArray(items) ? items.filter(Boolean).slice(0, MAX_COMPARE_FOODS) : [];
+  const count = clampTravelerCount(travelerCount, 3);
+  const rate = sanitizeExchangeRate(exchangeRate, 9.2);
+
+  const enriched = safeList.map((it) => {
+    const totalJpy = Math.max(0, Math.round(Number(it.estimatedJpy || 0)));
+    const perPersonJpy = totalJpy > 0 ? Math.round(totalJpy / count) : 0;
+    const perPersonKrw = Math.round(perPersonJpy * rate);
+    const hoursLabel = it.openHours || (it.closeTime ? `영업 ~${it.closeTime}` : '현지 영업시간 확인');
+    const walkLabel = it.distanceLabel || it.walkHint || (it.area ? `${it.area} 인근` : '도보 이동 확인');
+    const signatureLabel = it.signature || it.highlight || '대표 메뉴 현장 확인';
+    const waitingTip =
+      [it.peakNote, it.tip, it.holidayNote].filter(Boolean).join(' · ') ||
+      '피크 시간(12~13시·18~19시) 전후 방문 추천';
+    const rawMeters = Number(it.distanceMeters);
+    const walkMinFallback = parseWalkMinutesFromText(walkLabel);
+    const distanceRankValue =
+      it.distanceMeters !== null && it.distanceMeters !== undefined && Number.isFinite(rawMeters)
+        ? rawMeters
+        : Number.isFinite(walkMinFallback)
+          ? walkMinFallback * 80
+          : Infinity;
+
+    return {
+      ...it,
+      totalJpy,
+      perPersonJpy,
+      perPersonKrw,
+      hoursLabel,
+      walkLabel,
+      signatureLabel,
+      waitingTip,
+      distanceRankValue,
+      isCheapest: false,
+      isClosest: false,
+    };
+  });
+
+  if (enriched.length >= MIN_COMPARE_FOODS) {
+    const priced = enriched.filter((it) => it.perPersonJpy > 0);
+    if (priced.length >= 2) {
+      const minPrice = Math.min(...priced.map((it) => it.perPersonJpy));
+      enriched.forEach((it) => {
+        if (it.perPersonJpy > 0 && it.perPersonJpy === minPrice) it.isCheapest = true;
+      });
+    }
+    const distanced = enriched.filter((it) => Number.isFinite(it.distanceRankValue));
+    if (distanced.length >= 2) {
+      const minDist = Math.min(...distanced.map((it) => it.distanceRankValue));
+      enriched.forEach((it) => {
+        if (it.distanceRankValue === minDist) it.isClosest = true;
+      });
+    }
+  }
+
+  return {
+    items: enriched,
+    count: enriched.length,
+    canCompare: enriched.length >= MIN_COMPARE_FOODS,
+    maxItems: MAX_COMPARE_FOODS,
+    travelerCount: count,
+  };
+}
+
+// ============================================================
+// 기능 3: 남은 미완료 일정 원클릭 재정렬 프리셋
+// ============================================================
+
+export const SCHEDULE_REORDER_PRESETS = [
+  { id: 'min-walk', label: '🚶 도보 최소화', desc: '앞 스팟에서 가까운 순으로 동선 압축' },
+  { id: 'food-focus', label: '🍜 먹방 집중', desc: '식사·카페 스팟을 앞 순서로 우선 배치' },
+  { id: 'indoor-first', label: '☔ 실내 위주', desc: '실내·아케이드·백화점을 앞으로, 야외를 뒤로 배치' },
+];
+
+function isFoodSpotForPreset(spot, evalView = null) {
+  if (!spot) return false;
+  if (spot.isFoodSpot || spot.spotType === 'restaurant' || spot.spotType === 'cafe') return true;
+  const text = `${spot.costCategory || ''} ${spot.category || ''} ${evalView?.name || spot.name || ''} ${spot.signature || ''}`;
+  return /(food|식비|식사|먹방|맛집|카페|라멘|스시|이자카야|타코야키|디저트|카레|규카츠)/i.test(text);
+}
+
+function isIndoorSpotForPreset(spot, evalView = null) {
+  if (!spot) return false;
+  if (spot.indoor === true) return true;
+  if (spot.indoor === false) return false;
+  const text = `${evalView?.name || spot.name || ''} ${spot.category || ''} ${spot.area || ''} ${spot.signature || ''}`;
+  if (/(공원|오사카성|크루즈|야외|전망|산책|강변|도톤보리 리버)/i.test(text) && !/(백화점|몰|식당|카페|라멘|돈키호테)/i.test(text)) {
+    return false;
+  }
+  return Boolean(
+    spot.isFoodSpot ||
+      spot.spotType === 'restaurant' ||
+      spot.spotType === 'cafe' ||
+      spot.spotType === 'shopping' ||
+      /(실내|백화점|아케이드|쇼핑|식당|카페|시장|박물관|수족관|온천|돈키호테|한큐|다이마루|난바워크|파르코|클리닉|체크인|호텔|숙소)/i.test(
+        text,
+      ),
+  );
+}
+
+function estimatePresetLegMinutes(spotA, spotB, tripData) {
+  if (!spotA || !spotB) return 0;
+  const cA = getSpotCoords(spotA, tripData);
+  const cB = getSpotCoords(spotB, tripData);
+  if (cA && cB) {
+    const meters = calculateDistanceMeters(cA, cB);
+    if (meters !== null) {
+      if (meters <= 1200) {
+        return Math.max(4, Math.round(meters / 75));
+      }
+      return Math.max(12, Math.round(meters / 280) + 6);
+    }
+  }
+  if (spotA.zone && spotB.zone && spotA.zone === spotB.zone) return 8;
+  return 22;
+}
+
+function sortGroupNearestNeighbor(group, anchorSpot, tripData) {
+  if (group.length <= 1) return [...group];
+  const remaining = [...group];
+  const ordered = [];
+  let cursor = anchorSpot || remaining.shift();
+  if (!anchorSpot && cursor) {
+    ordered.push(cursor);
+  }
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestMin = Infinity;
+    for (let i = 0; i < remaining.length; i += 1) {
+      const distMin = estimatePresetLegMinutes(cursor, remaining[i], tripData);
+      if (distMin < bestMin) {
+        bestMin = distMin;
+        bestIdx = i;
+      }
+    }
+    const [picked] = remaining.splice(bestIdx, 1);
+    ordered.push(picked);
+    cursor = picked;
+  }
+  return ordered;
+}
+
+export function buildScheduleReorderPreview(day, state, tripData, presetId = 'min-walk') {
+  const safePreset = SCHEDULE_REORDER_PRESETS.find((p) => p.id === presetId) || SCHEDULE_REORDER_PRESETS[0];
+  if (!day || !Array.isArray(day.spots)) {
+    return {
+      presetId: safePreset.id,
+      presetLabel: safePreset.label,
+      dayId: day?.id || '',
+      movableCount: 0,
+      lockedCount: 0,
+      beforeTransitMin: 0,
+      afterTransitMin: 0,
+      deltaMin: 0,
+      prevOrderIds: [],
+      nextOrderIds: [],
+      beforeNames: [],
+      afterNames: [],
+      changedCount: 0,
+      canApply: false,
+    };
+  }
+
+  const orderedSpots = getOrderedDaySpots(day, state);
+  const dayEval = evaluateDaySchedule(day, state, tripData);
+  const evalMap = new Map((dayEval?.spots || []).map((sp) => [sp.id, sp]));
+  const spotMap = new Map(orderedSpots.map((sp) => [sp.id, sp]));
+
+  const isLockedSpot = (sp) => {
+    const ev = evalMap.get(sp.id);
+    if (ev?.completed || ev?.skipped) return true;
+    if (sp.isFixedTime || sp.travelLeg || sp.requiresBooking === 'flight' || sp.requiresBooking === 'clinic') {
+      return true;
+    }
+    return false;
+  };
+
+  const prevOrderIds = orderedSpots.map((sp) => sp.id);
+  const movableSlots = [];
+  const movableSpots = [];
+  let lockedCount = 0;
+
+  orderedSpots.forEach((sp, idx) => {
+    if (isLockedSpot(sp)) {
+      lockedCount += 1;
+    } else {
+      movableSlots.push(idx);
+      movableSpots.push(sp);
+    }
+  });
+
+  const firstMovableIdx = movableSlots.length > 0 ? movableSlots[0] : -1;
+  let anchorSpot = null;
+  for (let i = firstMovableIdx - 1; i >= 0; i -= 1) {
+    const cand = orderedSpots[i];
+    if (!evalMap.get(cand.id)?.skipped) {
+      anchorSpot = cand;
+      break;
+    }
+  }
+
+  let sortedMovable = [];
+  if (movableSpots.length <= 1) {
+    sortedMovable = [...movableSpots];
+  } else if (safePreset.id === 'food-focus') {
+    const foodGroup = movableSpots.filter((sp) => isFoodSpotForPreset(sp, evalMap.get(sp.id)));
+    const otherGroup = movableSpots.filter((sp) => !isFoodSpotForPreset(sp, evalMap.get(sp.id)));
+    const orderedFood = sortGroupNearestNeighbor(foodGroup, anchorSpot, tripData);
+    const nextAnchor = orderedFood.length > 0 ? orderedFood[orderedFood.length - 1] : anchorSpot;
+    const orderedOther = sortGroupNearestNeighbor(otherGroup, nextAnchor, tripData);
+    sortedMovable = [...orderedFood, ...orderedOther];
+  } else if (safePreset.id === 'indoor-first') {
+    const indoorGroup = movableSpots.filter((sp) => isIndoorSpotForPreset(sp, evalMap.get(sp.id)));
+    const outdoorGroup = movableSpots.filter((sp) => !isIndoorSpotForPreset(sp, evalMap.get(sp.id)));
+    const orderedIndoor = sortGroupNearestNeighbor(indoorGroup, anchorSpot, tripData);
+    const nextAnchor = orderedIndoor.length > 0 ? orderedIndoor[orderedIndoor.length - 1] : anchorSpot;
+    const orderedOutdoor = sortGroupNearestNeighbor(outdoorGroup, nextAnchor, tripData);
+    sortedMovable = [...orderedIndoor, ...orderedOutdoor];
+  } else {
+    sortedMovable = sortGroupNearestNeighbor(movableSpots, anchorSpot, tripData);
+  }
+
+  const nextOrderIds = [...prevOrderIds];
+  movableSlots.forEach((slotIdx, i) => {
+    if (sortedMovable[i]) {
+      nextOrderIds[slotIdx] = sortedMovable[i].id;
+    }
+  });
+
+  const calcTotalTransitMin = (ids) => {
+    const active = ids
+      .map((id) => spotMap.get(id))
+      .filter((sp) => sp && !evalMap.get(sp.id)?.skipped);
+    let total = 0;
+    for (let i = 1; i < active.length; i += 1) {
+      total += estimatePresetLegMinutes(active[i - 1], active[i], tripData);
+    }
+    return total;
+  };
+
+  const beforeTransitMin = calcTotalTransitMin(prevOrderIds);
+  const afterTransitMin = calcTotalTransitMin(nextOrderIds);
+  const deltaMin = afterTransitMin - beforeTransitMin;
+  const changedCount = prevOrderIds.reduce((cnt, id, idx) => (nextOrderIds[idx] !== id ? cnt + 1 : cnt), 0);
+
+  const pickNames = (ids) =>
+    ids
+      .filter((id) => !isLockedSpot(spotMap.get(id)))
+      .map((id) => String(evalMap.get(id)?.name || spotMap.get(id)?.name || id).split(' → ')[0]);
+
+  return {
+    presetId: safePreset.id,
+    presetLabel: safePreset.label,
+    presetDesc: safePreset.desc,
+    dayId: day.id,
+    movableCount: movableSpots.length,
+    lockedCount,
+    beforeTransitMin,
+    afterTransitMin,
+    deltaMin,
+    prevOrderIds,
+    nextOrderIds,
+    beforeNames: pickNames(prevOrderIds),
+    afterNames: pickNames(nextOrderIds),
+    changedCount,
+    canApply: movableSpots.length >= 2 && changedCount > 0,
+  };
+}
+
+// ============================================================
+// 기능 4: 예산·정산 경량 SVG 시각화 대시보드
+// ============================================================
+
+export function buildBudgetVisualDashboard(summary, state, tripData, options = {}) {
+  const safeSummary = summary || {};
+  const safeData = tripData || {};
+  const rate = sanitizeExchangeRate(state?.settings?.exchangeRate, 9.2);
+  const travelerCount = clampTravelerCount(
+    safeSummary.travelerCount ?? state?.settings?.travelerCount,
+    clampTravelerCount(safeData?.meta?.travelerCount, 3),
+  );
+
+  const actualBuckets = { food: 0, transit: 0, shopping: 0, other: 0 };
+  const estimatedBuckets = { food: 0, transit: 0, shopping: 0, other: 0 };
+
+  const addBucket = (buckets, key, amount) => {
+    const clean = Math.max(0, Math.round(Number(amount || 0)));
+    if (clean > 0 && buckets[key] !== undefined) {
+      buckets[key] += clean;
+    }
+  };
+
+  const classifyCategory = (rawCat, nameHint = '') => {
+    if (isShoppingExpenseCategory(rawCat) || isShoppingExpenseCategory(nameHint)) return 'shopping';
+    const mapped = mapExpenseCategoryToKey(rawCat);
+    if (mapped === 'food') return 'food';
+    if (mapped === 'transit') return 'transit';
+    return 'other';
+  };
+
+  addBucket(actualBuckets, 'other', safeSummary.flightCostJpy || 0);
+  addBucket(actualBuckets, 'other', safeSummary.accommodationCostJpy || 0);
+
+  for (const item of state?.extraExpenses || []) {
+    const amt = Math.round(Number(item?.amountJpy || 0));
+    if (amt > 0) {
+      const bucketKey = classifyCategory(item.category, item.label);
+      addBucket(actualBuckets, bucketKey, amt);
+    }
+  }
+
+  for (const day of safeData.days || []) {
+    const spots = getOrderedDaySpots(day, state);
+    for (const spot of spots) {
+      const view = resolveSpotView(spot, state, day.id, safeData);
+      if (view.skipped) continue;
+      const bucketKey = classifyCategory(view.costCategory, view.name);
+      if (view.actualJpy !== null && view.actualJpy > 0) {
+        addBucket(actualBuckets, bucketKey, view.actualJpy);
+      }
+      addBucket(estimatedBuckets, bucketKey, view.estimatedJpy || 0);
+      if ((view.transitCostJpy || 0) > 0) {
+        addBucket(estimatedBuckets, 'transit', view.transitCostJpy);
+      }
+    }
+  }
+
+  const actualTotalJpy = Object.values(actualBuckets).reduce((acc, v) => acc + v, 0);
+  const estimatedTotalJpy = Object.values(estimatedBuckets).reduce((acc, v) => acc + v, 0);
+  const mode = actualTotalJpy > 0 ? 'actual' : 'estimated';
+  const activeBuckets = mode === 'actual' ? actualBuckets : estimatedBuckets;
+  const totalJpy = mode === 'actual' ? actualTotalJpy : estimatedTotalJpy;
+
+  const sliceMeta = [
+    { key: 'food', label: '식비', icon: '🍽️', color: '#ea580c' },
+    { key: 'transit', label: '교통', icon: '🚇', color: '#0284c7' },
+    { key: 'shopping', label: '쇼핑', icon: '🛍️', color: '#7c3aed' },
+    { key: 'other', label: '기타·숙소', icon: '🏨', color: '#0f766e' },
+  ];
+
+  const radius = 46;
+  const circumference = Math.round(2 * Math.PI * radius * 100) / 100;
+  let offsetCursor = 0;
+
+  const slices = sliceMeta.map((meta) => {
+    const amountJpy = activeBuckets[meta.key] || 0;
+    const ratio = totalJpy > 0 ? amountJpy / totalJpy : 0;
+    const pct = totalJpy > 0 ? Math.round(ratio * 100) : 0;
+    const arcLen = Math.round(ratio * circumference * 100) / 100;
+    const dashArray = `${arcLen} ${circumference}`;
+    const dashOffset = Math.round(-offsetCursor * 100) / 100;
+    offsetCursor += arcLen;
+    return {
+      ...meta,
+      amountJpy,
+      amountKrw: Math.round(amountJpy * rate),
+      pct,
+      dashArray,
+      dashOffset,
+    };
+  });
+
+  // 남은 여행 일수 계산 (JST 기준 YYYY-MM-DD 비교)
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const jstDate = new Date(nowMs + 9 * 60 * 60 * 1000);
+  const todayIso = `${jstDate.getUTCFullYear()}-${String(jstDate.getUTCMonth() + 1).padStart(2, '0')}-${String(jstDate.getUTCDate()).padStart(2, '0')}`;
+  const days = Array.isArray(safeData.days) ? safeData.days : [];
+  const isoDates = days.map((d) => resolveDayIsoDate(d.id, state, safeData)).filter(Boolean);
+
+  let remainingDays = Math.max(1, days.length || 3);
+  let remainingDaysLabel = `전체 ${remainingDays}일 기준`;
+  if (isoDates.length > 0) {
+    const firstIso = isoDates[0];
+    const lastIso = isoDates[isoDates.length - 1];
+    if (todayIso < firstIso) {
+      remainingDays = isoDates.length;
+      remainingDaysLabel = `여행 전 · 전체 ${remainingDays}일 기준`;
+    } else if (todayIso > lastIso) {
+      remainingDays = 1;
+      remainingDaysLabel = '귀국 완료 기준';
+    } else {
+      remainingDays = Math.max(1, isoDates.filter((d) => d >= todayIso).length);
+      remainingDaysLabel = `남은 ${remainingDays}일 기준`;
+    }
+  } else if (Array.isArray(safeSummary.days) && safeSummary.days.length > 0) {
+    const activeRem = safeSummary.days.filter((d) => d.isDayRemaining).length;
+    remainingDays = Math.max(1, activeRem || safeSummary.days.length);
+    remainingDaysLabel = `남은 ${remainingDays}일 기준`;
+  }
+
+  const totalBudgetJpy = Math.max(0, Math.round(Number(safeSummary.totalBudgetJpy || 0)));
+  const remainingBudgetJpy = Math.round(Number(safeSummary.remainingBudgetJpy || 0));
+  const remainingBudgetKrw = Math.round(Number(safeSummary.remainingBudgetKrw || remainingBudgetJpy * rate));
+  const dailyAllowanceJpy = remainingBudgetJpy > 0 ? Math.floor(remainingBudgetJpy / remainingDays) : 0;
+  const dailyAllowanceKrw = Math.round(dailyAllowanceJpy * rate);
+  const perPersonDailyJpy = Math.floor(dailyAllowanceJpy / travelerCount);
+  const usagePercent = Math.round(Number(safeSummary.budgetUsagePercent || 0));
+
+  let paceStatus = 'safe';
+  let paceLabel = '🟢 여유 페이스';
+  let paceSummary = `남은 ${remainingDays}일 동안 하루 ¥${dailyAllowanceJpy.toLocaleString('ko-KR')} 권장`;
+  if (remainingBudgetJpy < 0 || safeSummary.isOverBudget) {
+    paceStatus = 'over';
+    paceLabel = '🔴 예산 초과';
+    paceSummary = `예산 ¥${Math.abs(remainingBudgetJpy).toLocaleString('ko-KR')} 초과 · 지출 조절 필요`;
+  } else if (usagePercent >= 80 || (totalBudgetJpy > 0 && dailyAllowanceJpy < 4000 * travelerCount)) {
+    paceStatus = 'caution';
+    paceLabel = '🟡 페이스 주의';
+    paceSummary = `일일 권장 ¥${dailyAllowanceJpy.toLocaleString('ko-KR')} · 큰 쇼핑·식사 전 확인`;
+  }
+
+  return {
+    mode,
+    totalJpy,
+    totalBudgetJpy,
+    remainingBudgetJpy,
+    remainingBudgetKrw,
+    remainingDays,
+    remainingDaysLabel,
+    dailyAllowanceJpy,
+    dailyAllowanceKrw,
+    perPersonDailyJpy,
+    usagePercent,
+    paceStatus,
+    paceLabel,
+    paceSummary,
+    radius,
+    circumference,
+    slices,
+  };
+}
+
+export const COMPANION_PING_STATUSES = Object.freeze([
+  Object.freeze({ id: 'shopping', label: '쇼핑 중', icon: '🛍️' }),
+  Object.freeze({ id: 'queuing', label: '줄 서는 중', icon: '⏳' }),
+  Object.freeze({ id: 'restroom', label: '화장실', icon: '🚻' }),
+  Object.freeze({ id: 'arrived', label: '집합 도착', icon: '🚩' }),
+]);
+
+export const COMPANION_MEETUP_DURATION_PRESETS = Object.freeze([10, 15, 20, 30, 45]);
+
+const COMPANION_PING_STATUS_SET = new Set(COMPANION_PING_STATUSES.map((s) => s.id));
+
+function createEmptyCompanionMeetup() {
+  return {
+    place: '',
+    targetAtMs: null,
+    updatedAtMs: 0,
+    updatedBy: '',
+  };
+}
+
+export function sanitizeCompanionStatusPings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  const entries = Object.entries(raw);
+  for (const [rawKey, entry] of entries) {
+    if (Object.keys(out).length >= 16) break;
+    const memberKey = typeof rawKey === 'string' ? rawKey.trim().slice(0, 64) : '';
+    const statusId = typeof entry?.statusId === 'string' ? entry.statusId.trim() : '';
+    if (!memberKey || !COMPANION_PING_STATUS_SET.has(statusId)) continue;
+    const parsedTime = Number(entry?.updatedAtMs);
+    const updatedAtMs = Number.isFinite(parsedTime) && parsedTime > 0 ? Math.round(parsedTime) : 1;
+    const memberName =
+      typeof entry?.memberName === 'string' && entry.memberName.trim()
+        ? entry.memberName.replace(/\s+/g, ' ').trim().slice(0, 20)
+        : '동행';
+    out[memberKey] = {
+      statusId,
+      memberName,
+      updatedAtMs,
+    };
+  }
+  return out;
+}
+
+export function sanitizeCompanionMeetup(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return createEmptyCompanionMeetup();
+  }
+  const place = typeof raw.place === 'string' ? raw.place.replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+  const parsedTarget = Number(raw.targetAtMs);
+  const targetAtMs = Number.isFinite(parsedTarget) && parsedTarget > 0 ? Math.round(parsedTarget) : null;
+  const parsedUpdated = Number(raw.updatedAtMs);
+  const updatedAtMs = Number.isFinite(parsedUpdated) && parsedUpdated > 0 ? Math.round(parsedUpdated) : 0;
+  const updatedBy = typeof raw.updatedBy === 'string' ? raw.updatedBy.replace(/\s+/g, ' ').trim().slice(0, 20) : '';
+  return {
+    place,
+    targetAtMs,
+    updatedAtMs,
+    updatedBy,
+  };
+}
+
+export function mergeCompanionStatusPings(localPings, remotePings) {
+  const localClean = sanitizeCompanionStatusPings(localPings);
+  const remoteClean = sanitizeCompanionStatusPings(remotePings);
+  const keys = new Set([...Object.keys(localClean), ...Object.keys(remoteClean)]);
+  const merged = {};
+  for (const key of keys) {
+    if (Object.keys(merged).length >= 16) break;
+    const l = localClean[key] || null;
+    const r = remoteClean[key] || null;
+    if (l && r) {
+      merged[key] = l.updatedAtMs > r.updatedAtMs ? l : r;
+    } else if (r) {
+      merged[key] = r;
+    } else if (l) {
+      merged[key] = l;
+    }
+  }
+  return merged;
+}
+
+export function mergeCompanionMeetup(localMeetup, remoteMeetup) {
+  const localClean = sanitizeCompanionMeetup(localMeetup);
+  const remoteClean = sanitizeCompanionMeetup(remoteMeetup);
+  return localClean.updatedAtMs > remoteClean.updatedAtMs ? localClean : remoteClean;
+}
+
+export function setCompanionStatusPing(
+  state,
+  { memberKey = '', memberName = '동행', statusId = '', nowMs = Date.now(), toggleOff = true } = {},
+) {
+  const cleanKey = typeof memberKey === 'string' ? memberKey.trim().slice(0, 64) : '';
+  const cleanStatus = typeof statusId === 'string' ? statusId.trim() : '';
+  if (!cleanKey || !COMPANION_PING_STATUS_SET.has(cleanStatus)) return state;
+  const current = sanitizeCompanionStatusPings(state?.companionStatusPings);
+  const prev = current[cleanKey] || null;
+  if (toggleOff && prev && prev.statusId === cleanStatus) {
+    const nextPings = { ...current };
+    delete nextPings[cleanKey];
+    return {
+      ...state,
+      companionStatusPings: nextPings,
+    };
+  }
+  const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.round(Number(nowMs)) : Date.now();
+  const nextUpdatedAt = Math.max(safeNow, Number(prev?.updatedAtMs || 0) + 1);
+  const cleanName =
+    typeof memberName === 'string' && memberName.trim()
+      ? memberName.replace(/\s+/g, ' ').trim().slice(0, 20)
+      : prev?.memberName || '동행';
+  return {
+    ...state,
+    companionStatusPings: {
+      ...current,
+      [cleanKey]: {
+        statusId: cleanStatus,
+        memberName: cleanName,
+        updatedAtMs: nextUpdatedAt,
+      },
+    },
+  };
+}
+
+export function setCompanionMeetup(
+  state,
+  { place = '', minutesFromNow = null, targetAtMs = null, updatedBy = '', nowMs = Date.now() } = {},
+) {
+  const prev = sanitizeCompanionMeetup(state?.companionMeetup);
+  const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.round(Number(nowMs)) : Date.now();
+  const cleanPlace = typeof place === 'string' ? place.replace(/\s+/g, ' ').trim().slice(0, 40) : prev.place;
+  const parsedMinutes = Number(minutesFromNow);
+  let resolvedTarget = prev.targetAtMs;
+  if (minutesFromNow !== null && minutesFromNow !== undefined && Number.isFinite(parsedMinutes) && parsedMinutes > 0) {
+    const clampedMin = Math.min(240, Math.max(1, Math.round(parsedMinutes)));
+    resolvedTarget = safeNow + clampedMin * 60000;
+  } else if (targetAtMs !== null && targetAtMs !== undefined) {
+    const parsedTarget = Number(targetAtMs);
+    resolvedTarget = Number.isFinite(parsedTarget) && parsedTarget > 0 ? Math.round(parsedTarget) : null;
+  }
+  const cleanBy = typeof updatedBy === 'string' ? updatedBy.replace(/\s+/g, ' ').trim().slice(0, 20) : prev.updatedBy;
+  return {
+    ...state,
+    companionMeetup: {
+      place: cleanPlace,
+      targetAtMs: resolvedTarget,
+      updatedAtMs: Math.max(safeNow, prev.updatedAtMs + 1),
+      updatedBy: cleanBy,
+    },
+  };
+}
+
+export function clearCompanionMeetup(state, nowMs = Date.now()) {
+  const prev = sanitizeCompanionMeetup(state?.companionMeetup);
+  const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.round(Number(nowMs)) : Date.now();
+  return {
+    ...state,
+    companionMeetup: {
+      place: '',
+      targetAtMs: null,
+      updatedAtMs: Math.max(safeNow, prev.updatedAtMs + 1),
+      updatedBy: '',
+    },
+  };
+}
+
+function formatPingAgeLabel(updatedAtMs, nowMs) {
+  const diffSec = Math.max(0, Math.round((nowMs - updatedAtMs) / 1000));
+  if (diffSec < 60) return '방금';
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}분 전`;
+  const diffHour = Math.round(diffMin / 60);
+  return `${diffHour}시간 전`;
+}
+
+function formatJstClockFromMs(targetAtMs) {
+  if (!Number.isFinite(Number(targetAtMs)) || Number(targetAtMs) <= 0) return '';
+  const jstIso = new Date(Number(targetAtMs) + 9 * 60 * 60 * 1000).toISOString();
+  return jstIso.slice(11, 16);
+}
+
+export function summarizeCompanionStatusPings(
+  pings,
+  meetup,
+  { myMemberKey = '', fallbackMeetupPlace = '', nowMs = Date.now() } = {},
+) {
+  const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.round(Number(nowMs)) : Date.now();
+  const cleanPings = sanitizeCompanionStatusPings(pings);
+  const cleanMeetup = sanitizeCompanionMeetup(meetup);
+  const cleanMyKey = typeof myMemberKey === 'string' ? myMemberKey.trim().slice(0, 64) : '';
+  const statusMap = new Map(COMPANION_PING_STATUSES.map((s) => [s.id, s]));
+
+  const members = Object.entries(cleanPings)
+    .map(([memberKey, entry]) => {
+      const meta = statusMap.get(entry.statusId) || COMPANION_PING_STATUSES[0];
+      return {
+        memberKey,
+        memberName: entry.memberName,
+        statusId: entry.statusId,
+        label: meta.label,
+        icon: meta.icon,
+        updatedAtMs: entry.updatedAtMs,
+        ageLabel: formatPingAgeLabel(entry.updatedAtMs, safeNow),
+        isMe: Boolean(cleanMyKey && memberKey === cleanMyKey),
+      };
+    })
+    .sort((a, b) => {
+      if (a.isMe !== b.isMe) return a.isMe ? -1 : 1;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+
+  const me = members.find((m) => m.isMe) || null;
+  const arrivedCount = members.filter((m) => m.statusId === 'arrived').length;
+  const fallbackPlace = typeof fallbackMeetupPlace === 'string' ? fallbackMeetupPlace.trim().slice(0, 40) : '';
+  const meetupPlace = cleanMeetup.place || fallbackPlace;
+  const hasExplicitMeetup = Boolean(cleanMeetup.place || cleanMeetup.targetAtMs);
+  const targetAtMs = cleanMeetup.targetAtMs;
+  const remainingMinutes = targetAtMs ? Math.ceil((targetAtMs - safeNow) / 60000) : null;
+  const isMeetupDue = remainingMinutes !== null && remainingMinutes <= 0;
+  const isMeetupSoon = remainingMinutes !== null && remainingMinutes > 0 && remainingMinutes <= 5;
+  let remainingLabel = '시간 미설정';
+  if (remainingMinutes !== null) {
+    if (remainingMinutes <= 0) {
+      const overdueMin = Math.abs(remainingMinutes);
+      remainingLabel = overdueMin <= 1 ? '지금 집합!' : `${overdueMin}분 경과`;
+    } else {
+      remainingLabel = `남은 ${remainingMinutes}분`;
+    }
+  }
+
+  return {
+    members,
+    activeCount: members.length,
+    arrivedCount,
+    myStatusId: me?.statusId || '',
+    meetupPlace,
+    hasExplicitMeetup,
+    targetAtMs,
+    remainingMinutes,
+    remainingLabel,
+    meetupTimeClock: formatJstClockFromMs(targetAtMs),
+    isMeetupDue,
+    isMeetupSoon,
+  };
+}
+
+export const AMENITY_FINDER_CATEGORIES = Object.freeze([
+  Object.freeze({
+    id: 'locker',
+    icon: '🧳',
+    label: '코인로커',
+    subLabel: '캐리어·짐 보관',
+    jpQuery: 'コインロッカー',
+    tip: '역 개찰구 안팎 대형 로커·ICOCA 결제 확인',
+  }),
+  Object.freeze({
+    id: 'convenience',
+    icon: '🏪',
+    label: '편의점',
+    subLabel: '세븐·로손·패밀리마트',
+    jpQuery: 'コンビニ',
+    tip: 'ATM 출금·우산·간식·상비품 구매',
+  }),
+  Object.freeze({
+    id: 'restroom',
+    icon: '🚻',
+    label: '화장실',
+    subLabel: '역·백화점·공중화장실',
+    jpQuery: '公衆トイレ',
+    tip: '지하철역 내부·백화점/쇼핑몰이 쾌적함',
+  }),
+  Object.freeze({
+    id: 'pharmacy',
+    icon: '💊',
+    label: '약국·드럭',
+    subLabel: '마츠키요·선드럭·약국',
+    jpQuery: '薬局 ドラッグストア',
+    tip: '상비약 구매·면세(¥5,000 이상 여권 지참)',
+  }),
+]);
+
+const AMENITY_OSAKA_CENTER = Object.freeze({ lat: 34.6716, lng: 135.4998 });
+
+export function buildAmenitySearchAnchorList({
+  tripData,
+  state,
+  nowSpot = null,
+  gpsCoords = null,
+} = {}) {
+  const hasValidGps = isValidCoord(gpsCoords);
+  const distMeters = hasValidGps ? calculateDistanceMeters(gpsCoords, AMENITY_OSAKA_CENTER) : null;
+  const isLocalOsakaGps = Number.isFinite(distMeters) && distMeters <= 30000;
+  const isFarOutsideOsaka = Number.isFinite(distMeters) && distMeters > 30000;
+
+  const anchors = [];
+  const seenIds = new Set();
+  const pushAnchor = (entry) => {
+    if (!entry || !entry.id || seenIds.has(entry.id)) return;
+    seenIds.add(entry.id);
+    anchors.push(entry);
+  };
+
+  if (isLocalOsakaGps) {
+    pushAnchor({
+      id: 'gps',
+      kind: 'gps',
+      label: '📍 현재 GPS 위치',
+      subLabel: '실제 내 위치 기준 검색',
+      coords: { lat: Number(gpsCoords.lat), lng: Number(gpsCoords.lng) },
+      areaQuery: '大阪',
+    });
+  }
+
+  if (nowSpot && nowSpot.id) {
+    pushAnchor({
+      id: `spot:${nowSpot.id}`,
+      kind: 'now',
+      label: `⭐ 지금 · ${nowSpot.name}`,
+      subLabel: nowSpot.area || '현재 스팟',
+      coords: getSpotCoords(nowSpot, tripData),
+      areaQuery: nowSpot.mapQuery || nowSpot.name,
+    });
+  }
+
+  const days = Array.isArray(tripData?.days) ? tripData.days : [];
+  const activeDay = days.find((d) => d && d.id === state?.activeDayId) || days[0] || null;
+  if (activeDay) {
+    const dayEval = evaluateDaySchedule(activeDay, state, tripData);
+    const activeSpots = (dayEval?.spots || []).filter((sp) => sp && !sp.skipped);
+    let addedDayCount = 0;
+    for (const sp of activeSpots) {
+      if (addedDayCount >= 5) break;
+      const anchorId = `spot:${sp.id}`;
+      if (seenIds.has(anchorId)) continue;
+      pushAnchor({
+        id: anchorId,
+        kind: 'spot',
+        label: sp.name,
+        subLabel: sp.area || activeDay.shortLabel || '',
+        coords: sp.coords || getSpotCoords(sp, tripData),
+        areaQuery: sp.mapQuery || sp.name,
+      });
+      addedDayCount += 1;
+    }
+  }
+
+  if (hasConfiguredAccommodation(state)) {
+    const acc = state?.accommodation || {};
+    pushAnchor({
+      id: 'hotel',
+      kind: 'hotel',
+      label: `🏨 ${acc.name || acc.area || '숙소'}`,
+      subLabel: acc.area || '내 숙소 기준',
+      coords: resolveLateNightHotelCoords(state),
+      areaQuery: getAccommodationMapQuery(acc) || acc.name || acc.area || '難波',
+    });
+  }
+
+  if (anchors.length === 0) {
+    pushAnchor({
+      id: 'default-namba',
+      kind: 'fallback',
+      label: '📍 난바·도톤보리 중심',
+      subLabel: '오사카 미나미',
+      coords: { lat: 34.6687, lng: 135.5013 },
+      areaQuery: '難波',
+    });
+  }
+
+  return {
+    anchors,
+    defaultAnchorId: anchors[0].id,
+    isLocalOsakaGps,
+    isFarOutsideOsaka,
+  };
+}
+
+export function buildAmenityGoogleMapsUrl({ categoryId = 'locker', anchor = null } = {}) {
+  const cat =
+    AMENITY_FINDER_CATEGORIES.find((c) => c.id === categoryId) || AMENITY_FINDER_CATEGORIES[0];
+  if (anchor && isValidCoord(anchor.coords)) {
+    return buildGoogleMapsSearchUrl(cat.jpQuery, anchor.coords);
+  }
+  const cleanArea = typeof anchor?.areaQuery === 'string' && anchor.areaQuery.trim() ? anchor.areaQuery.trim() : '難波';
+  return buildGoogleMapsSearchUrl(`${cleanArea} ${cat.jpQuery}`, null);
 }
