@@ -897,6 +897,7 @@ export function createInitialState(tripData) {
     companionMeetup: createEmptyCompanionMeetup(),
     settledTransferKeys: [],
     checkedItems: [],
+    skippedChecklistItems: [],
     tripPeriod: cloneEmptyTripPeriod(),
     settings: {
       exchangeRate: defaultRate,
@@ -5291,18 +5292,25 @@ export function filterAllDaysRemainingSpots(tripData, state, { hideCompleted = f
   };
 }
 
-export function partitionChecklistItemsByStatus(items, checkedItems = []) {
+export function partitionChecklistItemsByStatus(items, checkedItems = [], skippedItems = []) {
   const list = Array.isArray(items) ? items : [];
   const checkedSet =
     checkedItems instanceof Set
       ? checkedItems
       : new Set(Array.isArray(checkedItems) ? checkedItems : []);
+  const skippedSet =
+    skippedItems instanceof Set
+      ? skippedItems
+      : new Set(Array.isArray(skippedItems) ? skippedItems : []);
   const activeItems = [];
   const completedItems = [];
+  const skippedList = [];
 
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
-    if (checkedSet.has(item.id)) {
+    if (skippedSet.has(item.id)) {
+      skippedList.push(item);
+    } else if (checkedSet.has(item.id)) {
       completedItems.push(item);
     } else {
       activeItems.push(item);
@@ -5312,14 +5320,17 @@ export function partitionChecklistItemsByStatus(items, checkedItems = []) {
   const totalCount = activeItems.length + completedItems.length;
   const completedCount = completedItems.length;
   const activeCount = activeItems.length;
-  const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+  const skippedCount = skippedList.length;
+  const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : skippedCount > 0 ? 100 : 0;
 
   return {
     activeItems,
     completedItems,
+    skippedItems: skippedList,
     totalCount,
     activeCount,
     completedCount,
+    skippedCount,
     percent,
   };
 }
@@ -9042,28 +9053,52 @@ export function toggleShowSensitive(state) {
 
 export function toggleChecklistItem(state, itemId) {
   if (!itemId) return state;
-  const exists = state.checkedItems.includes(itemId);
+  const prevChecked = Array.isArray(state?.checkedItems) ? state.checkedItems : [];
+  const prevSkipped = Array.isArray(state?.skippedChecklistItems) ? state.skippedChecklistItems : [];
+  const exists = prevChecked.includes(itemId);
   return {
     ...state,
     checkedItems: exists
-      ? state.checkedItems.filter((id) => id !== itemId)
-      : [...state.checkedItems, itemId],
+      ? prevChecked.filter((id) => id !== itemId)
+      : [...prevChecked, itemId],
+    skippedChecklistItems: exists
+      ? prevSkipped
+      : prevSkipped.filter((id) => id !== itemId),
+  };
+}
+
+export function toggleChecklistSkip(state, itemId) {
+  if (!itemId) return state;
+  const prevSkipped = Array.isArray(state?.skippedChecklistItems) ? state.skippedChecklistItems : [];
+  const prevChecked = Array.isArray(state?.checkedItems) ? state.checkedItems : [];
+  const exists = prevSkipped.includes(itemId);
+  return {
+    ...state,
+    skippedChecklistItems: exists
+      ? prevSkipped.filter((id) => id !== itemId)
+      : [...prevSkipped, itemId],
+    checkedItems: exists
+      ? prevChecked
+      : prevChecked.filter((id) => id !== itemId),
   };
 }
 
 export function computeChecklistProgress(tripData, state) {
   const checkedSet = new Set(Array.isArray(state?.checkedItems) ? state.checkedItems : []);
+  const skippedSet = new Set(Array.isArray(state?.skippedChecklistItems) ? state.skippedChecklistItems : []);
   const personalItems = Array.isArray(tripData?.checklist?.personal) ? tripData.checklist.personal : [];
   const preItems = Array.isArray(tripData?.checklist?.preTrip) ? tripData.checklist.preTrip : [];
   const inItems = Array.isArray(tripData?.checklist?.inTrip) ? tripData.checklist.inTrip : [];
 
   const summarizeGroup = (items) => {
     const validIds = items.map((item) => item?.id).filter((id) => typeof id === 'string' && id);
-    const total = validIds.length;
-    const completed = validIds.filter((id) => checkedSet.has(id)).length;
+    const activeValidIds = validIds.filter((id) => !skippedSet.has(id));
+    const skipped = validIds.length - activeValidIds.length;
+    const total = activeValidIds.length;
+    const completed = activeValidIds.filter((id) => checkedSet.has(id)).length;
     const remaining = Math.max(0, total - completed);
-    const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
-    return { total, completed, remaining, percent };
+    const percent = total > 0 ? Math.round((completed / total) * 100) : skipped > 0 ? 100 : 0;
+    return { total, completed, remaining, skipped, percent };
   };
 
   const personal = summarizeGroup(personalItems);
@@ -9071,13 +9106,15 @@ export function computeChecklistProgress(tripData, state) {
   const inTrip = summarizeGroup(inItems);
   const total = personal.total + preTrip.total + inTrip.total;
   const completed = personal.completed + preTrip.completed + inTrip.completed;
+  const skipped = personal.skipped + preTrip.skipped + inTrip.skipped;
   const remaining = Math.max(0, total - completed);
-  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const percent = total > 0 ? Math.round((completed / total) * 100) : skipped > 0 ? 100 : 0;
 
   return {
     total,
     completed,
     remaining,
+    skipped,
     percent,
     groups: {
       personal,
@@ -10134,6 +10171,10 @@ function normalizeState(raw, tripData) {
 
   const manualNowSpotId =
     typeof raw.manualNowSpotId === 'string' && raw.manualNowSpotId.trim() ? raw.manualNowSpotId.trim() : null;
+  const normalizedSkippedChecklist = toStringArray(raw.skippedChecklistItems);
+  const normalizedCheckedChecklist = toStringArray(raw.checkedItems).filter(
+    (id) => !normalizedSkippedChecklist.includes(id),
+  );
 
   return {
     version: 1,
@@ -10166,7 +10207,8 @@ function normalizeState(raw, tripData) {
     companionStatusPings: sanitizeCompanionStatusPings(raw.companionStatusPings),
     companionMeetup: sanitizeCompanionMeetup(raw.companionMeetup),
     settledTransferKeys: sanitizeSettledTransferKeys(raw.settledTransferKeys),
-    checkedItems: toStringArray(raw.checkedItems),
+    checkedItems: normalizedCheckedChecklist,
+    skippedChecklistItems: normalizedSkippedChecklist,
     tripPeriod,
     settings: {
       exchangeRate:
@@ -12006,6 +12048,7 @@ export function stripSensitiveForSync(state, tripData) {
   return {
     ...normalized,
     checkedItems: normalized.checkedItems.filter((id) => !personalIds.has(id)),
+    skippedChecklistItems: (normalized.skippedChecklistItems || []).filter((id) => !personalIds.has(id)),
     yenWallet: createEmptyYenWallet(),
     vjwQrMeta: createEmptyVjwQrMeta(),
     dismissedReminderKeys: [],
@@ -12052,12 +12095,20 @@ export function mergeRemoteSyncState(
   const normalizedRemote = importStateJson(exportStateJson(remoteState), tripData);
   const personalIds = getPersonalChecklistIdSet(tripData);
   const localChecked = Array.isArray(localState?.checkedItems) ? localState.checkedItems : [];
+  const localSkippedChecklist = Array.isArray(localState?.skippedChecklistItems) ? localState.skippedChecklistItems : [];
+  const remoteSkippedChecklist = Array.isArray(normalizedRemote.skippedChecklistItems) ? normalizedRemote.skippedChecklistItems : [];
+  const mergedSkippedChecklist = [
+    ...remoteSkippedChecklist.filter((id) => !personalIds.has(id)),
+    ...localSkippedChecklist.filter((id) => personalIds.has(id)),
+  ];
+  const mergedSkippedSet = new Set(mergedSkippedChecklist);
   const baseMerged = {
     ...normalizedRemote,
     checkedItems: [
       ...normalizedRemote.checkedItems.filter((id) => !personalIds.has(id)),
       ...localChecked.filter((id) => personalIds.has(id)),
-    ],
+    ].filter((id) => !mergedSkippedSet.has(id)),
+    skippedChecklistItems: mergedSkippedChecklist,
     spotVotes: mergeSpotVotes(localState?.spotVotes, normalizedRemote.spotVotes),
     companionStatusPings: mergeCompanionStatusPings(
       localState?.companionStatusPings,
@@ -15923,6 +15974,12 @@ export function classifyOfflineSyncChanges(prevState, nextState, tripData = null
   const sharedNextChecked = Array.isArray(next.checkedItems)
     ? next.checkedItems.filter((id) => !isPersonalChecklistItemId(id, tripData)).sort()
     : [];
+  const sharedPrevSkippedChecklist = Array.isArray(prev.skippedChecklistItems)
+    ? prev.skippedChecklistItems.filter((id) => !isPersonalChecklistItemId(id, tripData)).sort()
+    : [];
+  const sharedNextSkippedChecklist = Array.isArray(next.skippedChecklistItems)
+    ? next.skippedChecklistItems.filter((id) => !isPersonalChecklistItemId(id, tripData)).sort()
+    : [];
 
   if (
     diffJson(prev.completedSpotIds, next.completedSpotIds) ||
@@ -15932,7 +15989,8 @@ export function classifyOfflineSyncChanges(prevState, nextState, tripData = null
     diffJson(prev.spotVotes, next.spotVotes) ||
     diffJson(prev.companionStatusPings, next.companionStatusPings) ||
     diffJson(prev.companionMeetup, next.companionMeetup) ||
-    diffJson(sharedPrevChecked, sharedNextChecked)
+    diffJson(sharedPrevChecked, sharedNextChecked) ||
+    diffJson(sharedPrevSkippedChecklist, sharedNextSkippedChecklist)
   ) {
     categories.push('check');
   }
@@ -15958,8 +16016,8 @@ export function classifyOfflineSyncChanges(prevState, nextState, tripData = null
   }
 
   if (categories.length === 0) {
-    const prevForShared = { ...prev, checkedItems: sharedPrevChecked };
-    const nextForShared = { ...next, checkedItems: sharedNextChecked };
+    const prevForShared = { ...prev, checkedItems: sharedPrevChecked, skippedChecklistItems: sharedPrevSkippedChecklist };
+    const nextForShared = { ...next, checkedItems: sharedNextChecked, skippedChecklistItems: sharedNextSkippedChecklist };
     if (hasSharedSyncChanges(prevForShared, nextForShared, tripData)) {
       categories.push('schedule');
     }
@@ -15993,6 +16051,11 @@ export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalStat
       ...(remote.checkedItems || []).filter((id) => !isPersonalChecklistItemId(id, tripData)),
       ...(local.checkedItems || []).filter((id) => !isPersonalChecklistItemId(id, tripData)),
     ]);
+    const sharedSkippedChecklist = new Set([
+      ...(remote.skippedChecklistItems || []).filter((id) => !isPersonalChecklistItemId(id, tripData)),
+      ...(local.skippedChecklistItems || []).filter((id) => !isPersonalChecklistItemId(id, tripData)),
+    ]);
+    for (const id of sharedChecked) sharedSkippedChecklist.delete(id);
     merged.completedSpotIds = Array.from(completedSet);
     merged.skippedSpotIds = Array.from(skippedSet);
     merged.spotCompletedAt = { ...(remote.spotCompletedAt || {}), ...(local.spotCompletedAt || {}) };
@@ -16007,6 +16070,7 @@ export function mergeOfflineQueuedChangesIntoRemote(remoteState, queuedLocalStat
     merged.companionStatusPings = mergeCompanionStatusPings(local.companionStatusPings, remote.companionStatusPings);
     merged.companionMeetup = mergeCompanionMeetup(local.companionMeetup, remote.companionMeetup);
     merged.checkedItems = Array.from(sharedChecked);
+    merged.skippedChecklistItems = Array.from(sharedSkippedChecklist);
   }
 
   if (cats.has('expense')) {

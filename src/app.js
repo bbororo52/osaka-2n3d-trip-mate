@@ -288,6 +288,7 @@ import {
   summarizeSpotVotes,
   tallyDecisionQuickVote,
   toggleChecklistItem,
+  toggleChecklistSkip,
   isPersonalChecklistItem,
   isFoodStampSpot,
   toggleDecisionCandidate,
@@ -10578,23 +10579,35 @@ function renderTransitPassComparisonCard(tripData, currentState) {
 
 function renderChecklistGroup(groupId, title, items, groupProgress) {
   const checkedSet = new Set(state.checkedItems);
-  const part = partitionChecklistItemsByStatus(items, checkedSet);
+  const skippedSet = new Set(Array.isArray(state.skippedChecklistItems) ? state.skippedChecklistItems : []);
+  const part = partitionChecklistItemsByStatus(items, checkedSet, skippedSet);
   const doneCount = groupProgress ? groupProgress.completed : part.completedCount;
   const totalCount = groupProgress ? groupProgress.total : part.totalCount;
+  const skippedCount = groupProgress ? Number(groupProgress.skipped || 0) : part.skippedCount;
   const percent = groupProgress ? groupProgress.percent : part.percent;
   const isCompletedExpanded = expandedCompletedChecklists.has(groupId);
-  const isGroupComplete = totalCount > 0 && part.activeCount === 0;
+  const isGroupComplete = (totalCount > 0 || skippedCount > 0) && part.activeCount === 0;
 
   const renderCheckItemBtn = (item) => {
-    const checked = checkedSet.has(item.id);
+    const skipped = skippedSet.has(item.id);
+    const checked = !skipped && checkedSet.has(item.id);
     return `
-      <button type="button" class="check-item ${checked ? 'is-checked' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
-        <span class="check-box" aria-hidden="true">${checked ? '✓' : ''}</span>
-        <span class="check-copy">
-          <div class="check-title">${escapeHtml(item.label)}</div>
-          <div class="check-hint">${escapeHtml(item.hint)}</div>
-        </span>
-      </button>
+      <div class="check-item-row ${checked ? 'is-checked' : ''} ${skipped ? 'is-skipped' : ''}">
+        <button type="button" class="check-item ${checked ? 'is-checked' : ''} ${skipped ? 'is-skipped' : ''}" data-action="toggle-check" data-item-id="${escapeHtml(item.id)}">
+          <span class="check-box" aria-hidden="true">${checked ? '✓' : skipped ? '—' : ''}</span>
+          <span class="check-copy">
+            <div class="check-title">${escapeHtml(item.label)}</div>
+            <div class="check-hint">${escapeHtml(item.hint)}</div>
+          </span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm ${skipped ? 'btn-soft check-skip-btn is-restore' : 'btn-ghost check-skip-btn'}"
+          data-action="toggle-check-skip"
+          data-item-id="${escapeHtml(item.id)}"
+          aria-label="${escapeHtml(item.label)} ${skipped ? '필요없음 해제' : '필요없음 표시'}"
+        >${skipped ? '복원' : '필요없음'}</button>
+      </div>
     `;
   };
 
@@ -10602,21 +10615,33 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
     part.activeCount > 0
       ? part.activeItems.map(renderCheckItemBtn).join('')
       : isGroupComplete
-        ? `<div class="completion-notice-box is-compact checklist-group-complete-note" role="status">✅ 이 그룹의 모든 준비물을 완료했습니다! (${percent}%)</div>`
+        ? `<div class="completion-notice-box is-compact checklist-group-complete-note" role="status">✅ 이 그룹의 모든 준비물을 완료했습니다! (${percent}%${skippedCount > 0 ? ` · 필요없음 ${skippedCount}개 제외` : ''})</div>`
         : '<p class="small muted" style="margin:4px 0;">등록된 준비물이 없습니다.</p>';
 
+  const collapsedCount = part.completedCount + part.skippedCount;
+  const collapsedSummaryParts = [
+    part.completedCount > 0 ? `✅ <strong>완료 ${part.completedCount}건</strong>` : '',
+    part.skippedCount > 0 ? `➖ <strong>필요없음 ${part.skippedCount}건</strong>` : '',
+  ].filter(Boolean);
+
   const completedSectionHtml =
-    part.completedCount > 0
+    collapsedCount > 0
       ? `
         <div class="completed-collapse-bar">
-          <span class="small">✅ <strong>완료 ${part.completedCount}건</strong></span>
+          <span class="small">${collapsedSummaryParts.join(' · ')}</span>
           <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-completed-checklist" data-group-id="${escapeHtml(groupId)}" aria-expanded="${String(isCompletedExpanded)}">
             ${isCompletedExpanded ? '▲ 접기' : '▼ 펼쳐보기'}
           </button>
         </div>
-        ${isCompletedExpanded ? `<div class="completed-collapse-list">${part.completedItems.map(renderCheckItemBtn).join('')}</div>` : ''}
+        ${
+          isCompletedExpanded
+            ? `<div class="completed-collapse-list">${[...part.completedItems, ...part.skippedItems].map(renderCheckItemBtn).join('')}</div>`
+            : ''
+        }
       `
       : '';
+
+  const skipSubSuffix = skippedCount > 0 ? ` · 필요없음 ${skippedCount}개` : '';
 
   return `
     <details class="card card-accordion info-card-accordion checklist-group-card${isGroupComplete ? ' is-complete' : ''}" data-section-key="checklist-${escapeHtml(groupId)}" data-details-key="cl-group-${escapeHtml(groupId)}"${groupId === 'personal' ? ' open' : ''}>
@@ -10628,9 +10653,9 @@ function renderChecklistGroup(groupId, title, items, groupProgress) {
           </div>
           <div class="info-card-summary-sub">${escapeHtml(
             part.activeCount > 0
-              ? `미완료 ${part.activeCount}개 · 내 폰 전용`
+              ? `미완료 ${part.activeCount}개${skipSubSuffix} · 내 폰 전용`
               : isGroupComplete
-                ? '✅ 100% 완료 · 내 폰 전용'
+                ? `✅ 100% 완료${skipSubSuffix} · 내 폰 전용`
                 : '항목 없음 · 내 폰 전용',
           )}</div>
         </div>
@@ -11466,7 +11491,8 @@ function renderChecklistTab() {
     })
     .join('');
 
-  const isAllChecklistComplete = clProgress.total > 0 && clProgress.remaining === 0;
+  const isAllChecklistComplete = (clProgress.total > 0 || clProgress.skipped > 0) && clProgress.remaining === 0;
+  const skippedSummarySuffix = clProgress.skipped > 0 ? ` · 필요없음 ${clProgress.skipped}개 제외` : '';
 
   return `
     <h2 class="simple-section-title checklist-section-label">🎒 여행 준비 · 현장 도구</h2>
@@ -11484,13 +11510,13 @@ function renderChecklistTab() {
           ? `
             <div class="completion-notice-box checklist-complete-banner" role="status">
               <strong class="completion-notice-title">🎉 모든 준비물을 완료했습니다! (${clProgress.percent}%)</strong>
-              <p class="small completion-notice-sub">출발 전·현지 준비물 ${clProgress.total}개 모두 체크 완료 · 🔒 내 폰 전용 보관</p>
+              <p class="small completion-notice-sub">출발 전·현지 준비물 ${clProgress.total}개 모두 체크 완료${skippedSummarySuffix} · 🔒 내 폰 전용 보관</p>
             </div>
           `
           : `<p class="small muted checklist-summary-note">${
               clProgress.total === 0
-                ? '등록된 준비물이 없습니다 · 🔒 내 폰 전용 보관'
-                : `남은 ${clProgress.remaining}개 · 🔒 내 폰 전용 보관`
+                ? `등록된 준비물이 없습니다${skippedSummarySuffix} · 🔒 내 폰 전용 보관`
+                : `남은 ${clProgress.remaining}개${skippedSummarySuffix} · 🔒 내 폰 전용 보관`
             }</p>`
       }
       <div class="checklist-scope-legend" role="note" aria-label="항목별 저장 및 동행 공유 범위 안내">
@@ -20710,6 +20736,18 @@ document.addEventListener('click', (event) => {
     commitState(toggleChecklistItem(state, itemId), '', {
       skipSyncPush: isPersonalChecklistItem(TRIP_DATA, itemId),
     });
+    return;
+  }
+
+  if (action === 'toggle-check-skip') {
+    const itemId = actionEl.dataset.itemId;
+    if (!itemId) return;
+    const wasSkipped = Array.isArray(state.skippedChecklistItems) && state.skippedChecklistItems.includes(itemId);
+    commitState(
+      toggleChecklistSkip(state, itemId),
+      wasSkipped ? '준비물 목록으로 복원했습니다.' : '필요없음으로 제외했습니다.',
+      { skipSyncPush: isPersonalChecklistItem(TRIP_DATA, itemId) },
+    );
     return;
   }
 
