@@ -505,6 +505,7 @@ let suppressClickAfterSwipeUntilMs = 0;
 let hasFatalRenderError = false;
 let bootLoadError = null;
 let countdownIntervalId = null;
+let lastCountdownSpotKey = '';
 const COMPANION_VOTER_KEY_STORAGE = 'osaka-trip-mate:voter-id-v1';
 let cachedCompanionVoterKey = '';
 
@@ -1338,6 +1339,11 @@ let swRegistration = null;
 let arrivalWatchEnabled = false;
 let arrivalWatchId = null;
 let arrivalWatchStatusText = '';
+const GPS_WATCH_MIN_RENDER_INTERVAL_MS = 15000;
+const GPS_WATCH_MIN_MOVE_METERS = 35;
+let lastGpsRenderedCoords = null;
+let lastGpsRenderedAtMs = 0;
+let lastGpsRenderedStatusText = '';
 let pendingArrivalSpot = null;
 const arrivalCooldownMap = new Map();
 const ARRIVAL_COOLDOWN_MS = 15 * 60 * 1000;
@@ -1515,6 +1521,20 @@ const SPOTLIGHT_GUIDE_STEPS = Object.freeze([
 const OG_PHOTO_FAILED_SESSION_KEY = 'osaka-trip-mate-og-photo-failed-v1';
 const OG_PHOTO_FAILED_CACHE_LIMIT = 250;
 const ogPhotoMemoryCache = new Map();
+const loadedMagazinePhotoUrls = new Set();
+function markMagazinePhotoLoaded(url) {
+  const key = normalizeOgPhotoKey(url);
+  if (!key || key.startsWith('data:')) return;
+  if (loadedMagazinePhotoUrls.size >= 240 && !loadedMagazinePhotoUrls.has(key)) {
+    const oldest = loadedMagazinePhotoUrls.values().next().value;
+    if (oldest) loadedMagazinePhotoUrls.delete(oldest);
+  }
+  loadedMagazinePhotoUrls.add(key);
+}
+function isMagazinePhotoLoaded(url) {
+  const key = normalizeOgPhotoKey(url);
+  return Boolean(key && loadedMagazinePhotoUrls.has(key));
+}
 const ogPhotoInFlight = new Set();
 let placePhotoEndpointUnavailable = false;
 const PWA_INSTALL_DISMISSED_KEY = 'osaka-trip-mate:pwa-install-dismissed-v1';
@@ -4390,6 +4410,7 @@ function buildTripHeaderSummaryData(summary) {
 
 let scheduleHeroSlideIndex = 0;
 let scheduleHeroTimerId = null;
+const failedHeroSlideUrls = new Set();
 
 function syncScheduleHeroRotation() {
   if (typeof window === 'undefined') return;
@@ -4408,23 +4429,38 @@ function syncScheduleHeroRotation() {
   }
   scheduleHeroTimerId = window.setInterval(() => {
     if (document.hidden || state.activeTab !== 'schedule' || !mainEl) return;
-    const slides = mainEl.querySelectorAll('.schedule-hero-slide');
+    const slides = Array.from(mainEl.querySelectorAll('.schedule-hero-slide'));
     if (slides.length <= 1) return;
-    scheduleHeroSlideIndex = (scheduleHeroSlideIndex + 1) % slides.length;
+    const readyIndices = [];
     slides.forEach((el, idx) => {
-      el.classList.toggle('is-active', idx === scheduleHeroSlideIndex);
+      if (el.dataset?.heroFailed !== '1' && el.style.display !== 'none' && el.complete && el.naturalWidth > 0) {
+        readyIndices.push(idx);
+      }
     });
-  }, 6000);
+    if (readyIndices.length <= 1) return;
+    const currentActivePos = readyIndices.findIndex((idx) => slides[idx].classList.contains('is-active'));
+    const nextReadyIdx = readyIndices[(currentActivePos + 1) % readyIndices.length];
+    scheduleHeroSlideIndex = nextReadyIdx;
+    slides.forEach((el, idx) => {
+      el.classList.toggle('is-active', idx === nextReadyIdx);
+    });
+  }, 15000);
 }
 
 function renderScheduleTopSummaryHtml(summary) {
   const { eyebrowText, titleText, scheduleChipsHtml } = buildTripHeaderSummaryData(summary);
   const phaseInfo = resolveTripVisualPhase(summary);
+  const filteredHeroPhotos = Array.isArray(SCHEDULE_HERO_PHOTOS)
+    ? SCHEDULE_HERO_PHOTOS.filter((photo) => !failedHeroSlideUrls.has(String(photo?.url || '').trim()))
+    : [];
+  const availableHeroPhotos =
+    filteredHeroPhotos.length > 0 ? filteredHeroPhotos : Array.isArray(SCHEDULE_HERO_PHOTOS) ? SCHEDULE_HERO_PHOTOS : [];
+  const activeHeroIdx = availableHeroPhotos.length > 0 ? scheduleHeroSlideIndex % availableHeroPhotos.length : 0;
   const slidesHtml =
-    !isOffline && Array.isArray(SCHEDULE_HERO_PHOTOS)
-      ? SCHEDULE_HERO_PHOTOS.map(
+    !isOffline && availableHeroPhotos.length > 0
+      ? availableHeroPhotos.map(
           (photo, idx) =>
-            `<img class="schedule-hero-slide ${idx === scheduleHeroSlideIndex % SCHEDULE_HERO_PHOTOS.length ? 'is-active' : ''}" src="${escapeHtml(photo.url)}" data-photo-title="${escapeHtml(photo.label || photo.alt || '오사카 풍경')}" data-photo-caption="일정 상단 배경 풍경" alt="" loading="${idx === 0 ? 'eager' : 'lazy'}" decoding="async" referrerpolicy="no-referrer" />`,
+            `<img class="schedule-hero-slide ${idx === activeHeroIdx ? 'is-active' : ''}" src="${escapeHtml(photo.url)}" data-photo-title="${escapeHtml(photo.label || photo.alt || '오사카 풍경')}" data-photo-caption="일정 상단 배경 풍경" alt="" loading="${idx === activeHeroIdx ? 'eager' : 'lazy'}" decoding="async" referrerpolicy="no-referrer" />`,
         ).join('')
       : '';
   return `
@@ -5047,6 +5083,7 @@ function renderMagazinePhotoHtml({
       : initialSrc;
   const isCompactThumb = variant === 'reco-split' || variant === 'planb-thumb';
   const useFallbackInitially = offlineNow || !displaySrc || displaySrc === fallbackSvg;
+  const isAlreadyLoaded = !useFallbackInitially && isMagazinePhotoLoaded(displaySrc);
 
   const photoTitle = title || category || '대표 사진';
   const photoCaption = category && category !== title ? category : '';
@@ -5061,7 +5098,7 @@ function renderMagazinePhotoHtml({
 
   return `
     <a
-      class="magazine-card-media is-${escapeHtml(variant)}${useFallbackInitially ? ' is-photo-fallback' : ' is-photo-loading'}"
+      class="magazine-card-media is-${escapeHtml(variant)}${useFallbackInitially ? ' is-photo-fallback' : isAlreadyLoaded ? ' is-photo-loaded' : ' is-photo-loading'}"
       href="${escapeHtml(placeInfoUrl)}"
       ${placeMapAttrs}
       data-place-photo-link="true"
@@ -5165,15 +5202,19 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
     if (offlineNow || (img.complete && img.naturalWidth === 0) || img.dataset?.fallbackApplied === '1') {
       applyMagazinePhotoFallback(img);
     } else if (img.complete && img.naturalWidth > 0) {
+      markMagazinePhotoLoaded(img.getAttribute('src') || '');
       mediaBox?.classList.remove('is-photo-fallback', 'is-photo-loading');
       mediaBox?.classList.add('is-photo-loaded');
     } else if (mediaBox && img.dataset?.photoLoadBound !== '1') {
       img.dataset.photoLoadBound = '1';
-      mediaBox.classList.add('is-photo-loading');
+      if (!isMagazinePhotoLoaded(img.getAttribute('src') || '')) {
+        mediaBox.classList.add('is-photo-loading');
+      }
       img.addEventListener(
         'load',
         () => {
           if (img.dataset.fallbackApplied !== '1' && img.naturalWidth > 0) {
+            markMagazinePhotoLoaded(img.getAttribute('src') || '');
             mediaBox.classList.remove('is-photo-fallback', 'is-photo-loading');
             mediaBox.classList.add('is-photo-loaded');
           }
@@ -5193,6 +5234,54 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
   const apiBase = resolvePlacePhotoApiBase();
   if (!apiBase || placePhotoEndpointUnavailable || typeof fetch !== 'function') return;
 
+  const swapPhotoWithoutFlicker = (el, proxySrc) => {
+    const mediaBox = el.closest?.('.magazine-card-media');
+    const currentVisible =
+      mediaBox?.classList.contains('is-photo-loaded') || (el.complete && el.naturalWidth > 0);
+    if (isMagazinePhotoLoaded(proxySrc)) {
+      mediaBox?.classList.remove('is-photo-fallback', 'is-photo-loading');
+      mediaBox?.classList.add('is-photo-loaded');
+      el.src = proxySrc;
+      return;
+    }
+    if (currentVisible && typeof Image === 'function') {
+      const preloader = new Image();
+      preloader.referrerPolicy = 'no-referrer';
+      preloader.onload = () => {
+        if (el.dataset.fallbackApplied === '1' || preloader.naturalWidth <= 0) return;
+        markMagazinePhotoLoaded(proxySrc);
+        mediaBox?.classList.remove('is-photo-fallback', 'is-photo-loading');
+        mediaBox?.classList.add('is-photo-loaded');
+        el.src = proxySrc;
+      };
+      preloader.onerror = () => {
+        mediaBox?.classList.remove('is-photo-loading');
+      };
+      preloader.src = proxySrc;
+      return;
+    }
+    mediaBox?.classList.add('is-photo-loading');
+    el.addEventListener(
+      'load',
+      () => {
+        if (el.dataset.fallbackApplied !== '1' && el.naturalWidth > 0) {
+          markMagazinePhotoLoaded(proxySrc);
+          mediaBox?.classList.remove('is-photo-fallback', 'is-photo-loading');
+          mediaBox?.classList.add('is-photo-loaded');
+        }
+      },
+      { once: true },
+    );
+    el.addEventListener(
+      'error',
+      () => {
+        mediaBox?.classList.remove('is-photo-loading');
+      },
+      { once: true },
+    );
+    el.src = proxySrc;
+  };
+
   for (const img of scopeEl.querySelectorAll('img.magazine-photo-img[data-official-site-url]')) {
     const siteUrl = normalizeOgPhotoKey(img.dataset.officialSiteUrl || '');
     if (!siteUrl || isOgPhotoFailed(siteUrl)) continue;
@@ -5200,27 +5289,8 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
     if (cached === '') continue;
     if (cached) {
       const proxySrc = `${apiBase}?mode=image&img=${encodeURIComponent(cached)}`;
-      const mediaBox = img.closest?.('.magazine-card-media');
       if (img.getAttribute('src') !== proxySrc && img.dataset.fallbackApplied !== '1') {
-        mediaBox?.classList.add('is-photo-loading');
-        img.addEventListener(
-          'load',
-          () => {
-            if (img.dataset.fallbackApplied !== '1' && img.naturalWidth > 0) {
-              mediaBox?.classList.remove('is-photo-fallback', 'is-photo-loading');
-              mediaBox?.classList.add('is-photo-loaded');
-            }
-          },
-          { once: true },
-        );
-        img.addEventListener(
-          'error',
-          () => {
-            mediaBox?.classList.remove('is-photo-loading');
-          },
-          { once: true },
-        );
-        img.src = proxySrc;
+        swapPhotoWithoutFlicker(img, proxySrc);
       }
       continue;
     }
@@ -5252,26 +5322,7 @@ function hydrateOfficialOgPhotosInDom(rootEl = mainEl) {
         ]);
         for (const el of targetImgs) {
           if (normalizeOgPhotoKey(el.dataset.officialSiteUrl) === siteUrl && !el.dataset.fallbackApplied) {
-            const mediaBox = el.closest?.('.magazine-card-media');
-            mediaBox?.classList.add('is-photo-loading');
-            el.addEventListener(
-              'load',
-              () => {
-                if (el.dataset.fallbackApplied !== '1' && el.naturalWidth > 0) {
-                  mediaBox?.classList.remove('is-photo-fallback', 'is-photo-loading');
-                  mediaBox?.classList.add('is-photo-loaded');
-                }
-              },
-              { once: true },
-            );
-            el.addEventListener(
-              'error',
-              () => {
-                mediaBox?.classList.remove('is-photo-loading');
-              },
-              { once: true },
-            );
-            el.src = proxySrc;
+            swapPhotoWithoutFlicker(el, proxySrc);
           }
         }
       })
@@ -5345,9 +5396,9 @@ function renderTravelStepsHtml(view) {
     .join('')}</span>`;
 }
 
-function renderTrainTimetableDetailsHtml(timetables, detailsKey, summaryTitle = '🕒 열차 시간표 · 다음 출발편 보기') {
+function renderTrainTimetableRowsHtml(timetables) {
   if (!Array.isArray(timetables) || timetables.length === 0) return '';
-  const rowsHtml = timetables
+  return timetables
     .map((tbl) => {
       const chipsHtml = tbl.isAfterLastTrain
         ? '<span class="badge badge-danger">막차 종료 (택시 이동 권장)</span>'
@@ -5375,6 +5426,11 @@ function renderTrainTimetableDetailsHtml(timetables, detailsKey, summaryTitle = 
       `;
     })
     .join('');
+}
+
+function renderTrainTimetableDetailsHtml(timetables, detailsKey, summaryTitle = '🕒 열차 시간표 · 다음 출발편 보기') {
+  const rowsHtml = renderTrainTimetableRowsHtml(timetables);
+  if (!rowsHtml) return '';
 
   return `
     <details class="inline-details train-timetable-details" data-details-key="${escapeHtml(detailsKey)}">
@@ -8948,32 +9004,23 @@ function renderBudgetTab(summary) {
         </div>
       </div>
     `
-    : `
+    : (() => {
+        const projectedDiffText = summary.hasExplicitBudgetKrw
+          ? formatKrw(Math.abs(summary.projectedBalanceKrw))
+          : formatJpy(Math.abs(summary.projectedBalanceJpy));
+        const perPersonProjectedText = summary.hasExplicitBudgetKrw
+          ? formatKrw(Math.abs(summary.perPerson.projectedBalanceKrw))
+          : formatJpy(Math.abs(summary.perPerson.projectedBalanceJpy));
+        return `
       <div class="diagnosis-banner ${summary.isProjectedShortfall ? 'is-shortfall' : 'is-ok'}">
-        <div>
-          <strong>${
-            summary.hasExplicitBudgetKrw
-              ? summary.isProjectedShortfall
-                ? `⚠️ 예상보다 ${formatKrw(Math.abs(summary.projectedBalanceKrw))} 부족`
-                : `✅ 예상비 제외 ${formatKrw(summary.projectedBalanceKrw)} 여유`
-              : summary.isProjectedShortfall
-                ? `⚠️ 예상보다 ${formatJpy(Math.abs(summary.projectedBalanceJpy))} 부족`
-                : `✅ 예상비 제외 ${formatJpy(summary.projectedBalanceJpy)} 여유`
-          }</strong>
-          <div class="small">
-            ${
-              summary.hasExplicitBudgetKrw
-                ? summary.isProjectedShortfall
-                  ? `1인당 약 ${formatKrw(Math.abs(summary.perPerson.projectedBalanceKrw))} 초과 예상 · 식사/이동 조정 권장`
-                  : `1인당 약 ${formatKrw(summary.perPerson.projectedBalanceKrw)} 여유 · 간식/쇼핑 활용 가능`
-                : summary.isProjectedShortfall
-                  ? `1인당 약 ${formatJpy(Math.abs(summary.perPerson.projectedBalanceJpy))} (${formatKrw(Math.abs(summary.perPerson.projectedBalanceKrw))}) 초과 예상 · 식사/이동 조정 권장`
-                  : `1인당 약 ${formatJpy(summary.perPerson.projectedBalanceJpy)} (${formatKrw(summary.perPerson.projectedBalanceKrw)}) 여유 · 간식/쇼핑 활용 가능`
-            }
-          </div>
-        </div>
+        <strong class="diagnosis-banner-line">${
+          summary.isProjectedShortfall
+            ? `⚠️ 예산 부족 · ${projectedDiffText} (1인 ${perPersonProjectedText})`
+            : `✅ 예산 여유 · ${projectedDiffText} (1인 ${perPersonProjectedText})`
+        }</strong>
       </div>
     `;
+      })();
 
   return `
     ${renderBudgetVisualDashboardHtml(summary, activeData)}
@@ -9972,14 +10019,6 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           </div>
         </details>
 
-        ${renderTrainTimetableDetailsHtml(
-          (Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : []).map((t) =>
-            getNextTrainDepartures(t, getCurrentLocalMinutes(), 3),
-          ),
-          'flight-train-timetables',
-          '🕒 공항철도·지하철 전체 시간표 보기',
-        )}
-
         <div class="transit-total-banner">
           <div class="transit-compare-row">
             <span>라피트 + ICOCA 기준 총액</span>
@@ -9991,6 +10030,31 @@ function renderTransitPassComparisonCard(tripData, currentState) {
           </div>
           <div class="small muted">최대 ${travelerCount}인 ${formatJpy(combined.maxSavingsTotalJpy)} (${formatKrw(combined.maxSavingsTotalKrw)}) 절감 가능 · 현재 공항 선택 기준 시내 최적 합계 ${formatJpy(combined.currentPlusOptimalTotalJpy)} (${formatKrw(combined.currentPlusOptimalTotalKrw)})</div>
         </div>
+      </div>
+    </details>
+  `;
+}
+
+function renderFlightTrainTimetableCard(tripData) {
+  const rawTimetables = Array.isArray(tripData?.trainTimetables) ? tripData.trainTimetables : [];
+  const computedTimetables = rawTimetables.map((t) => getNextTrainDepartures(t, getCurrentLocalMinutes(), 3));
+  const rowsHtml = renderTrainTimetableRowsHtml(computedTimetables);
+  if (!rowsHtml) return '';
+
+  return `
+    <details class="card card-accordion info-card-accordion train-timetable-card" data-details-key="flight-section-timetable" aria-label="난카이·JR·메트로 열차 시간표">
+      <summary class="card-accordion-summary info-card-summary">
+        <div class="info-card-summary-main">
+          <div class="info-card-summary-title">🕒 난카이·JR·메트로 열차 시간표</div>
+          <div class="info-card-summary-sub">공항철도(라피트·급행·하루카)·오사카 메트로 다음 출발편</div>
+        </div>
+        <div class="info-card-summary-right">
+          <span class="badge">${computedTimetables.length}개 노선</span>
+          <span class="info-card-chevron" aria-hidden="true">▾</span>
+        </div>
+      </summary>
+      <div class="card-accordion-body">
+        <div class="train-timetable-list">${rowsHtml}</div>
       </div>
     </details>
   `;
@@ -10394,9 +10458,6 @@ function renderTransitPassComparisonCard(tripData, currentState) {
       </div>
     </details>
 
-
-    ${dest.isOsaka && hasDestinationInput ? renderTransitPassComparisonCard(activeData, state) : ''}
-
     <details class="card card-accordion info-card-accordion" data-section-key="accommodation-booking" data-details-key="flight-section-accommodation" aria-label="숙소 예약 정보" ${accOpen ? 'open' : ''}>
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
@@ -10583,6 +10644,9 @@ function renderTransitPassComparisonCard(tripData, currentState) {
         </div>
       </div>
     </details>
+
+    ${dest.isOsaka && hasDestinationInput ? renderFlightTrainTimetableCard(activeData) : ''}
+    ${dest.isOsaka && hasDestinationInput ? renderTransitPassComparisonCard(activeData, state) : ''}
   `;
 }
 
@@ -15461,16 +15525,18 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
   if (!pos || !pos.coords) return;
   const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
   const accuracyMeters = Number.isFinite(Number(pos.coords.accuracy)) ? Number(pos.coords.accuracy) : null;
+  const nowMs = Date.now();
+  const prevWatchStatusText = arrivalWatchStatusText;
+  let nearbyAlertTriggered = false;
   gpsState = {
     status: 'ready',
     coords,
-    updatedAt: Date.now(),
+    updatedAt: nowMs,
     error: '',
   };
 
   const activeData = getActiveTripData();
   if (arrivalWatchEnabled || fromWatch) {
-    const nowMs = Date.now();
     const excludedSpotIds = [];
     for (const [id, ts] of arrivalCooldownMap.entries()) {
       if (nowMs - ts < ARRIVAL_COOLDOWN_MS) {
@@ -15492,6 +15558,9 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
     if (arrived) {
       arrivalCooldownMap.set(arrived.spotId, nowMs);
       arrivalWatchStatusText = `📍 ${arrived.name} (${arrived.distanceLabel}) 도착 감지됨`;
+      lastGpsRenderedCoords = coords;
+      lastGpsRenderedAtMs = nowMs;
+      lastGpsRenderedStatusText = arrivalWatchStatusText;
       showArrivalNotification(arrived);
       openArrivalConfirmModal(arrived);
       return;
@@ -15516,6 +15585,7 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
       if (nearbyAlert) {
         nearbyZoneCooldownMap.set(nearbyAlert.zone, nowMs);
         lastNearbyZoneAlert = nearbyAlert;
+        nearbyAlertTriggered = true;
         showNearbyRecommendationNotification(nearbyAlert);
       }
     }
@@ -15526,7 +15596,24 @@ function handleGpsPositionUpdate(pos, { fromWatch = false } = {}) {
       arrivalWatchStatusText = '🟢 도착 감지 중 (앱이 열려 있는 동안 반경 120m 자동 확인)';
     }
   }
-  renderInBackground();
+  const movedMeters = lastGpsRenderedCoords ? calculateDistanceMeters(lastGpsRenderedCoords, coords) : null;
+  const elapsedMs = nowMs - lastGpsRenderedAtMs;
+  const statusChanged =
+    arrivalWatchStatusText !== prevWatchStatusText || arrivalWatchStatusText !== lastGpsRenderedStatusText;
+  const shouldRenderFromWatch =
+    !fromWatch ||
+    !lastGpsRenderedCoords ||
+    nearbyAlertTriggered ||
+    statusChanged ||
+    (movedMeters !== null &&
+      ((movedMeters >= GPS_WATCH_MIN_MOVE_METERS && elapsedMs >= GPS_WATCH_MIN_RENDER_INTERVAL_MS) ||
+        (movedMeters >= 15 && elapsedMs >= 60000)));
+  if (shouldRenderFromWatch) {
+    lastGpsRenderedCoords = coords;
+    lastGpsRenderedAtMs = nowMs;
+    lastGpsRenderedStatusText = arrivalWatchStatusText;
+    renderInBackground();
+  }
 }
 
 function stopArrivalWatch({ silent = false, persistOff = false } = {}) {
@@ -15545,6 +15632,9 @@ function stopArrivalWatch({ silent = false, persistOff = false } = {}) {
   arrivalWatchId = null;
   arrivalWatchEnabled = false;
   arrivalWatchStatusText = '';
+  lastGpsRenderedCoords = null;
+  lastGpsRenderedAtMs = 0;
+  lastGpsRenderedStatusText = '';
   if (persistOff) {
     saveGpsAutoPref('off');
   }
@@ -24043,6 +24133,18 @@ if (typeof window !== 'undefined') {
         refreshLiveNowCountdownInDom(Date.now());
         return;
       }
+      const nowMs = Date.now();
+      const activeData = getActiveTripData();
+      const nowJstDate = getJstTimeParts(nowMs).isoDate;
+      const isDuringTripNow = (activeData?.days || []).some((d) => d?.isoDate === nowJstDate);
+      const nowInfo = getNowSpot(activeData, state, isDuringTripNow ? { nowMs } : null);
+      const nextSpotKey = `${nowJstDate}|${nowInfo?.dayId || ''}|${nowInfo?.resolved?.id || ''}|${state.activeDayId || ''}`;
+      if (!lastCountdownSpotKey || nextSpotKey === lastCountdownSpotKey) {
+        lastCountdownSpotKey = nextSpotKey;
+        refreshLiveNowCountdownInDom(nowMs);
+        return;
+      }
+      lastCountdownSpotKey = nextSpotKey;
       render();
     }, 30000);
   }
@@ -24427,6 +24529,9 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
       const img = event.target;
       if (!img || img.tagName !== 'IMG') return;
       if (img.classList?.contains('schedule-hero-slide')) {
+        const failedUrl = String(img.getAttribute('src') || '').trim();
+        if (failedUrl) failedHeroSlideUrls.add(failedUrl);
+        img.dataset.heroFailed = '1';
         img.style.display = 'none';
         return;
       }
