@@ -9309,7 +9309,7 @@ function renderBudgetTab(summary) {
       </div>
     </section>
 
-    <details class="card card-accordion info-card-accordion" data-details-key="budget-expenses" ${isSimpleMode() ? 'open' : ''} aria-label="지출 입력 및 더치페이 정산">
+    <details class="card card-accordion info-card-accordion" data-details-key="budget-expenses" aria-label="지출 입력 및 더치페이 정산">
       <summary class="card-accordion-summary info-card-summary">
         <div class="info-card-summary-main">
           <div class="info-card-summary-title">💳 지출 · 정산</div>
@@ -19053,7 +19053,9 @@ document.addEventListener('click', (event) => {
       while (parentDetails) {
         parentDetails.open = true;
         if (parentDetails.dataset?.detailsKey) {
-          pendingOpenDetailsKeys.add(parentDetails.dataset.detailsKey);
+          if (userCollapsedDetailsKeys.delete(parentDetails.dataset.detailsKey)) {
+            saveUserCollapsedDetailsKeys();
+          }
         }
         parentDetails = parentDetails.parentElement?.closest('details') || null;
       }
@@ -20633,7 +20635,6 @@ document.addEventListener('click', (event) => {
     const expDetails = document.querySelector('details[data-details-key="budget-expenses"]');
     if (expDetails) {
       expDetails.open = true;
-      pendingOpenDetailsKeys.add('budget-expenses');
       scrollElementIntoViewSafe(expDetails, { block: 'start' });
     }
     const targetInput =
@@ -24301,9 +24302,12 @@ if (mainEl && typeof mainEl.addEventListener === 'function') {
         if (userCollapsedDetailsKeys.delete(key)) {
           saveUserCollapsedDetailsKeys();
         }
-      } else if (!userCollapsedDetailsKeys.has(key)) {
-        userCollapsedDetailsKeys.add(key);
-        saveUserCollapsedDetailsKeys();
+      } else {
+        pendingOpenDetailsKeys.delete(key);
+        if (!userCollapsedDetailsKeys.has(key)) {
+          userCollapsedDetailsKeys.add(key);
+          saveUserCollapsedDetailsKeys();
+        }
       }
     },
     true,
